@@ -8,6 +8,9 @@
 set(NOWAVE_C_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/include/nowave/nowave.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/nowave_c.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/nowave_c_material.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/CApiCommon.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/CApiCommon.cpp"
 )
 
 add_library(nowave_c STATIC ${NOWAVE_C_SOURCES})

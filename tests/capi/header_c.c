@@ -9,6 +9,8 @@
 
 _Static_assert(NW_MAX_SOURCES == 8 && NW_MAX_RECEIVERS == 8, "8 x 8 paths");
 _Static_assert(NW_BAND_COUNT == 6, "six octave bands");
+_Static_assert(NW_MATERIAL_ID_SIZE == 64 && NW_MATERIAL_NAME_SIZE == 128 && NW_MATERIAL_CLASS_COUNT == 18, "material limits");
+_Static_assert(NW_MAX_JSON_SIZE == 4194304u && NW_MAX_PATH == 4096 && NW_MAX_IMAGE_DIMENSION == 8192, "input limits");
 _Static_assert(sizeof(nw_result) == 4, "nw_result is a 32-bit integer");
 _Static_assert(NW_OK == 0, "NW_OK is zero");
 
@@ -64,6 +66,42 @@ size_t nw_test_layout_c(size_t* values, size_t capacity)
     NW_TEST_PUSH(offsetof(nw_device_properties, kind));
     NW_TEST_PUSH(offsetof(nw_device_properties, id));
     NW_TEST_PUSH(offsetof(nw_device_properties, name));
+    NW_TEST_PUSH(sizeof(nw_material_definition));
+    NW_TEST_PUSH(offsetof(nw_material_definition, struct_size));
+    NW_TEST_PUSH(offsetof(nw_material_definition, material_class));
+    NW_TEST_PUSH(offsetof(nw_material_definition, viewport_style));
+    NW_TEST_PUSH(offsetof(nw_material_definition, surfaces));
+    NW_TEST_PUSH(offsetof(nw_material_definition, provenance));
+    NW_TEST_PUSH(offsetof(nw_material_definition, estimated_fields));
+    NW_TEST_PUSH(offsetof(nw_material_definition, match_priority));
+    NW_TEST_PUSH(offsetof(nw_material_definition, is_built_in));
+    NW_TEST_PUSH(offsetof(nw_material_definition, absorption));
+    NW_TEST_PUSH(offsetof(nw_material_definition, scattering));
+    NW_TEST_PUSH(offsetof(nw_material_definition, id));
+    NW_TEST_PUSH(offsetof(nw_material_definition, name));
+    NW_TEST_PUSH(sizeof(nw_image));
+    NW_TEST_PUSH(offsetof(nw_image, struct_size));
+    NW_TEST_PUSH(offsetof(nw_image, width));
+    NW_TEST_PUSH(offsetof(nw_image, height));
+    NW_TEST_PUSH(offsetof(nw_image, channels));
+    NW_TEST_PUSH(offsetof(nw_image, bits_per_channel));
+    NW_TEST_PUSH(offsetof(nw_image, reserved));
+    NW_TEST_PUSH(offsetof(nw_image, data));
+    NW_TEST_PUSH(offsetof(nw_image, row_stride_bytes));
+    NW_TEST_PUSH(sizeof(nw_pbr_input));
+    NW_TEST_PUSH(offsetof(nw_pbr_input, struct_size));
+    NW_TEST_PUSH(offsetof(nw_pbr_input, material_class));
+    NW_TEST_PUSH(offsetof(nw_pbr_input, normal_convention));
+    NW_TEST_PUSH(offsetof(nw_pbr_input, tile_size_m));
+    NW_TEST_PUSH(offsetof(nw_pbr_input, displacement_depth_m));
+    NW_TEST_PUSH(offsetof(nw_pbr_input, reserved));
+    NW_TEST_PUSH(offsetof(nw_pbr_input, height));
+    NW_TEST_PUSH(offsetof(nw_pbr_input, normal));
+    NW_TEST_PUSH(sizeof(nw_pbr_report));
+    NW_TEST_PUSH(offsetof(nw_pbr_report, struct_size));
+    NW_TEST_PUSH(offsetof(nw_pbr_report, source));
+    NW_TEST_PUSH(offsetof(nw_pbr_report, sigma_height_m));
+    NW_TEST_PUSH(offsetof(nw_pbr_report, integrability_residual));
     return count;
 }
 
@@ -98,8 +136,30 @@ int nw_test_prototypes_c(void)
     nw_result (*get_ir)(const nw_engine*, int32_t, int32_t, float*, size_t, size_t*) = nw_engine_get_ir;
     nw_result (*get_status)(const nw_engine*, nw_engine_status*) = nw_engine_get_status;
     nw_result (*set_device)(nw_engine*, const char*) = nw_engine_set_device;
+    nw_result (*class_count)(int32_t*) = nw_material_class_count;
+    nw_result (*class_key)(int32_t, const char**) = nw_material_class_key;
+    nw_result (*definition_init)(nw_material_definition*) = nw_material_definition_init;
+    nw_result (*pbr_input_init)(nw_pbr_input*) = nw_pbr_input_init;
+    nw_result (*library_create)(int32_t, nw_material_library**) = nw_material_library_create;
+    nw_result (*library_destroy)(nw_material_library*) = nw_material_library_destroy;
+    nw_result (*library_count)(const nw_material_library*, int32_t*) = nw_material_library_count;
+    nw_result (*library_get)(const nw_material_library*, int32_t, nw_material_definition*) = nw_material_library_get;
+    nw_result (*library_find)(const nw_material_library*, const char*, int32_t*) = nw_material_library_find;
+    nw_result (*library_add)(nw_material_library*, const nw_material_definition*, int32_t, int32_t*) =
+        nw_material_library_add;
+    nw_result (*library_add_json)(nw_material_library*, const char*, size_t, int32_t, int32_t*) =
+        nw_material_library_add_json;
+    nw_result (*library_to_json)(const nw_material_library*, const char*, char*, size_t, size_t*) =
+        nw_material_library_to_json;
+    nw_result (*library_load)(nw_material_library*, const char*, int32_t*, int32_t*) =
+        nw_material_library_load_directory;
+    nw_result (*library_save)(const nw_material_library*, const char*, const char*, int32_t) =
+        nw_material_library_save;
+    nw_result (*default_directory)(char*, size_t, size_t*) = nw_material_default_user_directory;
+    nw_result (*estimate_pbr)(const nw_material_library*, const nw_pbr_input*, const char*, const char*,
+                              nw_material_definition*, nw_pbr_report*) = nw_material_estimate_pbr;
 
-    /* Count the non-null pointers: all 26 functions must exist. */
+    /* Count the non-null pointers: all 42 functions must exist. */
     int present = 0;
     present += version != NULL;
     present += result_string != NULL;
@@ -127,5 +187,21 @@ int nw_test_prototypes_c(void)
     present += get_ir != NULL;
     present += get_status != NULL;
     present += set_device != NULL;
+    present += class_count != NULL;
+    present += class_key != NULL;
+    present += definition_init != NULL;
+    present += pbr_input_init != NULL;
+    present += library_create != NULL;
+    present += library_destroy != NULL;
+    present += library_count != NULL;
+    present += library_get != NULL;
+    present += library_find != NULL;
+    present += library_add != NULL;
+    present += library_add_json != NULL;
+    present += library_to_json != NULL;
+    present += library_load != NULL;
+    present += library_save != NULL;
+    present += default_directory != NULL;
+    present += estimate_pbr != NULL;
     return present;
 }

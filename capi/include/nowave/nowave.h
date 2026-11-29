@@ -14,7 +14,8 @@
  * - On an error, nw_last_error_message() describes it. The message is per thread and is only
  *   meaningful directly after a call that returned an error (successful calls leave it as it is).
  * - Strings are UTF-8 and NUL-terminated. Input strings longer than NW_MAX_INPUT_STRING bytes are
- *   rejected.
+ *   rejected (paths: NW_MAX_PATH, material ids and names: their array sizes, JSON text:
+ *   NW_MAX_JSON_SIZE, all with their own pointer or size arguments).
  *
  * Threads
  * - nw_engine_process(), nw_engine_reset() and nw_engine_get_tail_seconds() are real-time safe:
@@ -86,6 +87,12 @@ extern "C" {
 #define NW_MAX_INPUT_STRING 256              /* bytes including the terminating NUL */
 #define NW_DEVICE_ID_SIZE 48                 /* "auto", "cpu" or "gpu:" + 32 hex digits, NUL */
 #define NW_DEVICE_NAME_SIZE 256
+#define NW_MAX_JSON_SIZE (4u * 1024u * 1024u) /* bytes of one JSON document passed in */
+#define NW_MAX_PATH 4096                      /* bytes of a path including the terminating NUL */
+#define NW_MAX_IMAGE_DIMENSION 8192           /* width and height of a pixel buffer */
+#define NW_MATERIAL_ID_SIZE 64                /* material id: 1 .. 63 bytes plus NUL */
+#define NW_MATERIAL_NAME_SIZE 128             /* material name: 1 .. 127 bytes plus NUL */
+#define NW_MATERIAL_CLASS_COUNT 18
 
 /* ------------------------------------------------------------------------------ result codes */
 typedef int32_t nw_result;
@@ -143,8 +150,49 @@ enum nw_normalization
     NW_NORMALIZATION_PER_RECEIVER = 1  /* per receiver: sum over sources of ||h||^2 = 1 */
 };
 
+/* Surfaces a material may be used on (bit mask in nw_material_definition.surfaces). */
+enum nw_surface
+{
+    NW_SURFACE_WALL = 1,
+    NW_SURFACE_FLOOR = 2,
+    NW_SURFACE_CEILING = 4,
+    NW_SURFACE_FURNITURE = 8,
+    NW_SURFACE_ALL = 15
+};
+
+/* Where the values of a material come from (nw_material_definition.provenance). */
+enum nw_provenance
+{
+    NW_PROVENANCE_LITERATURE = 0,
+    NW_PROVENANCE_ESTIMATED = 1,
+    NW_PROVENANCE_USER = 2
+};
+
+/* Bits of nw_material_definition.estimated_fields: which values are estimates. */
+enum nw_estimated_field
+{
+    NW_ESTIMATED_ABSORPTION = 1,
+    NW_ESTIMATED_SCATTERING = 2
+};
+
+/* Green channel convention of a normal map (DirectX: green points down). */
+enum nw_normal_convention
+{
+    NW_NORMAL_OPENGL = 0,
+    NW_NORMAL_DIRECTX = 1
+};
+
+/* Which map a PBR estimate used (nw_pbr_report.source). */
+enum nw_pbr_source
+{
+    NW_PBR_SOURCE_HEIGHT = 0,
+    NW_PBR_SOURCE_NORMAL = 1,
+    NW_PBR_SOURCE_NONE = 2 /* no map: scattering = lower limit of the class */
+};
+
 /* ------------------------------------------------------------------------------------ structs */
 typedef struct nw_engine nw_engine; /* opaque */
+typedef struct nw_material_library nw_material_library; /* opaque */
 
 typedef struct nw_engine_config
 {
@@ -201,6 +249,67 @@ typedef struct nw_device_properties
     char id[NW_DEVICE_ID_SIZE];      /* for nw_engine_config.device and nw_engine_set_device() */
     char name[NW_DEVICE_NAME_SIZE];  /* display name */
 } nw_device_properties;
+
+/*
+ * A material of a library. Input (nw_material_library_add) and output (_get, _find, estimate).
+ * Placement rules, texture reference, keywords and literature references are not part of the
+ * struct: nw_material_library_add() gives a material the placement of its class, and the full
+ * description is available as JSON (nw_material_library_to_json / _add_json).
+ */
+typedef struct nw_material_definition
+{
+    uint32_t struct_size;                 /* sizeof(nw_material_definition) */
+    int32_t material_class;               /* 0 .. NW_MATERIAL_CLASS_COUNT - 1, see nw_material_class_key() */
+    int32_t viewport_style;               /* procedural viewport material, 0 (neutral) .. 10 (ceiling tile) */
+    int32_t surfaces;                     /* NW_SURFACE_* bits, at least one */
+    int32_t provenance;                   /* enum nw_provenance */
+    uint32_t estimated_fields;            /* NW_ESTIMATED_* bits */
+    int32_t match_priority;               /* 0 .. 1000, highest wins when imported names are matched */
+    int32_t is_built_in;                  /* output only (ignored by _add): 1 for a built-in material */
+    float absorption[NW_BAND_COUNT];      /* energy absorption per octave band, 0 .. 1 */
+    float scattering[NW_BAND_COUNT];      /* energy scattering per octave band, 0 .. 1 */
+    char id[NW_MATERIAL_ID_SIZE];         /* [a-z0-9][a-z0-9_-]{0,62}, not a Windows device name */
+    char name[NW_MATERIAL_NAME_SIZE];     /* UTF-8, 1 .. 127 bytes */
+} nw_material_definition;
+
+/*
+ * Read-only view of a pixel buffer (the library does not decode image files): rows from top to
+ * bottom, channels interleaved, 8 or 16 bits per channel (16 bit in native byte order). The caller
+ * owns the memory; it must stay valid during the call.
+ */
+typedef struct nw_image
+{
+    uint32_t struct_size;       /* sizeof(nw_image) */
+    uint32_t width;             /* 4 .. NW_MAX_IMAGE_DIMENSION */
+    uint32_t height;            /* 4 .. NW_MAX_IMAGE_DIMENSION */
+    uint32_t channels;          /* 1 .. 4 (a normal map needs at least 3) */
+    uint32_t bits_per_channel;  /* 8 or 16 */
+    uint32_t reserved;          /* must be 0 */
+    const void* data;           /* row_stride_bytes * height readable bytes */
+    size_t row_stride_bytes;    /* >= width * channels * (bits_per_channel / 8); stride * height <= 1 GiB */
+} nw_image;
+
+/* Input of nw_material_estimate_pbr(); initialise with nw_pbr_input_init(). */
+typedef struct nw_pbr_input
+{
+    uint32_t struct_size;           /* sizeof(nw_pbr_input) */
+    int32_t material_class;         /* 0 .. NW_MATERIAL_CLASS_COUNT - 1; supplies absorption and limits */
+    int32_t normal_convention;      /* enum nw_normal_convention (normal maps only) */
+    float tile_size_m;              /* edge length of the map in metres, 0.05 .. 20 */
+    float displacement_depth_m;     /* height range of a height map, 0 .. 0.5; 0 = value of the class */
+    uint32_t reserved;              /* must be 0 */
+    const nw_image* height;         /* preferred if not NULL */
+    const nw_image* normal;         /* used without a height map; both NULL: no map */
+} nw_pbr_input;
+
+/* Output of nw_material_estimate_pbr(); the caller sets struct_size = sizeof(nw_pbr_report). */
+typedef struct nw_pbr_report
+{
+    uint32_t struct_size;             /* sizeof(nw_pbr_report) */
+    int32_t source;                   /* enum nw_pbr_source */
+    double sigma_height_m;            /* RMS height of the surface in metres */
+    double integrability_residual;    /* normal maps: |grad h - (p, q)| / |(p, q)|, otherwise 0 */
+} nw_pbr_report;
 
 /* ---------------------------------------------------------------------------------- callbacks */
 /* Final status of every simulation pass (Ready, Failed, ...). */
@@ -307,6 +416,91 @@ NW_API nw_result nw_engine_get_status(const nw_engine* engine, nw_engine_status*
  * passes. NW_ERROR_NOT_FOUND if that GPU is not present: the wish is kept and the automatic choice
  * is used meanwhile. */
 NW_API nw_result nw_engine_set_device(nw_engine* engine, const char* device_id) NW_NOEXCEPT;
+
+/* ------------------------------------------------------------------------------------ materials
+ * Material library (phase 2): the built-in materials, materials added at run time or loaded from
+ * the user folder, JSON import and export, and the PBR estimate.
+ *
+ * - An nw_material_library is not thread-safe: functions that change it (_add, _add_json,
+ *   _load_directory) need exclusive access; read functions may run concurrently with each other.
+ *   Pointers returned by nw_material_class_key() live as long as the library (the process).
+ * - Ids of built-in materials are reserved: they cannot be added, overwritten or saved (also not to
+ *   an empty library). Only user materials can be overwritten (overwrite_user = 1).
+ * - Flag arguments are exactly 0 or 1. Output pointers marked optional may be NULL. Outputs are
+ *   only written on NW_OK (except where a function says otherwise); an input that is invalid
+ *   changes nothing.
+ * - Text output (JSON, paths): buffer == NULL (with buffer_size 0) only reports *needed. *needed is
+ *   the size including the terminating NUL. NW_ERROR_BUFFER_TOO_SMALL sets *needed and copies
+ *   nothing; NW_OK copies exactly *needed bytes.
+ * - Paths are UTF-8, NUL-terminated within NW_MAX_PATH bytes. The folder of a NULL path is the user
+ *   folder: <NOWAVE_USER_DATA_DIR>/materials if that variable is set, else the app data folder of
+ *   the operating system (%APPDATA%\NoWave\materials on Windows). It is only created by _save.
+ * - JSON text is passed as pointer and size (no NUL needed), at most NW_MAX_JSON_SIZE bytes; the
+ *   material format limits one document to 256 KiB. Documents with errors are rejected with
+ *   NW_ERROR_INVALID_ARGUMENT; nw_last_error_message() names the first error (code, JSON pointer,
+ *   text). Warnings (e.g. unknown keys) do not fail the call.
+ */
+
+/* Number of material classes (NW_MATERIAL_CLASS_COUNT). */
+NW_API nw_result nw_material_class_count(int32_t* count) NW_NOEXCEPT;
+/* Key of class `index` ("concrete", "wood_solid", ...), the class name used in JSON. */
+NW_API nw_result nw_material_class_key(int32_t index, const char** key) NW_NOEXCEPT;
+
+/* Fills *definition with the defaults: empty id and name (to be set before _add), generic class,
+ * neutral viewport style, all surfaces, absorption and scattering 0.1 in every band, priority 0,
+ * user provenance. */
+NW_API nw_result nw_material_definition_init(nw_material_definition* definition) NW_NOEXCEPT;
+/* Fills *input with the defaults (generic class, OpenGL, 1 m tile, no maps). */
+NW_API nw_result nw_pbr_input_init(nw_pbr_input* input) NW_NOEXCEPT;
+
+/* *library is set to NULL first and to the new library on NW_OK. with_built_ins 1: a copy of the
+ * built-in library (sorted by id); 0: an empty library. */
+NW_API nw_result nw_material_library_create(int32_t with_built_ins, nw_material_library** library) NW_NOEXCEPT;
+/* NULL is accepted. */
+NW_API nw_result nw_material_library_destroy(nw_material_library* library) NW_NOEXCEPT;
+NW_API nw_result nw_material_library_count(const nw_material_library* library, int32_t* count) NW_NOEXCEPT;
+/* Material `index` (0 .. count - 1); definition->struct_size must be set. */
+NW_API nw_result nw_material_library_get(const nw_material_library* library, int32_t index,
+                                         nw_material_definition* definition) NW_NOEXCEPT;
+/* Index of the material with this id; NW_ERROR_NOT_FOUND if there is none. */
+NW_API nw_result nw_material_library_find(const nw_material_library* library, const char* id,
+                                          int32_t* index) NW_NOEXCEPT;
+/* Validates and adds *definition (placement of its class); index (optional) receives its index. */
+NW_API nw_result nw_material_library_add(nw_material_library* library, const nw_material_definition* definition,
+                                         int32_t overwrite_user, int32_t* index) NW_NOEXCEPT;
+/* Parses one material document (format "nowave-material" v1) and adds it; index is optional. */
+NW_API nw_result nw_material_library_add_json(nw_material_library* library, const char* json, size_t json_size,
+                                              int32_t overwrite_user, int32_t* index) NW_NOEXCEPT;
+/* Canonical JSON of the material `id` (the format of the user folder), see the rules above. */
+NW_API nw_result nw_material_library_to_json(const nw_material_library* library, const char* id, char* buffer,
+                                             size_t buffer_size, size_t* needed) NW_NOEXCEPT;
+/* Loads the user materials of a folder (NULL = user folder; not recursive, regular .json files only,
+ * at most 1024 files of 256 KiB). A missing folder is not an error (nothing loaded). Files that
+ * cannot be used (invalid, built-in id, id taken) are counted in *rejected. loaded and rejected are
+ * optional. NW_ERROR_NOT_FOUND if the path is not a folder or the folder cannot be read, or if the
+ * user folder cannot be determined. */
+NW_API nw_result nw_material_library_load_directory(nw_material_library* library, const char* path,
+                                                    int32_t* loaded, int32_t* rejected) NW_NOEXCEPT;
+/* Writes the user material `id` as <directory>/<id>.json (NULL = user folder; the folder is created
+ * here). NW_ERROR_NOT_FOUND for an unknown id, NW_ERROR_INVALID_ARGUMENT for a built-in id,
+ * NW_ERROR_INVALID_STATE if the file exists and overwrite is 0 or the file system fails. */
+NW_API nw_result nw_material_library_save(const nw_material_library* library, const char* id,
+                                          const char* directory, int32_t overwrite) NW_NOEXCEPT;
+
+/* The user folder for materials (see above), written to buffer with the text rules above.
+ * NW_ERROR_NOT_FOUND if it cannot be determined or is longer than NW_MAX_PATH - 1 bytes. */
+NW_API nw_result nw_material_default_user_directory(char* buffer, size_t buffer_size, size_t* needed) NW_NOEXCEPT;
+
+/*
+ * PBR estimate: scattering per band from the roughness of a CC0 height or normal map, absorption
+ * from the material class. *definition becomes an ordinary material (provenance estimated) that
+ * can be edited and added with nw_material_library_add(). `library` (optional) supplies the class
+ * defaults, NULL = the built-in library. id and name must be valid as for a material. report is
+ * optional (its struct_size must be set if given). Nothing is written on an error.
+ */
+NW_API nw_result nw_material_estimate_pbr(const nw_material_library* library, const nw_pbr_input* input,
+                                          const char* id, const char* name, nw_material_definition* definition,
+                                          nw_pbr_report* report) NW_NOEXCEPT;
 
 #ifdef __cplusplus
 } /* extern "C" */

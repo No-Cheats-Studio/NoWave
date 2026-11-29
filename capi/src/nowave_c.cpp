@@ -15,6 +15,8 @@
 
 #include <nowave/nowave.h>
 
+#include "CApiCommon.h"
+
 #include <nowave/engine/Engine.h>
 #include <nowave/scene/RoomPresets.h>
 #include <nowave/version.h>
@@ -102,105 +104,10 @@ struct nw_engine
     nowave::Engine* engine = nullptr; // owned
 };
 
-namespace nowave::capi_testing
-{
-// Test hook (not exported from the shared library, see tests/capi/CApiTests.cpp).
-void setInjectedException(int kind) noexcept;
-} // namespace nowave::capi_testing
-
 namespace
 {
 using namespace nowave;
-
-// ------------------------------------------------------------------------------ error messages
-constexpr std::size_t kErrorCapacity = 1024;
-thread_local char tlsError[kErrorCapacity] = {};
-thread_local int tlsInjectedException = 0;
-
-/** Bytes of `text` that fit into `capacity` without cutting a UTF-8 sequence. */
-std::size_t utf8Prefix(std::string_view text, std::size_t capacity) noexcept
-{
-    if (text.size() <= capacity)
-        return text.size();
-    std::size_t n = capacity;
-    while (n > 0 && (static_cast<unsigned char>(text[n]) & 0xC0u) == 0x80u)
-        --n; // text[n] continues a sequence that starts before n: cut before that sequence
-    return n;
-}
-
-/** NUL-terminated copy into a fixed buffer, shortened at a UTF-8 boundary. */
-void copyText(char* destination, std::size_t size, std::string_view text) noexcept
-{
-    if (size == 0)
-        return;
-    const std::size_t n = utf8Prefix(text, size - 1);
-    std::memcpy(destination, text.data(), n);
-    destination[n] = '\0';
-}
-
-/** Sets the thread's error message from parts; never allocates. */
-nw_result fail(nw_result code, std::initializer_list<std::string_view> parts) noexcept
-{
-    std::size_t used = 0;
-    for (const std::string_view part : parts)
-    {
-        const std::size_t n = utf8Prefix(part, kErrorCapacity - 1 - used);
-        std::memcpy(tlsError + used, part.data(), n);
-        used += n;
-        if (n < part.size())
-            break;
-    }
-    tlsError[used] = '\0';
-    return code;
-}
-
-nw_result invalid(const char* function, std::string_view message) noexcept
-{
-    return fail(NW_ERROR_INVALID_ARGUMENT, { function, ": ", message });
-}
-
-nw_result invalidState(const char* function, std::string_view message) noexcept
-{
-    return fail(NW_ERROR_INVALID_STATE, { function, ": ", message });
-}
-
-struct InjectedNonStdException
-{
-};
-
-void throwIfInjected()
-{
-    switch (tlsInjectedException)
-    {
-        case 1: throw std::runtime_error("injected test exception");
-        case 2: throw std::bad_alloc();
-        case 3: throw InjectedNonStdException {};
-        default: break;
-    }
-}
-
-/** Runs `body` and turns every exception into a result code with a message. */
-template <typename Body>
-nw_result guarded(const char* function, Body&& body) noexcept
-{
-    try
-    {
-        throwIfInjected();
-        return body();
-    }
-    catch (const std::bad_alloc&)
-    {
-        return fail(NW_ERROR_OUT_OF_MEMORY, { function, ": out of memory" });
-    }
-    catch (const std::exception& exception)
-    {
-        return fail(NW_ERROR_INTERNAL, { function, ": internal error: ", exception.what() });
-    }
-    catch (...)
-    {
-        return fail(NW_ERROR_INTERNAL, { function, ": internal error: unknown exception" });
-    }
-}
+using namespace nowave::capi;
 
 // ---------------------------------------------------------------------------------- callbacks
 struct CallbackFrame
@@ -254,15 +161,10 @@ void fillStatus(const EngineStatus& in, nw_engine_status& out) noexcept
 }
 
 // ----------------------------------------------------------------------------------- arguments
-constexpr std::size_t kNoTerminator = std::numeric_limits<std::size_t>::max();
-
 /** Length of an input string, or kNoTerminator without a NUL within NW_MAX_INPUT_STRING bytes. */
 std::size_t boundedLength(const char* text) noexcept
 {
-    for (std::size_t i = 0; i < NW_MAX_INPUT_STRING; ++i)
-        if (text[i] == '\0')
-            return i;
-    return kNoTerminator;
+    return capi::boundedLength(text, NW_MAX_INPUT_STRING);
 }
 
 /** Finite and within +-NW_MAX_COORDINATE (false for NaN and Inf). */
@@ -339,14 +241,6 @@ DeviceCache& deviceCache()
 }
 } // namespace
 
-namespace nowave::capi_testing
-{
-void setInjectedException(int kind) noexcept
-{
-    tlsInjectedException = kind;
-}
-} // namespace nowave::capi_testing
-
 extern "C" {
 
 // ------------------------------------------------------------------------------------- general
@@ -374,7 +268,7 @@ const char* nw_result_string(nw_result result) NW_NOEXCEPT
 
 const char* nw_last_error_message(void) NW_NOEXCEPT
 {
-    return tlsError;
+    return lastErrorMessage();
 }
 
 nw_result nw_engine_config_init(nw_engine_config* config) NW_NOEXCEPT

@@ -7,6 +7,7 @@
 #include <nowave/nowave.h>
 
 #include <nowave/engine/Engine.h>
+#include <nowave/material/MaterialLibrary.h>
 #include <nowave/scene/RoomPresets.h>
 #include <nowave/sim/EmitterLayout.h>
 #include <nowave/version.h>
@@ -22,6 +23,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <iterator>
@@ -324,11 +326,11 @@ TEST_CASE("nw_version_string() is NOWAVE_VERSION_STRING", "[capi]")
 
 TEST_CASE("The header compiles alone as C11 and as C++ with identical struct layouts", "[capi]")
 {
-    CHECK(nw_test_prototypes_c() == 26);
-    std::vector<std::size_t> c(64), cpp(64);
+    CHECK(nw_test_prototypes_c() == 42); // 26 engine functions + 16 material functions (P2-08)
+    std::vector<std::size_t> c(128), cpp(128);
     const std::size_t nc = nw_test_layout_c(c.data(), c.size());
     const std::size_t ncpp = nw_test_layout_cpp(cpp.data(), cpp.size());
-    REQUIRE(nc == 38);
+    REQUIRE(nc == 74); // 38 engine entries + 36 material entries (P2-08)
     REQUIRE(ncpp == nc);
     c.resize(nc);
     cpp.resize(ncpp);
@@ -342,6 +344,21 @@ TEST_CASE("The header compiles alone as C11 and as C++ with identical struct lay
         CHECK(sizeof(nw_emitter) == 28);
         CHECK(sizeof(nw_material) == 28);
         CHECK(sizeof(nw_engine_status) == 24 + NW_DEVICE_ID_SIZE + NW_DEVICE_NAME_SIZE + 16);
+        // Material structs (P2-08), written out by hand from the header: no hidden padding.
+        CHECK(sizeof(nw_material_definition) == 8 * 4 + 2 * 4 * NW_BAND_COUNT + NW_MATERIAL_ID_SIZE + NW_MATERIAL_NAME_SIZE);
+        CHECK(offsetof(nw_material_definition, absorption) == 32);
+        CHECK(offsetof(nw_material_definition, scattering) == 56);
+        CHECK(offsetof(nw_material_definition, id) == 80);
+        CHECK(offsetof(nw_material_definition, name) == 144);
+        CHECK(sizeof(nw_image) == 40);
+        CHECK(offsetof(nw_image, data) == 24);
+        CHECK(offsetof(nw_image, row_stride_bytes) == 32);
+        CHECK(sizeof(nw_pbr_input) == 40);
+        CHECK(offsetof(nw_pbr_input, height) == 24);
+        CHECK(offsetof(nw_pbr_input, normal) == 32);
+        CHECK(sizeof(nw_pbr_report) == 24);
+        CHECK(offsetof(nw_pbr_report, sigma_height_m) == 8);
+        CHECK(offsetof(nw_pbr_report, integrability_residual) == 16);
     }
 }
 
@@ -868,10 +885,13 @@ TEST_CASE("get_ir: length query, too small buffer, exact buffer; prepare re-synt
     REQUIRE(nw_engine_prepare(handle.engine, 96000.0, 512) == NW_OK);
     std::size_t length96 = 0;
     REQUIRE(nw_engine_get_ir(handle.engine, 0, 0, nullptr, 0, &length96) == NW_OK);
-    CHECK(length96 == 2 * length);
+    // The length is ceil(seconds * rate) and seconds does not depend on the rate, so doubling the rate gives
+    // ceil(2x) in {2 * ceil(x) - 1, 2 * ceil(x)}. Which of the two depends on the room's tail (fraction of x).
+    CHECK(length96 + 1 >= 2 * length);
+    CHECK(length96 <= 2 * length);
     double tail96 = 0.0;
     REQUIRE(nw_engine_get_tail_seconds(handle.engine, &tail96) == NW_OK);
-    CHECK(tail96 == tail48);
+    CHECK(std::abs(tail96 - tail48) <= 1.0 / 48000.0); // the tail is length / rate, so it is quantised to one sample
     CHECK(getStatus(handle.engine).traces == 1); // no new trace
 }
 
@@ -1125,6 +1145,22 @@ TEST_CASE("No C++ exception crosses the C API: every fallible function maps it t
     nw_engine* created = nullptr;
     nw_engine_config initConfig {};
     nw_simulation_settings initSettings {};
+    // Material functions (P2-08): a library that must survive every injected exception.
+    nw_material_library* library = nullptr;
+    REQUIRE(nw_material_library_create(1, &library) == NW_OK);
+    nw_material_library* createdLibrary = nullptr;
+    nw_material_definition definition {};
+    REQUIRE(nw_material_definition_init(&definition) == NW_OK);
+    std::snprintf(definition.id, sizeof(definition.id), "injected_material");
+    std::snprintf(definition.name, sizeof(definition.name), "Injected");
+    nw_material_definition readDefinition {};
+    readDefinition.struct_size = sizeof(readDefinition);
+    nw_pbr_input pbrInput {};
+    REQUIRE(nw_pbr_input_init(&pbrInput) == NW_OK);
+    const char* const json = "{}";
+    char jsonBuffer[8] = {};
+    size_t jsonNeeded = 0;
+    int32_t materialIndex = 0;
 
     const std::vector<std::pair<const char*, std::function<nw_result()>>> calls = {
         { "config_init", [&] { return nw_engine_config_init(&initConfig); } },
@@ -1147,6 +1183,22 @@ TEST_CASE("No C++ exception crosses the C API: every fallible function maps it t
         { "get_status", [&] { return nw_engine_get_status(e, &status); } },
         { "set_device", [&] { return nw_engine_set_device(e, "cpu"); } },
         { "destroy", [&] { return nw_engine_destroy(e); } }, // the engine survives the injected throw
+        { "material_class_count", [&] { return nw_material_class_count(&count); } },
+        { "material_class_key", [&] { return nw_material_class_key(0, &key); } },
+        { "material_definition_init", [&] { return nw_material_definition_init(&definition); } },
+        { "pbr_input_init", [&] { return nw_pbr_input_init(&pbrInput); } },
+        { "material_library_create", [&] { return nw_material_library_create(1, &createdLibrary); } },
+        { "material_library_count", [&] { return nw_material_library_count(library, &count); } },
+        { "material_library_get", [&] { return nw_material_library_get(library, 0, &readDefinition); } },
+        { "material_library_find", [&] { return nw_material_library_find(library, "concrete", &materialIndex); } },
+        { "material_library_add", [&] { return nw_material_library_add(library, &definition, 0, &materialIndex); } },
+        { "material_library_add_json", [&] { return nw_material_library_add_json(library, json, 2, 0, &materialIndex); } },
+        { "material_library_to_json", [&] { return nw_material_library_to_json(library, "concrete", jsonBuffer, sizeof(jsonBuffer), &jsonNeeded); } },
+        { "material_library_load_directory", [&] { return nw_material_library_load_directory(library, "no_such_folder_nowave", nullptr, nullptr); } },
+        { "material_library_save", [&] { return nw_material_library_save(library, "injected_material", "no_such_folder_nowave", 0); } },
+        { "material_default_user_directory", [&] { return nw_material_default_user_directory(jsonBuffer, sizeof(jsonBuffer), &jsonNeeded); } },
+        { "material_estimate_pbr", [&] { return nw_material_estimate_pbr(library, &pbrInput, "injected_estimate", "Injected", &readDefinition, nullptr); } },
+        { "material_library_destroy", [&] { return nw_material_library_destroy(library); } }, // the library survives the injected throw
     };
     const struct
     {
@@ -1168,6 +1220,12 @@ TEST_CASE("No C++ exception crosses the C API: every fallible function maps it t
         }
     }
     CHECK(created == nullptr);
+    CHECK(createdLibrary == nullptr);
+    // The library survived every injected exception and still works (nothing was added).
+    int32_t libraryCount = 0;
+    REQUIRE(nw_material_library_count(library, &libraryCount) == NW_OK);
+    CHECK(libraryCount == static_cast<int32_t>(MaterialLibrary::builtIn().size()));
+    CHECK(nw_material_library_destroy(library) == NW_OK);
     // Without the hook everything works again on the same engine.
     setDefaultScene(e);
     CHECK(nw_engine_simulate(e) == NW_OK);

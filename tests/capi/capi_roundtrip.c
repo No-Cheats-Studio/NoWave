@@ -1,6 +1,7 @@
 /*
  * C API round trip in plain C11 against the shared library NoWave::c_shared (phase-1 P10):
- * create -> mesh -> simulate -> get_ir -> process -> destroy, with callbacks and a user pointer.
+ * create -> mesh -> simulate -> get_ir -> process -> destroy, with callbacks and a user pointer;
+ * then the material functions (phase-2 P2-08, check_materials()).
  * Independent expectations: the version from CMake, the normalisation rule E1 (per receiver the
  * IR energy is 1), and convolution of a unit impulse returns the impulse response itself.
  * Exit code 0 = passed; every failed check is printed with its line.
@@ -81,6 +82,126 @@ static double energy(const float* h, size_t length)
     for (n = 0; n < length; ++n)
         sum += (double)h[n] * (double)h[n];
     return sum;
+}
+
+/*
+ * Materials (phase-2 P2-08), plain C against the shared library: create a library -> read a built-in
+ * material as JSON -> add it as a user material under another id -> estimate a material from a
+ * synthetic height map -> add it -> write both as JSON -> destroy. Independent expectations: the
+ * exported text of the copy equals the text of the original except for the id, scattering of a
+ * rough map is above that of a flat one, and the C API refuses what the format forbids.
+ */
+static int check_materials(void)
+{
+    enum { kMap = 32 };
+    nw_material_library* library = NULL;
+    nw_material_definition definition;
+    nw_material_definition flat;
+    nw_material_definition rough;
+    nw_pbr_input input;
+    nw_pbr_report report;
+    nw_image image;
+    unsigned char pixels[kMap * kMap];
+    int32_t count = 0;
+    int32_t index = -1;
+    size_t needed = 0;
+    size_t original_length = 0;
+    char* original = NULL;
+    char* copy = NULL;
+    char* estimated = NULL;
+    char copy_id[NW_MATERIAL_ID_SIZE];
+    char* at;
+    int x, y;
+
+    REQUIRE(nw_material_library_create(1, &library) == NW_OK);
+    REQUIRE(library != NULL);
+    REQUIRE(nw_material_library_count(library, &count) == NW_OK);
+    CHECK(count > 0);
+    memset(&definition, 0, sizeof(definition));
+    REQUIRE(nw_material_library_get(library, 0, &definition) == NW_ERROR_INVALID_ARGUMENT); /* struct_size not set */
+    REQUIRE(nw_material_definition_init(&definition) == NW_OK);
+    REQUIRE(nw_material_library_get(library, 0, &definition) == NW_OK);
+    CHECK(definition.is_built_in == 1);
+
+    /* The built-in material as JSON (size query first, then the text). */
+    REQUIRE(nw_material_library_to_json(library, definition.id, NULL, 0, &needed) == NW_OK);
+    original = (char*)malloc(needed);
+    copy = (char*)malloc(needed);
+    REQUIRE(original != NULL && copy != NULL);
+    CHECK(nw_material_library_to_json(library, definition.id, original, needed - 1, &needed) == NW_ERROR_BUFFER_TOO_SMALL);
+    REQUIRE(nw_material_library_to_json(library, definition.id, original, needed, &needed) == NW_OK);
+    original_length = strlen(original);
+    CHECK(original_length + 1 == needed);
+
+    /* Another id: the same text with the last character of the id replaced by '_'. */
+    memcpy(copy_id, definition.id, strlen(definition.id) + 1);
+    copy_id[strlen(copy_id) - 1] = '_';
+    memcpy(copy, original, original_length + 1);
+    at = strstr(copy, definition.id);
+    REQUIRE(at != NULL);
+    at[strlen(definition.id) - 1] = '_';
+    /* The original carries a built-in id: reserved (E6). */
+    CHECK(nw_material_library_add_json(library, original, original_length, 0, &index) == NW_ERROR_INVALID_ARGUMENT);
+    REQUIRE(nw_material_library_add_json(library, copy, original_length, 0, &index) == NW_OK);
+    CHECK(index == count);
+    REQUIRE(nw_material_library_find(library, copy_id, &index) == NW_OK);
+    CHECK(index == count);
+    {
+        char* again = (char*)malloc(needed);
+        REQUIRE(again != NULL);
+        REQUIRE(nw_material_library_to_json(library, copy_id, again, needed, &needed) == NW_OK);
+        CHECK(strcmp(again, copy) == 0); /* canonical text: add_json then to_json is byte for byte */
+        free(again);
+    }
+
+    /* PBR: a flat map and a rough one (8 bit height maps, 32 x 32). */
+    memset(pixels, 128, sizeof(pixels));
+    memset(&image, 0, sizeof(image));
+    image.struct_size = (uint32_t)sizeof(image);
+    image.width = kMap;
+    image.height = kMap;
+    image.channels = 1;
+    image.bits_per_channel = 8;
+    image.data = pixels;
+    image.row_stride_bytes = kMap;
+    REQUIRE(nw_pbr_input_init(&input) == NW_OK);
+    input.material_class = 0; /* concrete */
+    input.height = &image;
+    input.displacement_depth_m = 0.01f;
+    memset(&report, 0, sizeof(report));
+    report.struct_size = (uint32_t)sizeof(report);
+    REQUIRE(nw_material_estimate_pbr(library, &input, "rt_flat", "Flat", &flat, &report) == NW_OK);
+    CHECK(report.source == NW_PBR_SOURCE_HEIGHT);
+    CHECK(report.sigma_height_m == 0.0);
+    for (y = 0; y < kMap; ++y)
+        for (x = 0; x < kMap; ++x)
+            pixels[y * kMap + x] = (unsigned char)(((x * 7 + y * 13) % 5) * 60);
+    REQUIRE(nw_material_estimate_pbr(library, &input, "rt_rough", "Rough", &rough, &report) == NW_OK);
+    CHECK(report.sigma_height_m > 0.0);
+    CHECK(rough.scattering[5] > flat.scattering[5]); /* 4 kHz sees the roughness */
+    CHECK(rough.provenance == NW_PROVENANCE_ESTIMATED);
+    CHECK(rough.estimated_fields == (NW_ESTIMATED_ABSORPTION | NW_ESTIMATED_SCATTERING));
+    REQUIRE(nw_material_library_add(library, &rough, 0, &index) == NW_OK);
+    CHECK(nw_material_library_add(library, &rough, 0, &index) == NW_ERROR_INVALID_STATE); /* id taken */
+    REQUIRE(nw_material_library_to_json(library, "rt_rough", NULL, 0, &needed) == NW_OK);
+    estimated = (char*)malloc(needed);
+    REQUIRE(estimated != NULL);
+    REQUIRE(nw_material_library_to_json(library, "rt_rough", estimated, needed, &needed) == NW_OK);
+    CHECK(strstr(estimated, "rt_rough") != NULL);
+    CHECK(strstr(estimated, "estimated") != NULL);
+
+    /* The format refuses what it forbids: a built-in id, an unknown map size. */
+    memcpy(flat.id, definition.id, strlen(definition.id) + 1);
+    CHECK(nw_material_library_add(library, &flat, 0, &index) == NW_ERROR_INVALID_ARGUMENT);
+    image.width = NW_MAX_IMAGE_DIMENSION + 1;
+    CHECK(nw_material_estimate_pbr(library, &input, "rt_big", "Big", &flat, &report) == NW_ERROR_INVALID_ARGUMENT);
+    CHECK(strlen(nw_last_error_message()) > 0);
+
+    CHECK(nw_material_library_destroy(library) == NW_OK);
+    free(original);
+    free(copy);
+    free(estimated);
+    return 0;
 }
 
 int main(void)
@@ -238,6 +359,8 @@ int main(void)
     CHECK(nw_engine_destroy(engine) == NW_OK);
     free(irs[0]);
     free(irs[1]);
+
+    REQUIRE(check_materials() == 0);
 
     if (failures != 0)
     {
