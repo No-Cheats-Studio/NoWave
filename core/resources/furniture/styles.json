@@ -1,5 +1,92 @@
 {
   "format": "nowave-furniture-styles",
   "version": 1,
-  "styles": []
+  "styles": [
+    {
+      "key": "classroom",
+      "rows": { "frontWall": 0, "aisleWidthM": 0.9, "rowSpacingM": 1.1 },
+      "entries": [
+        { "item": "school_desk", "weight": 10, "minPer100M2": 18, "maxPer100M2": 28 },
+        { "item": "teacher_desk", "weight": 6, "minPer100M2": 2, "maxPer100M2": 3 },
+        { "item": "bookshelf", "weight": 2, "minPer100M2": 2, "maxPer100M2": 4 },
+        { "item": "cabinet_low", "weight": 2, "minPer100M2": 2, "maxPer100M2": 3 },
+        { "item": "wardrobe", "weight": 1, "minPer100M2": 0, "maxPer100M2": 2 }
+      ]
+    },
+    {
+      "key": "concert",
+      "rows": { "frontWall": 0, "aisleWidthM": 1.2, "rowSpacingM": 1.0 },
+      "entries": [
+        { "item": "audience_row", "weight": 10, "minPer100M2": 6, "maxPer100M2": 9 },
+        { "item": "stage_riser", "weight": 8, "minPer100M2": 1, "maxPer100M2": 2 },
+        { "item": "grand_piano", "weight": 3, "minPer100M2": 0, "maxPer100M2": 1 },
+        { "item": "bench", "weight": 1, "minPer100M2": 0, "maxPer100M2": 3 }
+      ]
+    },
+    {
+      "key": "garage",
+      "entries": [
+        { "item": "car", "weight": 10, "minPer100M2": 3, "maxPer100M2": 4 },
+        { "item": "cabinet_low", "weight": 3, "minPer100M2": 2, "maxPer100M2": 4 },
+        { "item": "bookshelf", "weight": 2, "minPer100M2": 2, "maxPer100M2": 4 },
+        { "item": "equipment_rack", "weight": 1, "minPer100M2": 1, "maxPer100M2": 2 },
+        { "item": "bench", "weight": 1, "minPer100M2": 1, "maxPer100M2": 2 }
+      ]
+    },
+    {
+      "key": "lobby",
+      "entries": [
+        { "item": "reception_desk", "weight": 8, "minPer100M2": 1, "maxPer100M2": 2 },
+        { "item": "sofa", "weight": 5, "minPer100M2": 2, "maxPer100M2": 4 },
+        { "item": "armchair", "weight": 4, "minPer100M2": 3, "maxPer100M2": 6 },
+        { "item": "coffee_table", "weight": 3, "minPer100M2": 2, "maxPer100M2": 4 },
+        { "item": "bench", "weight": 3, "minPer100M2": 2, "maxPer100M2": 5 },
+        { "item": "chair", "weight": 2, "minPer100M2": 2, "maxPer100M2": 4 }
+      ]
+    },
+    {
+      "key": "living",
+      "entries": [
+        { "item": "sofa", "weight": 8, "minPer100M2": 3, "maxPer100M2": 5 },
+        { "item": "armchair", "weight": 5, "minPer100M2": 3, "maxPer100M2": 5 },
+        { "item": "coffee_table", "weight": 5, "minPer100M2": 2, "maxPer100M2": 3 },
+        { "item": "bookshelf", "weight": 4, "minPer100M2": 3, "maxPer100M2": 6 },
+        { "item": "dining_table", "weight": 3, "minPer100M2": 1, "maxPer100M2": 3 },
+        { "item": "chair", "weight": 3, "minPer100M2": 4, "maxPer100M2": 8 },
+        { "item": "cabinet_low", "weight": 2, "minPer100M2": 2, "maxPer100M2": 5 },
+        { "item": "wardrobe", "weight": 1, "minPer100M2": 0, "maxPer100M2": 2 },
+        { "item": "bed", "weight": 1, "minPer100M2": 0, "maxPer100M2": 1.5 }
+      ]
+    },
+    {
+      "key": "none",
+      "entries": []
+    },
+    {
+      "key": "office",
+      "entries": [
+        { "item": "desk", "weight": 8, "minPer100M2": 8, "maxPer100M2": 12 },
+        { "item": "chair", "weight": 6, "minPer100M2": 8, "maxPer100M2": 12 },
+        { "item": "cabinet_low", "weight": 3, "minPer100M2": 2, "maxPer100M2": 5 },
+        { "item": "bookshelf", "weight": 3, "minPer100M2": 2, "maxPer100M2": 5 },
+        { "item": "wardrobe", "weight": 1, "minPer100M2": 0, "maxPer100M2": 2 },
+        { "item": "sofa", "weight": 1, "minPer100M2": 1, "maxPer100M2": 2 },
+        { "item": "coffee_table", "weight": 1, "minPer100M2": 1, "maxPer100M2": 2 }
+      ]
+    },
+    {
+      "key": "studio",
+      "entries": [
+        { "item": "mixing_console", "weight": 8, "minPer100M2": 2, "maxPer100M2": 4 },
+        { "item": "monitor_stand", "weight": 6, "minPer100M2": 4, "maxPer100M2": 8 },
+        { "item": "corner_bass_trap", "weight": 5, "minPer100M2": 3, "maxPer100M2": 5 },
+        { "item": "equipment_rack", "weight": 4, "minPer100M2": 2, "maxPer100M2": 4 },
+        { "item": "desk", "weight": 3, "minPer100M2": 2, "maxPer100M2": 4 },
+        { "item": "piano_upright", "weight": 2, "minPer100M2": 1, "maxPer100M2": 3 },
+        { "item": "sofa", "weight": 2, "minPer100M2": 2, "maxPer100M2": 4 },
+        { "item": "chair", "weight": 2, "minPer100M2": 3, "maxPer100M2": 6 },
+        { "item": "cabinet_low", "weight": 1, "minPer100M2": 2, "maxPer100M2": 4 }
+      ]
+    }
+  ]
 }

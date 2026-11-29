@@ -1,5 +1,162 @@
 {
   "format": "nowave-furniture-catalog",
   "version": 1,
-  "items": []
+  "items": [
+    {
+      "key": "armchair", "name": "Armchair", "mode": "free", "frontClearanceM": 0.3, "minDistanceM": 0.1,
+      "parts": [
+        { "shape": "box", "size": [0.85, 0.45, 0.85], "offset": [0, 0, 0], "material": "upholstery" },
+        { "shape": "box", "size": [0.85, 0.4, 0.2], "offset": [0, 0.45, 0.325], "material": "upholstery" }
+      ]
+    },
+    {
+      "key": "audience_row", "name": "Audience row", "mode": "rows", "frontClearanceM": 0, "minDistanceM": 0,
+      "parts": [
+        { "shape": "box", "size": [2.0, 0.9, 0.5], "offset": [0, 0, 0], "material": "audience" }
+      ]
+    },
+    {
+      "key": "bed", "name": "Bed", "mode": "wall", "frontClearanceM": 0.3, "minDistanceM": 0.1,
+      "parts": [
+        { "shape": "box", "size": [1.6, 0.5, 1.9], "offset": [0, 0, -0.05], "material": "upholstery" },
+        { "shape": "box", "size": [1.6, 1.0, 0.1], "offset": [0, 0, 0.95], "material": "wood_panel" }
+      ]
+    },
+    {
+      "key": "bench", "name": "Bench", "mode": "wall", "frontClearanceM": 0.3, "minDistanceM": 0.1,
+      "parts": [
+        { "shape": "box", "size": [1.5, 0.45, 0.4], "offset": [0, 0, 0], "material": "solid_wood" }
+      ]
+    },
+    {
+      "key": "bookshelf", "name": "Bookshelf", "mode": "wall", "frontClearanceM": 0.3, "minDistanceM": 0.05,
+      "parts": [
+        { "shape": "box", "size": [1.0, 2.0, 0.3], "offset": [0, 0, 0], "material": "wood_panel" }
+      ]
+    },
+    {
+      "key": "cabinet_low", "name": "Low cabinet", "mode": "wall", "frontClearanceM": 0.3, "minDistanceM": 0.05,
+      "parts": [
+        { "shape": "box", "size": [1.4, 0.8, 0.45], "offset": [0, 0, 0], "material": "wood_panel" }
+      ]
+    },
+    {
+      "key": "car", "name": "Car", "mode": "free", "frontClearanceM": 0, "minDistanceM": 0.3,
+      "parts": [
+        { "shape": "box", "size": [1.8, 0.8, 4.4], "offset": [0, 0, 0], "material": "metal" },
+        { "shape": "box", "size": [1.6, 0.55, 2.2], "offset": [0, 0.8, 0.2], "material": "glass_window" }
+      ]
+    },
+    {
+      "key": "chair", "name": "Chair", "mode": "free", "frontClearanceM": 0.15, "minDistanceM": 0.05,
+      "parts": [
+        { "shape": "box", "size": [0.45, 0.45, 0.4], "offset": [0, 0, -0.025], "material": "solid_wood" },
+        { "shape": "box", "size": [0.45, 0.45, 0.05], "offset": [0, 0.45, 0.2], "material": "solid_wood" }
+      ]
+    },
+    {
+      "key": "coffee_table", "name": "Coffee table", "mode": "center", "frontClearanceM": 0, "minDistanceM": 0.3,
+      "parts": [
+        { "shape": "box", "size": [0.9, 0.34, 0.45], "offset": [0, 0, 0], "material": "solid_wood" },
+        { "shape": "box", "size": [1.0, 0.04, 0.55], "offset": [0, 0.34, 0], "material": "solid_wood" }
+      ]
+    },
+    {
+      "key": "corner_bass_trap", "name": "Corner bass trap", "mode": "corner", "frontClearanceM": 0, "minDistanceM": 0,
+      "parts": [
+        { "shape": "prism", "size": [0.6, 2.0, 0.6], "offset": [0, 0, 0], "material": "mineral_wool" }
+      ]
+    },
+    {
+      "key": "desk", "name": "Desk", "mode": "wall", "frontClearanceM": 0.5, "minDistanceM": 0.1,
+      "parts": [
+        { "shape": "box", "size": [1.4, 0.04, 0.7], "offset": [0, 0.72, 0], "material": "wood_panel" },
+        { "shape": "box", "size": [0.4, 0.72, 0.6], "offset": [0.5, 0, 0], "material": "wood_panel" },
+        { "shape": "box", "size": [0.05, 0.72, 0.6], "offset": [-0.65, 0, 0], "material": "wood_panel" }
+      ]
+    },
+    {
+      "key": "dining_table", "name": "Dining table", "mode": "center", "frontClearanceM": 0, "minDistanceM": 0.5,
+      "parts": [
+        { "shape": "box", "size": [1.4, 0.72, 0.7], "offset": [0, 0, 0], "material": "solid_wood" },
+        { "shape": "box", "size": [1.6, 0.04, 0.9], "offset": [0, 0.72, 0], "material": "solid_wood" }
+      ]
+    },
+    {
+      "key": "equipment_rack", "name": "Equipment rack", "mode": "wall", "frontClearanceM": 0.4, "minDistanceM": 0.05,
+      "parts": [
+        { "shape": "box", "size": [0.6, 1.8, 0.6], "offset": [0, 0, 0], "material": "metal" }
+      ]
+    },
+    {
+      "key": "grand_piano", "name": "Grand piano", "mode": "free", "frontClearanceM": 0.2, "minDistanceM": 0.3,
+      "parts": [
+        { "shape": "box", "size": [1.5, 0.95, 1.6], "offset": [0, 0, -0.2], "material": "solid_wood" },
+        { "shape": "box", "size": [0.9, 0.5, 0.4], "offset": [0, 0, 0.8], "material": "upholstery" }
+      ]
+    },
+    {
+      "key": "mixing_console", "name": "Mixing console", "mode": "center", "frontClearanceM": 0.4, "minDistanceM": 0.2,
+      "parts": [
+        { "shape": "box", "size": [1.5, 0.75, 0.7], "offset": [0, 0, 0.05], "material": "solid_wood" },
+        { "shape": "box", "size": [1.5, 0.2, 0.25], "offset": [0, 0.75, -0.2], "material": "metal" }
+      ]
+    },
+    {
+      "key": "monitor_stand", "name": "Monitor stand", "mode": "wall", "frontClearanceM": 0.2, "minDistanceM": 0.05,
+      "parts": [
+        { "shape": "box", "size": [0.12, 1.0, 0.12], "offset": [0, 0, 0], "material": "metal" },
+        { "shape": "box", "size": [0.3, 0.4, 0.3], "offset": [0, 1.0, 0], "material": "wood_panel" }
+      ]
+    },
+    {
+      "key": "piano_upright", "name": "Upright piano", "mode": "wall", "frontClearanceM": 0.5, "minDistanceM": 0.1,
+      "parts": [
+        { "shape": "box", "size": [1.5, 1.25, 0.6], "offset": [0, 0, 0], "material": "solid_wood" }
+      ]
+    },
+    {
+      "key": "reception_desk", "name": "Reception desk", "mode": "free", "frontClearanceM": 0.5, "minDistanceM": 0.3,
+      "parts": [
+        { "shape": "box", "size": [2.0, 1.05, 0.7], "offset": [0, 0, 0], "material": "wood_panel" },
+        { "shape": "box", "size": [2.2, 0.05, 0.8], "offset": [0, 1.05, 0], "material": "solid_wood" }
+      ]
+    },
+    {
+      "key": "school_desk", "name": "School desk with chair", "mode": "rows", "frontClearanceM": 0, "minDistanceM": 0,
+      "parts": [
+        { "shape": "box", "size": [0.5, 0.72, 0.4], "offset": [0, 0, -0.25], "material": "solid_wood" },
+        { "shape": "box", "size": [0.6, 0.04, 0.5], "offset": [0, 0.72, -0.2], "material": "wood_panel" },
+        { "shape": "box", "size": [0.4, 0.45, 0.4], "offset": [0, 0, 0.25], "material": "solid_wood" }
+      ]
+    },
+    {
+      "key": "sofa", "name": "Sofa", "mode": "wall", "frontClearanceM": 0.3, "minDistanceM": 0.1,
+      "parts": [
+        { "shape": "box", "size": [2.0, 0.45, 0.9], "offset": [0, 0, 0], "material": "upholstery" },
+        { "shape": "box", "size": [2.0, 0.4, 0.25], "offset": [0, 0.45, 0.325], "material": "upholstery" },
+        { "shape": "box", "size": [0.2, 0.25, 0.65], "offset": [-0.9, 0.45, -0.125], "material": "upholstery" },
+        { "shape": "box", "size": [0.2, 0.25, 0.65], "offset": [0.9, 0.45, -0.125], "material": "upholstery" }
+      ]
+    },
+    {
+      "key": "stage_riser", "name": "Stage riser", "mode": "wall", "frontClearanceM": 0.2, "minDistanceM": 0.1,
+      "parts": [
+        { "shape": "box", "size": [3.0, 0.6, 2.0], "offset": [0, 0, 0], "material": "wood_panel" }
+      ]
+    },
+    {
+      "key": "teacher_desk", "name": "Teacher desk", "mode": "wall", "frontClearanceM": 0.5, "minDistanceM": 0.1,
+      "parts": [
+        { "shape": "box", "size": [1.4, 0.72, 0.7], "offset": [0, 0, 0], "material": "wood_panel" },
+        { "shape": "box", "size": [1.5, 0.04, 0.8], "offset": [0, 0.72, 0], "material": "solid_wood" }
+      ]
+    },
+    {
+      "key": "wardrobe", "name": "Wardrobe", "mode": "wall", "frontClearanceM": 0.5, "minDistanceM": 0.05,
+      "parts": [
+        { "shape": "box", "size": [1.2, 2.1, 0.6], "offset": [0, 0, 0], "material": "wood_panel" }
+      ]
+    }
+  ]
 }
