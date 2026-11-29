@@ -18,9 +18,11 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <numbers>
 #include <random>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -339,6 +341,77 @@ TEST_CASE("Normalisation sets the summed path energy per receiver to one", "[syn
     silent.resize(1, 1, 16);
     normalize(silent, NormalizationMode::PerReceiver);
     CHECK(pathEnergy(silent, 0, 0) == 0.0);
+}
+
+TEST_CASE("Normalisation per source group: every group reaches each receiver with the energy 1 (P3-Q2)",
+          "[synthesis][level][sources]")
+{
+    // 2 receivers x 5 sources of different energy; groups 0 0 1 3 3 (group 2 has no source).
+    ImpulseResponseSet raw;
+    raw.resize(2, 5, 64);
+    std::mt19937 random(7u);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    for (int m = 0; m < 2; ++m)
+        for (int k = 0; k < 5; ++k)
+            for (int n = 0; n < raw.length; ++n)
+                raw.path(m, k)[n] = 0.1f * static_cast<float>(k + 1 + 3 * m) * uniform(random);
+    const std::vector<std::uint8_t> groups { 0, 0, 1, 3, 3 };
+
+    auto grouped = raw;
+    normalize(grouped, NormalizationMode::PerReceiver, groups);
+    for (int m = 0; m < 2; ++m)
+    {
+        double energy[4] = {};
+        for (int k = 0; k < 5; ++k)
+            energy[groups[static_cast<std::size_t>(k)]] += pathEnergy(grouped, m, k);
+        for (const int g : { 0, 1, 3 })
+            CHECK_THAT(energy[g], WithinAbs(1.0, 1e-6));
+        // The shares inside a group stay as simulated (one scale per group and receiver; the
+        // scaled samples are rounded to float, hence 1e-6 relative).
+        const double before = pathEnergy(raw, m, 0) / pathEnergy(raw, m, 1);
+        CHECK_THAT(pathEnergy(grouped, m, 0) / pathEnergy(grouped, m, 1), WithinAbs(before, 1e-6 * before));
+    }
+
+    // Counter-check: one group for all (the phase-1 rule) gives each group far less than 1.
+    auto oneGroup = raw;
+    normalize(oneGroup, NormalizationMode::PerReceiver);
+    for (int m = 0; m < 2; ++m)
+        CHECK(pathEnergy(oneGroup, m, 0) + pathEnergy(oneGroup, m, 1) < 0.5);
+
+    // Empty groups and all-zero groups are the phase-1 rule bit for bit: the reference is the
+    // formula as it stood before groups (sum over all sources per receiver, one float scale).
+    auto reference = raw;
+    for (int m = 0; m < reference.numReceivers; ++m)
+    {
+        double sum = 0.0;
+        for (int k = 0; k < reference.numSources; ++k)
+            for (int n = 0; n < reference.length; ++n)
+                sum += static_cast<double>(reference.path(m, k)[n]) * static_cast<double>(reference.path(m, k)[n]);
+        const float scale = static_cast<float>(1.0 / std::sqrt(sum));
+        for (int k = 0; k < reference.numSources; ++k)
+            for (int n = 0; n < reference.length; ++n)
+                reference.path(m, k)[n] *= scale;
+    }
+    CHECK(oneGroup.data == reference.data);
+    auto zeros = raw;
+    normalize(zeros, NormalizationMode::PerReceiver, std::vector<std::uint8_t>(5, 0));
+    CHECK(zeros.data == reference.data);
+
+    // A group without energy stays silent; the others are still normalised.
+    auto partlySilent = raw;
+    std::fill(partlySilent.path(1, 2), partlySilent.path(1, 2) + partlySilent.length, 0.0f);
+    normalize(partlySilent, NormalizationMode::PerReceiver, groups);
+    CHECK(pathEnergy(partlySilent, 1, 2) == 0.0);
+    CHECK_THAT(pathEnergy(partlySilent, 1, 3) + pathEnergy(partlySilent, 1, 4), WithinAbs(1.0, 1e-6));
+
+    // None ignores the groups; a wrong number of groups throws and changes nothing.
+    auto none = raw;
+    normalize(none, NormalizationMode::None, groups);
+    CHECK(none.data == raw.data);
+    auto wrong = raw;
+    CHECK_THROWS_AS(normalize(wrong, NormalizationMode::PerReceiver, std::vector<std::uint8_t> { 0, 1 }),
+                    std::invalid_argument);
+    CHECK(wrong.data == raw.data);
 }
 
 TEST_CASE("IR length follows the -60 dB criterion, the 10 s cap and the budget", "[synthesis]")

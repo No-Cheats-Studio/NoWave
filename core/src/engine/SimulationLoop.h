@@ -39,7 +39,10 @@ struct SimulationInputs
     SimulationSettings settings;
 };
 
-/** True if `current` differs from `last` enough for a new trace (1 cm per axis, 1 degree, ...). */
+/**
+ * True if `current` differs from `last` enough for a new trace (1 cm per axis, 1 degree, ...).
+ * With source slots a change of the slots counts, of an inactive source's emitter not.
+ */
 bool significantChange(const SimulationInputs& current, const SimulationInputs& last) noexcept;
 
 /**
@@ -48,7 +51,16 @@ bool significantChange(const SimulationInputs& current, const SimulationInputs& 
  * the tail are published under resultMutex. Callbacks run inside the pass, so passMutex is held
  * (never inputMutex or resultMutex); no member a callback may call takes passMutex: simulate()
  * and prepare() see the running pass and fail or defer the resynthesis, stop() from the thread
- * fails.
+ * fails. stop() and detach() from another thread wait for the pass and so for its callbacks
+ * (lock inversion if the caller holds a lock a callback takes, see Engine).
+ *
+ * Idle load (review R2-5b, P3-02): the thread waits without a timeout while at most one kernel
+ * set is alive (nothing to free) and only polls every 40 ms while more are alive. Only this
+ * thread builds kernel sets while it runs, so the count cannot rise behind its back. Every
+ * input change, a resynthesis request and stop() wake it through `wake`.
+ *
+ * Source slots: a pass traces only the active sources (compacted), synthesises and normalises
+ * them per group and expands the IR set back into the slot order with silent inactive paths.
  */
 class SimulationLoop : public std::enable_shared_from_this<SimulationLoop>
 {
@@ -61,6 +73,8 @@ public:
 
     void setScene(std::shared_ptr<const RoomMesh> scene);
     bool setEmitters(std::span<const Emitter> sources, std::span<const Emitter> receivers);
+    bool setEmitters(std::span<const Emitter> sources, std::span<const Emitter> receivers,
+                     std::span<const SourceSlot> slots);
     void setSettings(const SimulationSettings& settings);
     void setCallbacks(StatusCallback onStatus, IrReadyCallback onIrReady);
     void setDevice(const DeviceId& device);
@@ -100,6 +114,8 @@ private:
     };
 
     static void threadMain(std::shared_ptr<SimulationLoop> self);
+    bool storeEmitters(std::span<const Emitter> sources, std::span<const Emitter> receivers,
+                       std::span<const SourceSlot> slots);
     void run();
     Snapshot takeSnapshot();
 
@@ -145,10 +161,11 @@ private:
     // Pass state (passMutex).
     std::mutex passMutex;
     std::unique_ptr<RaytraceBackend> backend;
-    std::uint64_t appliedDeviceGeneration = 0;
+    std::uint64_t appliedDeviceGeneration = 0;    // device wish the backend (or the last pass) used
     std::shared_ptr<const RoomMesh> sceneOnBackend;
     std::optional<SimulationInputs> lastTraced;
     std::shared_ptr<const EnergyResponse> energy; // cached for the resynthesis at a new rate
+    std::vector<SourceSlot> energySlots;          // slots of the inputs `energy` was traced for
     bool silencePublished = true;                 // the audio path plays no IR
 
     // Results (resultMutex).

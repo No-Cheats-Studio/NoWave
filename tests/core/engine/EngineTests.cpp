@@ -4,7 +4,9 @@
 // and on the GPU the device switch, the CPU fallback after a device loss mid-trace and the time
 // slices of the dispatches (review R1-W3). Also exceptions in a pass, injected through the fault
 // hook of the engine (reviews R1-W1, R2-W1), a sample-rate change while the thread runs (R2-W2)
-// and NaN/Inf in the input (R2).
+// and NaN/Inf in the input (R2). Phase 3 (P3-02): the 8 source slots (inactive slots cost no
+// trace and stay silent, [sources]), the idle load of the simulation thread and a restart without
+// a new trace ([idle]).
 
 #include "SimTestScenes.h"
 
@@ -22,6 +24,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -34,6 +37,7 @@
 #include <new>
 #include <optional>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1239,4 +1243,226 @@ TEST_CASE("GPU dispatches run in short time slices; the result does not depend o
     CHECK(maxRelative < 1e-5);
     for (std::size_t i = 0; i < sliced.direct.size(); ++i)
         CHECK(sliced.direct[i].energy == fine.direct[i].energy);
+}
+
+// ----------------------------------------------------------------------- source slots (P3-02)
+namespace
+{
+/** Main SpeakerBox -> Ears plus sidechain n + 1 of the given type (nullopt: off); 8 slots. */
+EmitterLayout slottedStereo(const std::array<std::optional<OutputType>, 3>& sidechains)
+{
+    MultiSourceSetup setup;
+    setup.receiverAndMain.outputType = OutputType::SpeakerBox;
+    setup.receiverAndMain.inputType = InputType::Ears;
+    const EmitterPose poses[3] = { { { -2.0f, 1.5f, 1.5f }, 90.0f, 0.0f },
+                                   { { -2.0f, 1.5f, -1.5f }, 90.0f, 0.0f },
+                                   { { 0.0f, 1.5f, -2.0f }, 45.0f, 0.0f } };
+    for (std::size_t n = 0; n < sidechains.size(); ++n)
+        if (sidechains[n])
+            setup.groups[n + 1] = { true, *sidechains[n], poses[n], {} };
+    return makeSlottedEmitterLayout(setup);
+}
+} // namespace
+
+TEST_CASE("Source slots: inactive slots cost no trace and stay silent, every group gets the energy 1",
+          "[engine][sources]")
+{
+    Engine engine(cpuConfig(kMaxSources, 2));
+    engine.setScene(studio());
+    engine.setSettings(quickSettings());
+    const EmitterLayout layout = slottedStereo({ OutputType::Vocal, std::nullopt, std::nullopt });
+    REQUIRE(layout.slots.size() == static_cast<std::size_t>(kMaxSources));
+
+    // One slot per source, at least one active, groups 0 .. kMaxSources - 1, every emitter valid.
+    CHECK_FALSE(engine.setEmitters(layout.sources, layout.receivers,
+                                   std::span<const SourceSlot>(layout.slots).first(kMaxSources - 1)));
+    CHECK_FALSE(engine.setEmitters(layout.sources, layout.receivers,
+                                   std::vector<SourceSlot>(layout.slots.size(), SourceSlot { false, 0 })));
+    auto badGroup = layout.slots;
+    badGroup[5].group = kMaxSources;
+    CHECK_FALSE(engine.setEmitters(layout.sources, layout.receivers, badGroup));
+    auto brokenInactive = layout.sources;
+    brokenInactive[7].position.x = std::nanf("");
+    CHECK_FALSE(engine.setEmitters(brokenInactive, layout.receivers, layout.slots));
+    auto ownGroup = layout.slots;
+    ownGroup[2].group = kMaxSources - 1; // a group of its own is allowed
+    CHECK(engine.setEmitters(layout.sources, layout.receivers, ownGroup));
+
+    // 3 of 8 slots active: 3 sources traced; the 5 inactive paths are null IRs.
+    REQUIRE(engine.setEmitters(layout.sources, layout.receivers, layout.slots));
+    const std::uint64_t before = engine::testing::tracedSources();
+    const SimulationResult three = engine.simulate();
+    INFO(three.error);
+    REQUIRE(three.status == SimulationStatus::Ready);
+    CHECK(engine::testing::tracedSources() - before == 3);
+    const ImpulseResponseSet& irs = *three.impulseResponses;
+    REQUIRE(irs.numSources == kMaxSources);
+    REQUIRE(irs.numReceivers == 2);
+    for (int r = 0; r < 2; ++r)
+    {
+        INFO("receiver " << r);
+        CHECK(std::abs(pathEnergy(irs, r, 0) + pathEnergy(irs, r, 1) - 1.0) < 1e-3); // main input
+        CHECK(std::abs(pathEnergy(irs, r, 2) - 1.0) < 1e-3);                         // sidechain 1
+        for (int slot = 3; slot < kMaxSources; ++slot)
+            CHECK(pathEnergy(irs, r, slot) == 0.0);
+    }
+
+    // All 8 slots active (three SpeakerBox sidechains): 8 sources traced, in proportion to the slots.
+    const EmitterLayout full = slottedStereo({ OutputType::SpeakerBox, OutputType::SpeakerBox, OutputType::SpeakerBox });
+    REQUIRE(engine.setEmitters(full.sources, full.receivers, full.slots));
+    const std::uint64_t beforeFull = engine::testing::tracedSources();
+    REQUIRE(engine.simulate().status == SimulationStatus::Ready);
+    CHECK(engine::testing::tracedSources() - beforeFull == 8);
+    CHECK(engine.status().traces == 2);
+}
+
+TEST_CASE("Source slots with the thread running: an inactive slot may move; active sources, flags and groups trace again",
+          "[engine][sources]")
+{
+    Engine engine(cpuConfig(kMaxSources, 2));
+    engine.setScene(studio());
+    engine.setSettings(quickSettings());
+    EmitterLayout layout = slottedStereo({ OutputType::Vocal, std::nullopt, std::nullopt });
+    REQUIRE(engine.setEmitters(layout.sources, layout.receivers, layout.slots));
+    REQUIRE(engine.start());
+
+    std::uint64_t traces = 0;
+    const auto tracedAgain = [&]
+    {
+        const bool again = waitFor(
+            [&]
+            {
+                const EngineStatus status = engine.status();
+                return status.traces > traces && status.status == SimulationStatus::Ready;
+            },
+            30.0);
+        traces = engine.status().traces;
+        return again;
+    };
+    const auto notTraced = [&]
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        return engine.status().traces == traces;
+    };
+    const auto apply = [&] { REQUIRE(engine.setEmitters(layout.sources, layout.receivers, layout.slots)); };
+    REQUIRE(tracedAgain());
+    CHECK(traces == 1);
+
+    layout.sources[3].position.x += 1.0f; // the inactive second slot of the vocal sidechain
+    apply();
+    CHECK(notTraced());
+    layout.sources[2].position.x += 0.5f; // the active vocal sidechain
+    apply();
+    CHECK(tracedAgain());
+    layout.slots[3].active = true; // a slot gets active
+    apply();
+    CHECK(tracedAgain());
+    layout.slots[3].group = 2; // an active slot changes its group (normalisation)
+    apply();
+    CHECK(tracedAgain());
+    apply(); // nothing changed
+    CHECK(notTraced());
+    CHECK(engine.stop());
+}
+
+// ------------------------------------------------------------------------- idle load (P3-02)
+TEST_CASE("Idle load: with a finished IR the simulation thread sleeps without a timer (<= 2 wake-ups in 1 s)",
+          "[engine][idle]")
+{
+    Engine engine(cpuConfig(2, 2));
+    engine.setScene(studio());
+    engine.setSettings(quickSettings());
+    setStereoEmitters(engine);
+    std::atomic<int> irCalls { 0 };
+    engine.setCallbacks({}, [&](std::shared_ptr<const ImpulseResponseSet>) { ++irCalls; });
+    REQUIRE(engine.start());
+    REQUIRE(waitFor([&] { return irCalls.load() == 1 && engine.status().status == SimulationStatus::Ready; }, 30.0));
+
+    const auto wakeupsInOneSecond = []
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200)); // a timed wait still running ends
+        const std::uint64_t before = engine::testing::simulationWakeups();
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        return engine::testing::simulationWakeups() - before;
+    };
+
+    // 1) The IR waits for the audio thread: one kernel set alive, nothing to free.
+    const std::uint64_t pending = wakeupsInOneSecond();
+    UNSCOPED_INFO("wake-ups in 1 s, IR pending: " << pending);
+    CHECK(pending <= 2);
+
+    // 2) The audio plays it, a move brings a second IR. While the old set fades out the thread
+    //    polls to free it; with one set left it sleeps again.
+    AudioBuffers buffers(2, 2, 512);
+    buffers.fillNoise(5);
+    const auto play = [&]
+    {
+        for (int i = 0; i < 20; ++i)
+            engine.process(buffers.in.data(), buffers.out.data(), 512);
+    };
+    play();
+    setStereoEmitters(engine, 0.3f);
+    REQUIRE(waitFor(
+        [&]
+        {
+            play();
+            return irCalls.load() == 2 && engine.status().liveKernelSets == 1;
+        },
+        30.0));
+    const std::uint64_t played = wakeupsInOneSecond();
+    UNSCOPED_INFO("wake-ups in 1 s, IR playing: " << played);
+    CHECK(played <= 2);
+    CHECK(engine.status().liveKernelSets == 1);
+
+    // 3) A change still wakes the sleeping thread at once.
+    setStereoEmitters(engine, 0.6f);
+    CHECK(waitFor(
+        [&]
+        {
+            play();
+            return irCalls.load() == 3;
+        },
+        30.0));
+    CHECK(engine.stop());
+}
+
+TEST_CASE("stop() and start() with unchanged inputs keep the IR and Ready and do not trace again (P3-Q12)",
+          "[engine][idle]")
+{
+    Engine engine(cpuConfig(2, 2));
+    engine.setScene(studio());
+    engine.setSettings(quickSettings());
+    setStereoEmitters(engine);
+    REQUIRE(engine.start());
+    REQUIRE(waitFor([&] { return engine.status().status == SimulationStatus::Ready; }, 30.0));
+    const auto ir = engine.impulseResponses();
+    REQUIRE(ir != nullptr);
+    REQUIRE(engine.status().traces == 1);
+
+    for (int restart = 1; restart <= 2; ++restart)
+    {
+        INFO("restart " << restart);
+        CHECK(engine.stop());
+        REQUIRE(engine.start());
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        const EngineStatus status = engine.status();
+        CHECK(status.traces == 1);
+        CHECK(status.status == SimulationStatus::Ready);
+        CHECK(engine.impulseResponses() == ir);
+    }
+
+    // A change after the restart traces again (the device was freed with the thread).
+    setStereoEmitters(engine, 0.3f);
+    CHECK(waitFor(
+        [&]
+        {
+            const EngineStatus status = engine.status();
+            return status.traces == 2 && status.status == SimulationStatus::Ready;
+        },
+        30.0));
+    CHECK(engine.impulseResponses() != ir);
+    CHECK(engine.stop());
+    // simulate() after stop() as well.
+    CHECK(engine.simulate().status == SimulationStatus::Ready);
+    CHECK(engine.status().traces == 3);
 }

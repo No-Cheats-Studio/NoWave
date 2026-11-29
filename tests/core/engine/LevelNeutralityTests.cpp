@@ -3,6 +3,11 @@
 // energy 1, and uncorrelated noise of unit power per source gives the same output level within
 // +-1 dB, measured through Engine::process(). Counter-check in the test: without normalisation
 // the level spreads by more than 1 dB.
+//
+// Source groups (phase 3, P3-02, P3-Q2): with 0-3 sidechains (Vocal or SpeakerBox) on the 8 slots
+// every group reaches every receiver with the energy 1, inactive slots stay silent, and only the
+// main input active gives the phase-1 IR. Counter-check in the test: one group for all (the
+// phase-1 rule) leaves each group clearly below 1.
 
 #include "SimTestScenes.h"
 
@@ -14,6 +19,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -180,4 +186,187 @@ TEST_CASE("Level: uncorrelated noise per emitter stays within +-1 dB over the 9 
     CHECK(spread <= 1.0);
     // Counter-check: without the normalisation (E1) the same measurement spreads by more than 1 dB.
     CHECK(rawSpread > 1.0);
+}
+
+// ---------------------------------------------------------------------- source groups (P3-02)
+namespace
+{
+/** 0 .. 3 sidechains from sidechain 1 on, each Vocal or SpeakerBox: 1 + 2 + 4 + 8 setups. */
+constexpr int kSidechainSetups = 15;
+
+MultiSourceSetup sidechainSetup(const Combination& combination, int index)
+{
+    MultiSourceSetup setup;
+    setup.receiverAndMain.outputType = combination.output;
+    setup.receiverAndMain.inputType = combination.input;
+    // index 0: none; 1-2: one sidechain; 3-6: two; 7-14: three. Bit k of the rest is the type of
+    // sidechain k + 1 (0 Vocal, 1 SpeakerBox).
+    const int count = index == 0 ? 0 : index <= 2 ? 1 : index <= 6 ? 2 : 3;
+    const int types = index - ((1 << count) - 1);
+    const EmitterPose poses[3] = { { { -2.0f, 1.5f, 1.5f }, 90.0f, 0.0f },
+                                   { { -2.0f, 1.5f, -1.5f }, 90.0f, 0.0f },
+                                   { { 0.0f, 1.5f, -2.0f }, 45.0f, 0.0f } };
+    for (int k = 0; k < count; ++k)
+        setup.groups[static_cast<std::size_t>(k + 1)]
+            = { true, ((types >> k) & 1) != 0 ? OutputType::SpeakerBox : OutputType::Vocal,
+                poses[k], {} };
+    return setup;
+}
+
+EngineConfig groupConfig(int sources)
+{
+    EngineConfig config;
+    config.sampleRate = 48000.0;
+    config.maxBlockSize = 512;
+    config.numSources = sources;
+    config.numReceivers = 2;
+    config.normalization = NormalizationMode::PerReceiver;
+    config.device = DeviceId::cpu();
+    config.cpuThreads = kTestCpuThreads;
+    return config;
+}
+
+std::shared_ptr<const ImpulseResponseSet> simulateSlots(Engine& engine, const EmitterLayout& layout,
+                                                        const std::vector<SourceSlot>& slots)
+{
+    REQUIRE(engine.setEmitters(layout.sources, layout.receivers, slots));
+    const SimulationResult result = engine.simulate();
+    INFO(result.error);
+    REQUIRE(result.status == SimulationStatus::Ready);
+    return result.impulseResponses;
+}
+
+Engine& prepared(Engine& engine)
+{
+    engine.setScene(RoomPresets::createMesh(RoomPresetId::Studio));
+    SimulationSettings settings;
+    settings.rays = 1024;
+    settings.bounces = 8;
+    engine.setSettings(settings);
+    return engine;
+}
+
+double pathEnergy(const ImpulseResponseSet& irs, int receiver, int source)
+{
+    double energy = 0.0;
+    const float* h = irs.path(receiver, source);
+    for (int n = 0; n < irs.length; ++n)
+        energy += static_cast<double>(h[n]) * h[n];
+    return energy;
+}
+
+/** Energy per receiver and group of the layout (its own groups), summed over the active slots. */
+std::vector<std::array<double, kMaxSourceGroups>> groupEnergy(const ImpulseResponseSet& irs,
+                                                              const EmitterLayout& layout)
+{
+    std::vector<std::array<double, kMaxSourceGroups>> energy(layout.receivers.size());
+    for (std::size_t r = 0; r < layout.receivers.size(); ++r)
+    {
+        energy[r].fill(0.0);
+        for (std::size_t slot = 0; slot < layout.slots.size(); ++slot)
+            if (layout.slots[slot].active)
+                energy[r][layout.slots[slot].group]
+                    += pathEnergy(irs, static_cast<int>(r), static_cast<int>(slot));
+    }
+    return energy;
+}
+} // namespace
+
+TEST_CASE("Level per source group: 0-3 sidechains, all type combinations, every group reaches every receiver "
+          "with the energy 1 (+-1e-3)",
+          "[level][sources]")
+{
+    for (const Combination& combination : kCombinations)
+    {
+        Engine engine(groupConfig(kMaxSources));
+        prepared(engine);
+        for (int index = 0; index < kSidechainSetups; ++index)
+        {
+            const EmitterLayout layout = makeSlottedEmitterLayout(sidechainSetup(combination, index));
+            const auto irs = simulateSlots(engine, layout, layout.slots);
+            const auto energy = groupEnergy(*irs, layout);
+            for (std::size_t r = 0; r < layout.receivers.size(); ++r)
+                for (int g = 0; g < kMaxSourceGroups; ++g)
+                {
+                    const bool used = layout.slots[static_cast<std::size_t>(kSlotsPerGroup * g)].active;
+                    INFO(combination.name << ", sidechain setup " << index << ", receiver " << r << ", group "
+                                          << g << ": energy " << energy[r][static_cast<std::size_t>(g)]);
+                    if (used)
+                        CHECK(std::abs(energy[r][static_cast<std::size_t>(g)] - 1.0) <= 1e-3);
+                    else
+                        CHECK(energy[r][static_cast<std::size_t>(g)] == 0.0);
+                }
+            for (int r = 0; r < irs->numReceivers; ++r)
+                for (int slot = 0; slot < kMaxSources; ++slot)
+                    if (!layout.slots[static_cast<std::size_t>(slot)].active
+                        || r >= static_cast<int>(layout.receivers.size()))
+                    {
+                        INFO(combination.name << ", sidechain setup " << index << ": silent path " << r << "/"
+                                              << slot);
+                        CHECK(pathEnergy(*irs, r, slot) == 0.0);
+                    }
+        }
+    }
+}
+
+TEST_CASE("Level per source group, counter-check: one group for all slots (the phase-1 rule) leaves every "
+          "group clearly below 1",
+          "[level][sources]")
+{
+    for (const Combination& combination : kCombinations)
+    {
+        Engine engine(groupConfig(kMaxSources));
+        prepared(engine);
+        const EmitterLayout layout = makeSlottedEmitterLayout(sidechainSetup(combination, 7)); // 3 x Vocal
+        std::vector<SourceSlot> oneGroup = layout.slots;
+        for (SourceSlot& slot : oneGroup)
+            slot.group = 0;
+        const auto energy = groupEnergy(*simulateSlots(engine, layout, oneGroup), layout);
+        for (std::size_t r = 0; r < layout.receivers.size(); ++r)
+        {
+            double sum = 0.0;
+            for (int g = 0; g < kMaxSourceGroups; ++g)
+            {
+                const double e = energy[r][static_cast<std::size_t>(g)];
+                INFO(combination.name << ", receiver " << r << ", group " << g << ": energy " << e);
+                CHECK(std::abs(e - 1.0) > 0.05);
+                sum += e;
+            }
+            CHECK(std::abs(sum - 1.0) <= 1e-3); // the receiver as a whole is still normalised
+        }
+    }
+}
+
+TEST_CASE("Level per source group: only the main input active gives the phase-1 IR (energy relative <= 1e-6, "
+          "same data)",
+          "[level][sources]")
+{
+    for (const Combination& combination : kCombinations)
+    {
+        const MultiSourceSetup setup = sidechainSetup(combination, 0);
+        const EmitterLayout phase1Layout = makeEmitterLayout(setup.receiverAndMain);
+        Engine phase1(groupConfig(2));
+        prepared(phase1);
+        REQUIRE(phase1.setEmitters(phase1Layout.sources, phase1Layout.receivers));
+        const SimulationResult old = phase1.simulate();
+        REQUIRE(old.status == SimulationStatus::Ready);
+
+        Engine slotted(groupConfig(kMaxSources));
+        prepared(slotted);
+        const EmitterLayout layout = makeSlottedEmitterLayout(setup);
+        const auto irs = simulateSlots(slotted, layout, layout.slots);
+
+        INFO(combination.name);
+        REQUIRE(irs->length == old.impulseResponses->length);
+        for (int r = 0; r < static_cast<int>(phase1Layout.receivers.size()); ++r)
+            for (int s = 0; s < static_cast<int>(phase1Layout.sources.size()); ++s)
+            {
+                const double before = pathEnergy(*old.impulseResponses, r, s);
+                const double now = pathEnergy(*irs, r, s);
+                INFO("path " << r << "/" << s << ": energy " << before << " -> " << now);
+                CHECK(std::abs(now - before) <= 1e-6 * before);
+                const float* a = old.impulseResponses->path(r, s);
+                CHECK(std::equal(a, a + irs->length, irs->path(r, s)));
+            }
+    }
 }

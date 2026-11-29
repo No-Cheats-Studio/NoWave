@@ -130,6 +130,29 @@ CEmitters toC(const EmitterLayout& layout)
     return result;
 }
 
+std::vector<nw_source_slot> toC(const std::vector<SourceSlot>& slots)
+{
+    std::vector<nw_source_slot> result;
+    for (const SourceSlot& slot : slots)
+        result.push_back(nw_source_slot { slot.active ? 1 : 0, static_cast<int32_t>(slot.group) });
+    return result;
+}
+
+/**
+ * The 8 slots of the plugin (P3-02): main SpeakerBox (slots 0, 1), sidechain 1 Vocal (slot 2, slot 3
+ * inactive), sidechain 2 off (4, 5 inactive), sidechain 3 SpeakerBox (6, 7); Ears receivers.
+ */
+EmitterLayout slottedLayout()
+{
+    MultiSourceSetup setup;
+    setup.receiverAndMain.outputType = OutputType::SpeakerBox;
+    setup.receiverAndMain.inputType = InputType::Ears;
+    setup.groups[1] = { true, OutputType::Vocal, EmitterPose { { -2.0f, 1.5f, 1.5f }, 90.0f, 0.0f }, {} };
+    setup.groups[2] = { false, OutputType::SpeakerBox, EmitterPose { { -2.0f, 1.5f, -1.5f }, 90.0f, 0.0f }, {} };
+    setup.groups[3] = { true, OutputType::SpeakerBox, EmitterPose { { 0.0f, 1.5f, -2.0f }, 45.0f, 0.0f }, {} };
+    return makeSlottedEmitterLayout(setup);
+}
+
 /** SpeakerBox -> Ears: 2 x 2 paths that all differ (source/receiver swaps become visible). */
 EmitterLayout stereoLayout()
 {
@@ -326,11 +349,11 @@ TEST_CASE("nw_version_string() is NOWAVE_VERSION_STRING", "[capi]")
 
 TEST_CASE("The header compiles alone as C11 and as C++ with identical struct layouts", "[capi]")
 {
-    CHECK(nw_test_prototypes_c() == 79); // 26 engine + 16 material (P2-08) + 37 scene, diagnostic and engine_set_scene (P2-09)
+    CHECK(nw_test_prototypes_c() == 80); // 26 engine + 16 material (P2-08) + 37 scene, diagnostic and engine_set_scene (P2-09) + set_emitters_slotted (P3-02)
     std::vector<std::size_t> c(256), cpp(256);
     const std::size_t nc = nw_test_layout_c(c.data(), c.size());
     const std::size_t ncpp = nw_test_layout_cpp(cpp.data(), cpp.size());
-    REQUIRE(nc == 134); // 38 engine + 36 material (P2-08) + 60 scene entries (P2-09)
+    REQUIRE(nc == 137); // 38 engine + 36 material (P2-08) + 60 scene entries (P2-09) + 3 nw_source_slot (P3-02)
     REQUIRE(ncpp == nc);
     c.resize(nc);
     cpp.resize(ncpp);
@@ -638,6 +661,140 @@ TEST_CASE("nw_engine_set_emitters validates counts, values and patterns", "[capi
     nw_emitter zeroAxis = stereo.sources[0];
     zeroAxis.direction[0] = zeroAxis.direction[1] = zeroAxis.direction[2] = 0.0f;
     CHECK(nw_engine_set_emitters(e, &zeroAxis, 1, r, 1) == NW_OK);
+}
+
+TEST_CASE("nw_engine_set_emitters_slotted validates pointers, counts, slots and values", "[capi][sources]")
+{
+    EngineHandle handle(cpuConfig(8, 2));
+    nw_engine* e = handle.engine;
+    REQUIRE(nw_engine_load_room_preset(e, "studio") == NW_OK);
+    const nw_simulation_settings settings = quickSettings();
+    REQUIRE(nw_engine_set_settings(e, &settings) == NW_OK);
+    const EmitterLayout layout = slottedLayout();
+    const CEmitters emitters = toC(layout);
+    const std::vector<nw_source_slot> slots = toC(layout.slots);
+    const nw_emitter* s = emitters.sources.data();
+    const nw_emitter* r = emitters.receivers.data();
+    std::vector<nw_emitter> nine(9, emitters.sources[0]);
+    std::vector<nw_source_slot> nineSlots(9, nw_source_slot { 1, 0 });
+
+    // Valid first: the state every rejected call below must leave alone.
+    REQUIRE(nw_engine_set_emitters_slotted(e, s, 8, r, 2, slots.data()) == NW_OK);
+    INFO(lastError());
+    REQUIRE(nw_engine_simulate(e) == NW_OK);
+    const std::vector<float> before = getIr(e, 0, 0);
+
+    CHECK_FAILS_WITH(nw_engine_set_emitters_slotted(nullptr, s, 8, r, 2, slots.data()), NW_ERROR_INVALID_ARGUMENT);
+    CHECK_FAILS_WITH(nw_engine_set_emitters_slotted(e, nullptr, 8, r, 2, slots.data()), NW_ERROR_INVALID_ARGUMENT);
+    CHECK_FAILS_WITH(nw_engine_set_emitters_slotted(e, s, 8, nullptr, 2, slots.data()), NW_ERROR_INVALID_ARGUMENT);
+    CHECK_FAILS_WITH(nw_engine_set_emitters_slotted(e, s, 8, r, 2, nullptr), NW_ERROR_INVALID_ARGUMENT);
+    CHECK_FAILS_WITH(nw_engine_set_emitters_slotted(e, s, 0, r, 2, slots.data()), NW_ERROR_INVALID_ARGUMENT);
+    CHECK_FAILS_WITH(nw_engine_set_emitters_slotted(e, s, -1, r, 2, slots.data()), NW_ERROR_INVALID_ARGUMENT);
+    CHECK_FAILS_WITH(nw_engine_set_emitters_slotted(e, nine.data(), 9, r, 2, nineSlots.data()), NW_ERROR_INVALID_ARGUMENT);
+    CHECK_FAILS_WITH(nw_engine_set_emitters_slotted(e, s, 8, r, 0, slots.data()), NW_ERROR_INVALID_ARGUMENT);
+    CHECK_FAILS_WITH(nw_engine_set_emitters_slotted(e, s, 8, r, 3, slots.data()), NW_ERROR_INVALID_ARGUMENT); // > config
+
+    const auto withSlot = [&](int index, nw_source_slot slot)
+    {
+        std::vector<nw_source_slot> bad = slots;
+        bad[static_cast<std::size_t>(index)] = slot;
+        return nw_engine_set_emitters_slotted(e, s, 8, r, 2, bad.data());
+    };
+    CHECK_FAILS_WITH(withSlot(3, { 2, 1 }), NW_ERROR_INVALID_ARGUMENT);  // active must be 0 or 1
+    CHECK(lastError().find("slot 3") != std::string::npos);
+    CHECK_FAILS_WITH(withSlot(0, { -1, 0 }), NW_ERROR_INVALID_ARGUMENT);
+    CHECK_FAILS_WITH(withSlot(5, { 0, -1 }), NW_ERROR_INVALID_ARGUMENT); // group below 0, also when inactive
+    CHECK_FAILS_WITH(withSlot(6, { 1, NW_MAX_SOURCES }), NW_ERROR_INVALID_ARGUMENT);
+    CHECK(lastError().find("slot 6") != std::string::npos);
+    std::vector<nw_source_slot> allInactive = slots;
+    for (nw_source_slot& slot : allInactive)
+        slot.active = 0;
+    CHECK_FAILS_WITH(nw_engine_set_emitters_slotted(e, s, 8, r, 2, allInactive.data()), NW_ERROR_INVALID_ARGUMENT);
+    CHECK(lastError().find("at least one slot") != std::string::npos);
+
+    // Emitters are validated in inactive slots as well (slot 4 is inactive).
+    const auto withSource = [&](int index, auto&& mutate)
+    {
+        std::vector<nw_emitter> bad = emitters.sources;
+        mutate(bad[static_cast<std::size_t>(index)]);
+        return nw_engine_set_emitters_slotted(e, bad.data(), 8, r, 2, slots.data());
+    };
+    CHECK_FAILS_WITH(withSource(4, [](nw_emitter& x) { x.position[0] = kNaN; }), NW_ERROR_INVALID_ARGUMENT);
+    CHECK_FAILS_WITH(withSource(0, [](nw_emitter& x) { x.direction[2] = kInf; }), NW_ERROR_INVALID_ARGUMENT);
+    CHECK_FAILS_WITH(withSource(2, [](nw_emitter& x) { x.pattern = NW_PATTERN_FIGURE_EIGHT + 1; }),
+                     NW_ERROR_INVALID_ARGUMENT);
+    nw_emitter badReceivers[2] = { emitters.receivers[0], emitters.receivers[1] };
+    badReceivers[1].position[1] = -2.0f * NW_MAX_COORDINATE;
+    CHECK_FAILS_WITH(nw_engine_set_emitters_slotted(e, s, 8, badReceivers, 2, slots.data()), NW_ERROR_INVALID_ARGUMENT);
+
+    // Nothing of the rejected calls arrived: the same pass gives the same IR.
+    REQUIRE(nw_engine_simulate(e) == NW_OK);
+    CHECK(getIr(e, 0, 0) == before);
+
+    // Valid as well: fewer sources than channels, any group up to NW_MAX_SOURCES - 1.
+    const nw_source_slot ownGroups[2] = { { 1, 7 }, { 0, 6 } };
+    CHECK(nw_engine_set_emitters_slotted(e, s, 2, r, 1, ownGroups) == NW_OK);
+}
+
+TEST_CASE("Slotted emitters through the C API: inactive paths are silent, every group has the energy 1",
+          "[capi][level][sources]")
+{
+    const EmitterLayout layout = slottedLayout();
+    const std::shared_ptr<const RoomMesh> studio = RoomPresets::createMesh(RoomPresetId::Studio);
+
+    // Reference: nowave::Engine with the same slots.
+    EngineConfig reference;
+    reference.numSources = 8;
+    reference.numReceivers = 2;
+    reference.device = DeviceId::cpu();
+    reference.cpuThreads = kTestCpuThreads;
+    Engine engine(reference);
+    engine.setScene(studio);
+    REQUIRE(engine.setEmitters(layout.sources, layout.receivers, layout.slots));
+    SimulationSettings settings;
+    settings.rays = 512;
+    settings.bounces = 8;
+    engine.setSettings(settings);
+    const SimulationResult expected = engine.simulate();
+    REQUIRE(expected.status == SimulationStatus::Ready);
+
+    EngineHandle handle(cpuConfig(8, 2));
+    REQUIRE(nw_engine_load_room_preset(handle.engine, "studio") == NW_OK);
+    const CEmitters emitters = toC(layout);
+    const std::vector<nw_source_slot> slots = toC(layout.slots);
+    REQUIRE(nw_engine_set_emitters_slotted(handle.engine, emitters.sources.data(), 8, emitters.receivers.data(), 2,
+                                           slots.data())
+            == NW_OK);
+    const nw_simulation_settings cSettings = quickSettings();
+    REQUIRE(nw_engine_set_settings(handle.engine, &cSettings) == NW_OK);
+    INFO(lastError());
+    REQUIRE(nw_engine_simulate(handle.engine) == NW_OK);
+
+    for (int r = 0; r < 2; ++r)
+    {
+        double groupEnergy[NW_MAX_SOURCES] = {};
+        for (int s = 0; s < 8; ++s)
+        {
+            const std::vector<float> h = getIr(handle.engine, s, r);
+            REQUIRE(h.size() == static_cast<std::size_t>(expected.impulseResponses->length));
+            CHECK(std::equal(h.begin(), h.end(), expected.impulseResponses->path(r, s)));
+            const double e = energy(h);
+            INFO("receiver " << r << ", slot " << s << ": energy " << e);
+            if (slots[static_cast<std::size_t>(s)].active == 1)
+                CHECK(e > 0.0);
+            else
+                CHECK(e == 0.0); // inactive: a silent path
+            groupEnergy[slots[static_cast<std::size_t>(s)].group] += e;
+        }
+        // P3-Q2: main input (group 0), sidechain 1 and sidechain 3 each reach the receiver with 1.
+        for (const int group : { 0, 1, 3 })
+        {
+            INFO("receiver " << r << ", group " << group << ": energy " << groupEnergy[group]);
+            CHECK(std::abs(groupEnergy[group] - 1.0) <= 1e-3);
+        }
+        CHECK(groupEnergy[2] == 0.0); // sidechain 2 is off
+    }
+    CHECK(getStatus(handle.engine).traces == 1);
 }
 
 TEST_CASE("nw_engine_set_settings, prepare, process, get_ir, get_status validate their arguments", "[capi]")
@@ -1139,6 +1296,7 @@ TEST_CASE("No C++ exception crosses the C API: every fallible function maps it t
     properties.struct_size = sizeof(properties);
     const FlatMesh box = shoebox();
     const CEmitters emitters = toC(makeEmitterLayout(EmitterTypeSetup {}));
+    const nw_source_slot oneSlot { 1, 0 };
     int32_t count = 0;
     const char* key = nullptr;
     std::size_t length = 0;
@@ -1173,6 +1331,7 @@ TEST_CASE("No C++ exception crosses the C API: every fallible function maps it t
         { "set_mesh", [&] { return box.apply(e); } },
         { "load_room_preset", [&] { return nw_engine_load_room_preset(e, "studio"); } },
         { "set_emitters", [&] { return nw_engine_set_emitters(e, emitters.sources.data(), 1, emitters.receivers.data(), 1); } },
+        { "set_emitters_slotted", [&] { return nw_engine_set_emitters_slotted(e, emitters.sources.data(), 1, emitters.receivers.data(), 1, &oneSlot); } },
         { "set_settings", [&] { return nw_engine_set_settings(e, &settings); } },
         { "set_callbacks", [&] { return nw_engine_set_callbacks(e, nullptr, nullptr, nullptr, nullptr); } },
         { "start", [&] { return nw_engine_start(e); } },

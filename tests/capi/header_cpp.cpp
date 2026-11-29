@@ -24,6 +24,7 @@ static_assert(std::is_standard_layout_v<nw_furnishing_params> && std::is_trivial
 static_assert(std::is_standard_layout_v<nw_mesh_counts> && std::is_trivially_copyable_v<nw_mesh_counts>);
 static_assert(std::is_standard_layout_v<nw_furniture_info> && std::is_trivially_copyable_v<nw_furniture_info>);
 static_assert(std::is_standard_layout_v<nw_surface_share_report> && std::is_trivially_copyable_v<nw_surface_share_report>);
+static_assert(std::is_standard_layout_v<nw_source_slot> && std::is_trivially_copyable_v<nw_source_slot>);
 
 // No exception can leave the C interface: C++ callers see every function as noexcept.
 static_assert(noexcept(nw_version_string()));
@@ -47,6 +48,7 @@ static_assert(noexcept(nw_scene_to_json(nullptr, nullptr, nullptr, 0, nullptr)))
 static_assert(noexcept(nw_scene_get_mesh(nullptr, nullptr, 0, nullptr, 0, nullptr, nullptr, 0, nullptr)));
 static_assert(noexcept(nw_scene_add_furniture(nullptr, nullptr, nullptr, 0.0f, nullptr)));
 static_assert(noexcept(nw_engine_set_scene(nullptr, nullptr)));
+static_assert(noexcept(nw_engine_set_emitters_slotted(nullptr, nullptr, 0, nullptr, 0, nullptr)));
 
 std::size_t nw_test_layout_cpp(std::size_t* values, std::size_t capacity);
 
@@ -81,6 +83,9 @@ std::size_t nw_test_layout_cpp(std::size_t* values, std::size_t capacity)
     push(offsetof(nw_emitter, position));
     push(offsetof(nw_emitter, direction));
     push(offsetof(nw_emitter, pattern));
+    push(sizeof(nw_source_slot));
+    push(offsetof(nw_source_slot, active));
+    push(offsetof(nw_source_slot, group));
     push(sizeof(nw_engine_status));
     push(offsetof(nw_engine_status, struct_size));
     push(offsetof(nw_engine_status, status));

@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <exception>
+#include <stdexcept>
 #include <utility>
 
 namespace nowave::engine
@@ -58,6 +60,33 @@ bool emittersChanged(const std::vector<Emitter>& current, const std::vector<Emit
         if (emitterChanged(current[i], last[i]))
             return true;
     return false;
+}
+
+// Sources with slots: a change of the slots counts, an inactive source is not compared (it is
+// not traced). Without slots on both sides the phase-1 comparison.
+bool sourcesChanged(const EmitterLayout& current, const EmitterLayout& last) noexcept
+{
+    if (current.slots.empty() && last.slots.empty())
+        return emittersChanged(current.sources, last.sources);
+    if (current.slots != last.slots || current.sources.size() != last.sources.size())
+        return true;
+    for (std::size_t i = 0; i < current.sources.size(); ++i)
+        if (current.slots[i].active && emitterChanged(current.sources[i], last.sources[i]))
+            return true;
+    return false;
+}
+
+// What the raytracer gets: only the active sources, in slot order, without slots.
+EmitterLayout tracedEmitters(const EmitterLayout& emitters)
+{
+    if (emitters.slots.empty())
+        return { emitters.sources, emitters.receivers, {} };
+    EmitterLayout traced;
+    traced.receivers = emitters.receivers;
+    for (std::size_t i = 0; i < emitters.sources.size(); ++i)
+        if (emitters.slots[i].active)
+            traced.sources.push_back(emitters.sources[i]);
+    return traced;
 }
 
 bool finite(const glm::vec3& v) noexcept
@@ -103,7 +132,7 @@ bool significantChange(const SimulationInputs& current, const SimulationInputs& 
     return current.scene != last.scene || current.settings.rays != last.settings.rays
            || current.settings.bounces != last.settings.bounces
            || current.settings.recordRayPaths != last.settings.recordRayPaths
-           || emittersChanged(current.emitters.sources, last.emitters.sources)
+           || sourcesChanged(current.emitters, last.emitters)
            || emittersChanged(current.emitters.receivers, last.emitters.receivers);
 }
 
@@ -162,13 +191,35 @@ void SimulationLoop::setScene(std::shared_ptr<const RoomMesh> scene)
 
 bool SimulationLoop::setEmitters(std::span<const Emitter> sources, std::span<const Emitter> receivers)
 {
+    return storeEmitters(sources, receivers, {});
+}
+
+bool SimulationLoop::setEmitters(std::span<const Emitter> sources, std::span<const Emitter> receivers,
+                                 std::span<const SourceSlot> slots)
+{
+    if (slots.size() != sources.size())
+        return false;
+    if (std::none_of(slots.begin(), slots.end(), [](const SourceSlot& slot) { return slot.active; }))
+        return false;
+    if (!std::all_of(slots.begin(), slots.end(),
+                     [](const SourceSlot& slot) { return slot.group < kMaxSources; }))
+        return false;
+    return storeEmitters(sources, receivers, slots);
+}
+
+// Empty slots: the phase-1 path (every source active in group 0), unchanged.
+bool SimulationLoop::storeEmitters(std::span<const Emitter> sources, std::span<const Emitter> receivers,
+                                   std::span<const SourceSlot> slots)
+{
     if (sources.empty() || receivers.empty() || sources.size() > static_cast<std::size_t>(config.numSources)
         || receivers.size() > static_cast<std::size_t>(config.numReceivers))
         return false;
     if (!std::all_of(sources.begin(), sources.end(), validEmitter)
         || !std::all_of(receivers.begin(), receivers.end(), validEmitter))
         return false;
-    EmitterLayout layout { { sources.begin(), sources.end() }, { receivers.begin(), receivers.end() } };
+    EmitterLayout layout { { sources.begin(), sources.end() },
+                           { receivers.begin(), receivers.end() },
+                           { slots.begin(), slots.end() } };
     {
         const std::lock_guard<std::mutex> lock(inputMutex);
         inputs.emitters = std::move(layout);
@@ -308,15 +359,24 @@ void SimulationLoop::run()
         std::optional<Snapshot> snapshot;
         {
             std::unique_lock<std::mutex> lock(inputMutex);
-            wake.wait_for(lock, kDebounce, [&]
-                          { return stopRequested || inputGeneration != seenGeneration || resynthesisRequested; });
+            const auto workPending = [&]
+            { return stopRequested || inputGeneration != seenGeneration || resynthesisRequested; };
+            // Idle load (review R2-5b): with at most one kernel set alive there is nothing to
+            // free, so sleep until notified; otherwise poll for faded-out sets as before.
+            if (audio->liveKernelSets() <= 1)
+                wake.wait(lock, workPending);
+            else
+                wake.wait_for(lock, kDebounce, workPending);
+            testing::noteSimulationWakeup();
             if (stopRequested)
                 break;
             changed = inputGeneration != seenGeneration;
             if (changed)
             {
                 // Debounce: changes during the next 40 ms join this pass; the latest state wins.
-                if (wake.wait_for(lock, kDebounce, [&] { return stopRequested; }))
+                const bool stopping = wake.wait_for(lock, kDebounce, [&] { return stopRequested; });
+                testing::noteSimulationWakeup();
+                if (stopping)
                     break;
                 seenGeneration = inputGeneration;
                 // The copy allocates (emitters, device id). An exception here fails this pass
@@ -363,10 +423,12 @@ void SimulationLoop::run()
     }
 
     {
+        // Frees the device (GPU memory) while stopped. The device wish stays applied: after
+        // start() the backend is created again only when a trace is due, so a restart with
+        // unchanged inputs keeps the IR and does not trace again (P3-Q12).
         const std::lock_guard<std::mutex> pass(passMutex);
         backend.reset();
         sceneOnBackend.reset();
-        appliedDeviceGeneration = 0;
     }
     simulationThreadId.store(std::thread::id {}, std::memory_order_release);
 }
@@ -519,14 +581,15 @@ SimulationLoop::Outcome SimulationLoop::runPass(const Snapshot& snapshot, bool f
 SimulationLoop::Outcome SimulationLoop::tracePass(const Snapshot& snapshot, bool force, std::string& error)
 {
     const bool deviceChanged = snapshot.deviceGeneration != appliedDeviceGeneration;
-    if (deviceChanged)
+    if (!force && !deviceChanged && lastTraced && !significantChange(snapshot.inputs, *lastTraced))
+        return Outcome::Skipped;
+    // A new device wish, or no backend since the thread stopped (it frees the device).
+    if (deviceChanged || backend == nullptr)
     {
         selectBackend(snapshot.device);
         appliedDeviceGeneration = snapshot.deviceGeneration;
         sceneOnBackend.reset();
     }
-    if (!force && !deviceChanged && lastTraced && !significantChange(snapshot.inputs, *lastTraced))
-        return Outcome::Skipped;
 
     const SimulationInputs& in = snapshot.inputs;
     lastTraced = in; // also a failing state is only retried after a change
@@ -568,7 +631,8 @@ SimulationLoop::Outcome SimulationLoop::tracePass(const Snapshot& snapshot, bool
     }
 
     TraceRequest request;
-    request.emitters = in.emitters;
+    request.emitters = tracedEmitters(in.emitters); // inactive slots cost no trace
+    std::vector<SourceSlot> tracedSlots = in.emitters.slots;
     request.raysPerSource = in.settings.rays;
     request.maxBounces = in.settings.bounces;
     request.maxSeconds = config.maxIrSeconds;
@@ -576,6 +640,7 @@ SimulationLoop::Outcome SimulationLoop::tracePass(const Snapshot& snapshot, bool
 
     EnergyResponse response;
     std::vector<RaySegment> paths;
+    testing::noteTracedSources(request.emitters.sources.size());
     bool traced = backend->trace(request, response, &paths);
     if (cancelled())
     {
@@ -594,6 +659,7 @@ SimulationLoop::Outcome SimulationLoop::tracePass(const Snapshot& snapshot, bool
             if (traced)
             {
                 sceneOnBackend = in.scene;
+                testing::noteTracedSources(request.emitters.sources.size());
                 traced = backend->trace(request, response, &paths);
             }
             if (cancelled())
@@ -617,6 +683,7 @@ SimulationLoop::Outcome SimulationLoop::tracePass(const Snapshot& snapshot, bool
         currentRayPaths = std::make_shared<const std::vector<RaySegment>>(std::move(paths));
     }
     energy = std::make_shared<const EnergyResponse>(std::move(response));
+    energySlots = std::move(tracedSlots);
     const Outcome outcome = synthesizeAndPublish(error);
     if (outcome == Outcome::Cancelled && cancelled())
         lastTraced.reset(); // stopped: trace again after start()
@@ -658,11 +725,26 @@ SimulationLoop::Outcome SimulationLoop::synthesizeAndPublish(std::string& error)
     ImpulseResponseSet irs = synthesizeIr(*energy, settings);
     if (cancelled())
         return Outcome::Cancelled;
-    normalize(irs, config.normalization);
+
+    // Source slots: the traced sources are the active slots in order. Their groups normalise
+    // separately (P3-Q2), and each lands in the path of its slot; inactive slots stay silent.
+    std::vector<int> slotOfSource;
+    std::vector<std::uint8_t> groupOfSource;
+    for (std::size_t i = 0; i < energySlots.size(); ++i)
+        if (energySlots[i].active)
+        {
+            slotOfSource.push_back(static_cast<int>(i));
+            groupOfSource.push_back(energySlots[i].group);
+        }
+    if (!energySlots.empty()
+        && (static_cast<int>(slotOfSource.size()) != irs.numSources
+            || static_cast<int>(energySlots.size()) > layout.numSources))
+        throw std::logic_error("the source slots do not match the traced sources");
+    normalize(irs, config.normalization, groupOfSource);
 
     // Fewer emitters than configured channels: the missing paths stay silent.
     std::shared_ptr<ImpulseResponseSet> result;
-    if (irs.numSources == layout.numSources && irs.numReceivers == layout.numReceivers)
+    if (energySlots.empty() && irs.numSources == layout.numSources && irs.numReceivers == layout.numReceivers)
     {
         result = std::make_shared<ImpulseResponseSet>(std::move(irs));
     }
@@ -674,7 +756,10 @@ SimulationLoop::Outcome SimulationLoop::synthesizeAndPublish(std::string& error)
         result->resize(layout.numReceivers, layout.numSources, irs.length);
         for (int r = 0; r < irs.numReceivers; ++r)
             for (int s = 0; s < irs.numSources; ++s)
-                std::copy(irs.path(r, s), irs.path(r, s) + irs.length, result->path(r, s));
+            {
+                const int slot = energySlots.empty() ? s : slotOfSource[static_cast<std::size_t>(s)];
+                std::copy(irs.path(r, s), irs.path(r, s) + irs.length, result->path(r, slot));
+            }
         irs = ImpulseResponseSet {};
     }
     {
@@ -727,6 +812,7 @@ void SimulationLoop::finish(SimulationStatus finalStatus, const std::string& err
         // The message could not be built (out of memory); the status still reports the error.
     }
     energy.reset(); // nothing to synthesise again at a new rate
+    energySlots.clear();
     publishSilence();
     tail.store(0.0, std::memory_order_release); // before the status: whoever sees it sees no tail
     try

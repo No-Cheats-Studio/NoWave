@@ -30,6 +30,10 @@
  *   nw_engine_simulate() (both NW_ERROR_INVALID_STATE, the engine stays valid); nw_engine_stop()
  *   from a callback on the simulation thread gives NW_ERROR_INVALID_STATE as well. To be sure that
  *   no callback runs any more, call nw_engine_stop() (or nw_engine_destroy()).
+ * - Callbacks run inside a simulation pass, while the engine holds an internal lock that no
+ *   function a callback may call takes. Lock inversion: nw_engine_stop() and nw_engine_destroy()
+ *   wait for a running callback, so a callback must not take a lock that the caller of
+ *   nw_engine_stop() or nw_engine_destroy() holds during the call (both would wait forever).
  */
 #ifndef NOWAVE_NOWAVE_H
 #define NOWAVE_NOWAVE_H
@@ -155,7 +159,10 @@ enum nw_device_kind
 enum nw_normalization
 {
     NW_NORMALIZATION_NONE = 0,         /* energy as simulated */
-    NW_NORMALIZATION_PER_RECEIVER = 1  /* per receiver: sum over sources of ||h||^2 = 1 */
+    /* per receiver and source group: sum over the group's sources of ||h||^2 = 1. Groups come from
+     * nw_engine_set_emitters_slotted(); nw_engine_set_emitters() puts every source in group 0, so
+     * there the sum over all sources is 1. */
+    NW_NORMALIZATION_PER_RECEIVER = 1
 };
 
 /* Surfaces a material may be used on (bit mask in nw_material_definition.surfaces). */
@@ -250,6 +257,13 @@ typedef struct nw_emitter
     float direction[3]; /* main axis of the pattern, need not be unit length (zero = -Z) */
     int32_t pattern;    /* enum nw_pattern */
 } nw_emitter;
+
+/* State of one source slot (nw_engine_set_emitters_slotted). */
+typedef struct nw_source_slot
+{
+    int32_t active; /* 1: traced; 0: not traced, its paths stay silent (its input stays connected) */
+    int32_t group;  /* normalisation group 0 .. NW_MAX_SOURCES - 1 (e.g. main input 0, sidechain n: n) */
+} nw_source_slot;
 
 typedef struct nw_engine_status
 {
@@ -472,7 +486,8 @@ NW_API nw_result nw_room_preset_key(int32_t index, const char** key) NW_NOEXCEPT
 NW_API nw_result nw_engine_create(const nw_engine_config* config, nw_engine** engine) NW_NOEXCEPT;
 /* Stops the simulation thread (a running CPU trace is cancelled) and frees the engine. NULL is
  * accepted. From a callback of this engine: NW_ERROR_INVALID_STATE, the engine stays valid. No
- * other call on this engine may run concurrently or follow. */
+ * other call on this engine may run concurrently or follow. Waits for a running callback (see
+ * lock inversion under Threads above). */
 NW_API nw_result nw_engine_destroy(nw_engine* engine) NW_NOEXCEPT;
 
 /*
@@ -493,6 +508,17 @@ NW_API nw_result nw_engine_load_room_preset(nw_engine* engine, const char* key) 
  * than channels leave the missing paths silent. */
 NW_API nw_result nw_engine_set_emitters(nw_engine* engine, const nw_emitter* sources, int32_t num_sources,
                                         const nw_emitter* receivers, int32_t num_receivers) NW_NOEXCEPT;
+/*
+ * As nw_engine_set_emitters() with one slot per source: slots has num_sources entries, each with
+ * active 0 or 1 and group 0 .. NW_MAX_SOURCES - 1; at least one slot must be active. Source i
+ * always feeds input i. Only active sources are traced (moving an inactive one causes no new
+ * simulation); the paths of inactive sources stay silent. With NW_NORMALIZATION_PER_RECEIVER every
+ * group reaches each receiver with the energy 1 on its own, so a sidechain group does not change
+ * the level of the main group. Inactive emitters are validated like active ones.
+ */
+NW_API nw_result nw_engine_set_emitters_slotted(nw_engine* engine, const nw_emitter* sources, int32_t num_sources,
+                                                const nw_emitter* receivers, int32_t num_receivers,
+                                                const nw_source_slot* slots) NW_NOEXCEPT;
 NW_API nw_result nw_engine_set_settings(nw_engine* engine, const nw_simulation_settings* settings) NW_NOEXCEPT;
 /* Replaces all callbacks (NULL = none). A callback already running may still finish with the old
  * values; after nw_engine_stop() returns, only nw_engine_simulate()/nw_engine_prepare() call them. */
@@ -500,9 +526,11 @@ NW_API nw_result nw_engine_set_callbacks(nw_engine* engine, nw_status_fn status_
                                          nw_ir_ready_fn ir_ready_fn, nw_log_fn log_fn, void* user) NW_NOEXCEPT;
 
 /* Starts the simulation thread: after every significant change (40 ms debounce) it simulates
- * again. NW_ERROR_INVALID_STATE during nw_engine_simulate(). */
+ * again. Idle it sleeps without a timer. NW_ERROR_INVALID_STATE during nw_engine_simulate(). */
 NW_API nw_result nw_engine_start(nw_engine* engine) NW_NOEXCEPT;
-/* Stops and joins the simulation thread (NW_OK if it was not running). */
+/* Stops and joins the simulation thread (NW_OK if it was not running); waits for a running
+ * callback (see lock inversion under Threads above). The impulse responses stay; after
+ * nw_engine_start() with unchanged inputs the engine does not simulate again. */
 NW_API nw_result nw_engine_stop(nw_engine* engine) NW_NOEXCEPT;
 /* One simulation pass on the calling thread; NW_OK if impulse responses are ready.
  * NW_ERROR_INVALID_STATE while the simulation thread runs or from a callback. */

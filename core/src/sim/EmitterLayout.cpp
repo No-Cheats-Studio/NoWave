@@ -1,6 +1,8 @@
 #include <nowave/sim/EmitterLayout.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <utility>
 
 namespace nowave
 {
@@ -70,6 +72,42 @@ EmitterLayout makeEmitterLayout(const EmitterTypeSetup& types)
                     types.paReceivers[receiver],
                     clampEnum(types.paMicrophonePatterns[receiver], MicrophonePattern::FigureEight)));
             break;
+    }
+    return layout;
+}
+
+EmitterLayout makeSlottedEmitterLayout(const MultiSourceSetup& setup)
+{
+    // Group 0 and the receivers: the phase-1 expansion, unchanged.
+    EmitterLayout main = makeEmitterLayout(setup.receiverAndMain);
+
+    EmitterLayout layout;
+    layout.receivers = std::move(main.receivers);
+    layout.sources.assign(static_cast<std::size_t>(kMaxSources), Emitter {});
+    layout.slots.assign(static_cast<std::size_t>(kMaxSources), SourceSlot { false, 0 });
+    for (int group = 0; group < kMaxSourceGroups; ++group)
+    {
+        const int first = group * kSlotsPerGroup;
+        for (int i = 0; i < kSlotsPerGroup; ++i)
+            layout.slots[static_cast<std::size_t>(first + i)].group = static_cast<std::uint8_t>(group);
+
+        std::vector<Emitter> sources;
+        if (group == 0)
+            sources = std::move(main.sources);
+        else if (const SourceGroupSetup& sidechain = setup.groups[static_cast<std::size_t>(group)]; sidechain.enabled)
+        {
+            // Reuse of the phase-1 expansion: the sidechain is an output type at its own pose.
+            EmitterTypeSetup types;
+            types.outputType = sidechain.type;
+            types.source = sidechain.pose;
+            types.paSources = sidechain.paPoses;
+            sources = makeEmitterLayout(types).sources;
+        }
+        for (std::size_t i = 0; i < sources.size() && i < static_cast<std::size_t>(kSlotsPerGroup); ++i)
+        {
+            layout.sources[static_cast<std::size_t>(first) + i] = sources[i];
+            layout.slots[static_cast<std::size_t>(first) + i].active = true;
+        }
     }
     return layout;
 }

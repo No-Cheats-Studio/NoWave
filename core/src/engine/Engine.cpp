@@ -96,6 +96,12 @@ bool Engine::setEmitters(std::span<const Emitter> sources, std::span<const Emitt
     return loop->setEmitters(sources, receivers);
 }
 
+bool Engine::setEmitters(std::span<const Emitter> sources, std::span<const Emitter> receivers,
+                         std::span<const SourceSlot> slots)
+{
+    return loop->setEmitters(sources, receivers, slots);
+}
+
 void Engine::setSettings(const SimulationSettings& settings)
 {
     loop->setSettings(settings);

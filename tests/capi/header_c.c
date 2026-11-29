@@ -53,6 +53,9 @@ size_t nw_test_layout_c(size_t* values, size_t capacity)
     NW_TEST_PUSH(offsetof(nw_emitter, position));
     NW_TEST_PUSH(offsetof(nw_emitter, direction));
     NW_TEST_PUSH(offsetof(nw_emitter, pattern));
+    NW_TEST_PUSH(sizeof(nw_source_slot));
+    NW_TEST_PUSH(offsetof(nw_source_slot, active));
+    NW_TEST_PUSH(offsetof(nw_source_slot, group));
     NW_TEST_PUSH(sizeof(nw_engine_status));
     NW_TEST_PUSH(offsetof(nw_engine_status, struct_size));
     NW_TEST_PUSH(offsetof(nw_engine_status, status));
@@ -186,6 +189,8 @@ int nw_test_prototypes_c(void)
     nw_result (*load_preset)(nw_engine*, const char*) = nw_engine_load_room_preset;
     nw_result (*set_emitters)(nw_engine*, const nw_emitter*, int32_t, const nw_emitter*, int32_t) =
         nw_engine_set_emitters;
+    nw_result (*set_emitters_slotted)(nw_engine*, const nw_emitter*, int32_t, const nw_emitter*, int32_t,
+                                      const nw_source_slot*) = nw_engine_set_emitters_slotted;
     nw_result (*set_settings)(nw_engine*, const nw_simulation_settings*) = nw_engine_set_settings;
     nw_result (*set_callbacks)(nw_engine*, nw_status_fn, nw_ir_ready_fn, nw_log_fn, void*) =
         nw_engine_set_callbacks;
@@ -261,7 +266,7 @@ int nw_test_prototypes_c(void)
     nw_result (*diag_get)(const nw_scene*, int32_t, nw_diagnostic*) = nw_scene_diagnostic_get;
     nw_result (*set_scene)(nw_engine*, const nw_scene*) = nw_engine_set_scene;
 
-    /* Count the non-null pointers: all 79 functions must exist. */
+    /* Count the non-null pointers: all 80 functions must exist. */
     int present = 0;
     present += version != NULL;
     present += result_string != NULL;
@@ -277,6 +282,7 @@ int nw_test_prototypes_c(void)
     present += set_mesh != NULL;
     present += load_preset != NULL;
     present += set_emitters != NULL;
+    present += set_emitters_slotted != NULL;
     present += set_settings != NULL;
     present += set_callbacks != NULL;
     present += start != NULL;

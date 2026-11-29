@@ -30,18 +30,28 @@ class SimulationLoop;
  * Two ways to simulate:
  * - start(): a simulation thread watches the scene, the emitters, the settings and the device.
  *   After a change it waits 40 ms for further changes (the latest state wins) and then traces if
- *   something changed significantly (1 cm per axis, 1 degree, pattern, count, scene, settings or
- *   device). stop() cancels a running CPU trace or synthesis.
+ *   something changed significantly (1 cm per axis, 1 degree, pattern, count, slots, scene,
+ *   settings or device). stop() cancels a running CPU trace or synthesis. Idle, the thread sleeps
+ *   without a timer; it only wakes every 40 ms while faded-out kernel sets wait to be freed
+ *   (review R2-5b). Release the thread with stop() while the host does not process (P3-Q12).
  * - simulate(): one pass on the calling thread; only while the thread is not running.
  *
  * Callbacks run on the simulation thread (with simulate() and prepare() without a running thread:
  * on the calling thread), once per pass: the IR callback for a new IR, then the status callback
- * with the final status. They may call any member; stop() and the destructor from a callback on
- * the simulation thread do not deadlock: stop() fails, the destructor detaches the thread, which
- * ends after the callback (both logged as errors).
+ * with the final status. They run inside the pass, while the engine holds its internal pass lock;
+ * no member a callback may call takes that lock. They may call any member; stop() and the
+ * destructor from a callback on the simulation thread do not deadlock: stop() fails, the
+ * destructor detaches the thread, which ends after the callback (both logged as errors).
+ * Lock inversion: stop() and the destructor wait for a running callback. A callback must not take
+ * a lock that is held by a thread while it calls stop() or destroys the engine (that thread would
+ * wait for the callback, and the callback for the lock: deadlock).
  *
  * Emitters: up to numSources x numReceivers of the config. With fewer emitters the missing
  * paths stay silent (sources beyond the count are ignored, receivers beyond it output silence).
+ * Source slots (phase 3, P3-02): source i always feeds input i; an inactive slot is not traced
+ * and its paths stay silent, and with NormalizationMode::PerReceiver every source group reaches
+ * each receiver with the energy 1 (P3-Q2). makeSlottedEmitterLayout() builds the 8 slots of the
+ * main input and 3 sidechains.
  *
  * Threads: process() and reset() belong to the audio thread and never allocate, lock or wait.
  * prepare() must not run concurrently with process() or reset() (host contract). All other
@@ -60,6 +70,7 @@ public:
 
     /** Throws std::invalid_argument if a value of the config is out of range. */
     explicit Engine(EngineConfig config);
+    /** Stops the simulation thread; waits for a running callback (see lock inversion above). */
     ~Engine();
 
     Engine(const Engine&) = delete;
@@ -80,12 +91,24 @@ public:
      * and valid patterns; false (unchanged) otherwise.
      */
     bool setEmitters(std::span<const Emitter> sources, std::span<const Emitter> receivers);
+    /**
+     * As above with one SourceSlot per source (slots.size() == sources.size()): at least one slot
+     * active, groups 0 .. kMaxSources - 1, inactive emitters valid as well; false (unchanged)
+     * otherwise. Only the active sources are traced (moving an inactive one causes no trace); the
+     * IR set keeps the slot order with silent paths for inactive slots. The two-argument form
+     * equals all sources active in group 0.
+     */
+    bool setEmitters(std::span<const Emitter> sources, std::span<const Emitter> receivers,
+                     std::span<const SourceSlot> slots);
     void setSettings(const SimulationSettings& settings);
     void setCallbacks(StatusCallback onStatus, IrReadyCallback onIrReady);
 
     /** Starts the simulation thread (true if it runs). False during simulate(). */
     bool start();
-    /** Stops and joins the simulation thread. False (and nothing happens) from its own callbacks. */
+    /**
+     * Stops and joins the simulation thread; waits for a running callback (see lock inversion
+     * above). False (and nothing happens) from its own callbacks. start() resumes; the IR stays.
+     */
     bool stop();
     /** One pass on the calling thread. Fails (status Failed) while the thread is running. */
     SimulationResult simulate();

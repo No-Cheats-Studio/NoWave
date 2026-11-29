@@ -643,6 +643,53 @@ nw_result nw_engine_set_emitters(nw_engine* engine, const nw_emitter* sources, i
     });
 }
 
+nw_result nw_engine_set_emitters_slotted(nw_engine* engine, const nw_emitter* sources, int32_t num_sources,
+                                         const nw_emitter* receivers, int32_t num_receivers,
+                                         const nw_source_slot* slots) NW_NOEXCEPT
+{
+    static constexpr const char* fn = "nw_engine_set_emitters_slotted";
+    return guarded(fn, [&]() -> nw_result
+    {
+        if (engine == nullptr)
+            return invalid(fn, "engine is NULL");
+        if (sources == nullptr || receivers == nullptr || slots == nullptr)
+            return invalid(fn, "sources, receivers or slots is NULL");
+        if (num_sources < 1 || num_sources > engine->numSources)
+            return invalid(fn, "num_sources must be 1 .. config.num_sources");
+        if (num_receivers < 1 || num_receivers > engine->numReceivers)
+            return invalid(fn, "num_receivers must be 1 .. config.num_receivers");
+        std::array<Emitter, NW_MAX_SOURCES> sourceList {};
+        std::array<Emitter, NW_MAX_RECEIVERS> receiverList {};
+        std::array<SourceSlot, NW_MAX_SOURCES> slotList {};
+        bool anyActive = false;
+        for (int32_t i = 0; i < num_sources; ++i)
+        {
+            if (!toEmitter(sources[i], sourceList[static_cast<std::size_t>(i)]))
+                return invalid(fn, "source " + std::to_string(i)
+                                       + " has a non-finite or too large coordinate or an unknown pattern");
+            const nw_source_slot& slot = slots[i];
+            if (slot.active != 0 && slot.active != 1)
+                return invalid(fn, "slot " + std::to_string(i) + ": active must be 0 or 1");
+            if (slot.group < 0 || slot.group >= NW_MAX_SOURCES)
+                return invalid(fn, "slot " + std::to_string(i) + ": group must be 0 .. NW_MAX_SOURCES - 1");
+            slotList[static_cast<std::size_t>(i)] = SourceSlot { slot.active == 1, static_cast<std::uint8_t>(slot.group) };
+            anyActive = anyActive || slot.active == 1;
+        }
+        if (!anyActive)
+            return invalid(fn, "at least one slot must be active");
+        for (int32_t i = 0; i < num_receivers; ++i)
+            if (!toEmitter(receivers[i], receiverList[static_cast<std::size_t>(i)]))
+                return invalid(fn, "receiver " + std::to_string(i)
+                                       + " has a non-finite or too large coordinate or an unknown pattern");
+        const auto count = static_cast<std::size_t>(num_sources);
+        if (!engine->engine->setEmitters(std::span<const Emitter>(sourceList.data(), count),
+                                         std::span<const Emitter>(receiverList.data(), static_cast<std::size_t>(num_receivers)),
+                                         std::span<const SourceSlot>(slotList.data(), count)))
+            return fail(NW_ERROR_INTERNAL, { fn, ": the engine rejected the emitters" });
+        return NW_OK;
+    });
+}
+
 nw_result nw_engine_set_settings(nw_engine* engine, const nw_simulation_settings* settings) NW_NOEXCEPT
 {
     static constexpr const char* fn = "nw_engine_set_settings";
