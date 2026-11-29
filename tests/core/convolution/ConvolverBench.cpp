@@ -3,6 +3,10 @@
 // blocks are processed back to back, once in steady state and once while new kernel sets are
 // warming up and crossfading. Acceptance: mean load <= 5 % of one core, maximum block time below
 // the block duration. Tagged [bench]: excluded by default, run with ctest -L bench.
+//
+// Sparse kernel sets (phase-3 plan, P3-03): 2x2 dense against 8x2 with 2 and with 16 stored
+// paths, 3 s, 48 kHz, block 256. Acceptance: 8x2/2 <= 1.3 x and 8x2/16 <= 4.5 x the mean block
+// time of 2x2 dense.
 
 #include <nowave/ImpulseResponseSet.h>
 #include <nowave/convolution/Convolver.h>
@@ -15,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <vector>
 
 #if defined(_WIN32)
@@ -37,14 +42,16 @@ float benchNoise(std::uint64_t seed, std::int64_t index) noexcept
     return static_cast<float>(static_cast<double>(z >> 40) / 16777216.0 * 2.0 - 1.0);
 }
 
-ImpulseResponseSet benchSet(double rate, int paths, int length, std::uint64_t seed)
+// receivers x sources set; only the paths from the first `occupiedSources` sources are non-zero.
+ImpulseResponseSet benchSet(double rate, int receivers, int sources, int occupiedSources, int length,
+                            std::uint64_t seed)
 {
     ImpulseResponseSet set;
     set.sampleRate = rate;
-    set.resize(paths, paths, length);
+    set.resize(receivers, sources, length);
     const double decay = length / 6.9; // -60 dB at the end
-    for (int r = 0; r < paths; ++r)
-        for (int s = 0; s < paths; ++s)
+    for (int r = 0; r < receivers; ++r)
+        for (int s = 0; s < occupiedSources; ++s)
         {
             float* h = set.path(r, s);
             for (int n = 0; n < length; ++n)
@@ -113,8 +120,8 @@ TEST_CASE("Benchmark: 2x2 paths, 3 s impulse responses, 48 kHz, block 64", "[con
 
     Convolver conv;
     REQUIRE(conv.prepare({ kRate, kPaths, kPaths, 3.0 }));
-    const auto irs1 = benchSet(kRate, kPaths, kLength, 1);
-    const auto irs2 = benchSet(kRate, kPaths, kLength, 2);
+    const auto irs1 = benchSet(kRate, kPaths, kPaths, kPaths, kLength, 1);
+    const auto irs2 = benchSet(kRate, kPaths, kPaths, kPaths, kLength, 2);
     REQUIRE(conv.submit(conv.makeKernels(irs1)));
 
     std::vector<float> inData(kPaths * kBlock), outData(kPaths * kBlock);
@@ -175,4 +182,97 @@ TEST_CASE("Benchmark: 2x2 paths, 3 s impulse responses, 48 kHz, block 64", "[con
     CHECK(s.meanUs / blockUs <= 0.05);
     CHECK(s.maxUs < blockUs);
     CHECK(c.maxUs < blockUs);
+}
+
+TEST_CASE("Benchmark: sparse 8x2 sets against a dense 2x2 set, 3 s, 48 kHz, block 256",
+          "[convolution][bench]")
+{
+    constexpr double kRate = 48000.0;
+    constexpr int kBlock = 256;
+    constexpr int kLength = 3 * 48000;
+    constexpr int kRounds = 3;
+    constexpr int kMaxSourcesHere = 8;
+    const double blockUs = 1e6 * kBlock / kRate;
+    const int blocksPerSecond = static_cast<int>(kRate) / kBlock;
+
+    struct Config
+    {
+        const char* name;
+        int sources, receivers, occupiedSources, storedPaths;
+    };
+    const Config configs[] = { { "2x2 dense     ", 2, 2, 2, 4 },
+                               { "8x2,  2 paths ", 8, 2, 1, 2 },
+                               { "8x2, 16 paths ", 8, 2, 8, 16 } };
+    constexpr int kConfigs = 3;
+
+    std::unique_ptr<Convolver> conv[kConfigs];
+    for (int c = 0; c < kConfigs; ++c)
+    {
+        const Config& cfg = configs[c];
+        conv[c] = std::make_unique<Convolver>();
+        REQUIRE(conv[c]->prepare({ kRate, cfg.sources, cfg.receivers, 3.0 }));
+        auto kernels = conv[c]->makeKernels(
+            benchSet(kRate, cfg.receivers, cfg.sources, cfg.occupiedSources, kLength, 3 + c));
+        REQUIRE(kernels != nullptr);
+        REQUIRE(kernels->storedPaths() == cfg.storedPaths);
+        REQUIRE(conv[c]->submit(std::move(kernels)));
+    }
+
+    std::vector<float> inData(kMaxSourcesHere * kBlock), outData(kMaxSourcesHere * kBlock);
+    const float* in[kMaxSourcesHere];
+    float* out[kMaxSourcesHere];
+    for (int s = 0; s < kMaxSourcesHere; ++s)
+    {
+        in[s] = inData.data() + s * kBlock;
+        out[s] = outData.data() + s * kBlock;
+    }
+    std::int64_t pos[kConfigs] {};
+    double sink = 0.0;
+    const auto timedBlock = [&](int c) -> double
+    {
+        for (int s = 0; s < configs[c].sources; ++s)
+            for (int i = 0; i < kBlock; ++i)
+                inData[s * kBlock + i] = benchNoise(90 + s, pos[c] + i);
+        const auto t0 = std::chrono::steady_clock::now();
+        conv[c]->process(in, out, kBlock);
+        const auto t1 = std::chrono::steady_clock::now();
+        sink += outData[0];
+        pos[c] += kBlock;
+        return std::chrono::duration<double, std::micro>(t1 - t0).count();
+    };
+
+    ScopedHighPriority priority;
+    for (int c = 0; c < kConfigs; ++c) // warm-up: fills the delay lines, faults in pages
+        for (int b = 0; b < 2 * blocksPerSecond; ++b)
+            timedBlock(c);
+
+    // Rounds interleave the configurations; the best round mean per configuration is compared
+    // (least disturbed by other processes).
+    double best[kConfigs], worstMax[kConfigs] {};
+    for (int c = 0; c < kConfigs; ++c)
+        best[c] = 1e300;
+    for (int round = 0; round < kRounds; ++round)
+        for (int c = 0; c < kConfigs; ++c)
+        {
+            std::vector<double> us;
+            us.reserve(6 * blocksPerSecond);
+            for (int b = 0; b < 6 * blocksPerSecond; ++b)
+                us.push_back(timedBlock(c));
+            const BlockStats st = statistics(us);
+            best[c] = std::min(best[c], st.meanUs);
+            worstMax[c] = std::max(worstMax[c], st.maxUs);
+        }
+
+    std::printf("[bench] sparse sets, IR 3 s, 48 kHz, block 256 (block duration %.1f us), output "
+                "checksum %.3g\n",
+                blockUs, sink);
+    for (int c = 0; c < kConfigs; ++c)
+        std::printf("[bench] %s: best round mean %.2f us (load %.2f %%), max %.1f us, "
+                    "%.2f x 2x2 dense\n",
+                    configs[c].name, best[c], 100.0 * best[c] / blockUs, worstMax[c],
+                    best[c] / best[0]);
+    std::fflush(stdout);
+
+    CHECK(best[1] <= 1.3 * best[0]);
+    CHECK(best[2] <= 4.5 * best[0]);
 }

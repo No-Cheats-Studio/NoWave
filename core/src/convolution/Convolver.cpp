@@ -1,5 +1,5 @@
 // Zero-latency convolver: FIR head + non-uniform FFT stages, lock-free kernel handover, linear
-// crossfade (phase-1 plan 3.7).
+// crossfade (phase-1 plan 3.7); sparse kernel sets with a tag per set (phase-3 plan, P3-03).
 #include <nowave/convolution/Convolver.h>
 
 #include "convolution/FftStage.h"
@@ -43,6 +43,7 @@ constexpr int kRetireCapacity = 4;
 
 static_assert(Convolver::kHeadLength == PartitionPlan::kHeadLength);
 static_assert(Convolver::kMaxWarmUpSamples == 2 * PartitionPlan::kBlockSizes.back());
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free); // audibleTag() on the audio thread
 
 // Flushes denormals to zero while the audio thread is inside process(): decaying tails would
 // otherwise slow the FFT stages down by orders of magnitude.
@@ -80,6 +81,16 @@ private:
 #endif
 };
 
+// A path is stored if any sample is non-zero. Same as ||h||^2 > 0 for finite samples, but
+// without float underflow; a non-finite sample keeps the path (as a dense set would play it).
+bool pathIsStored(const float* h, int length) noexcept
+{
+    for (int n = 0; n < length; ++n)
+        if (h[n] != 0.0f)
+            return true;
+    return false;
+}
+
 bool validLimits(const ConvolverLimits& l) noexcept
 {
     return l.sampleRate >= kMinSampleRate && l.sampleRate <= kMaxSampleRate
@@ -116,6 +127,7 @@ struct Convolver::Impl
     std::shared_ptr<std::atomic<int>> live = std::make_shared<std::atomic<int>>(0);
     std::atomic<KernelSet*> pending { nullptr };
     RetireQueue<KernelSet, kRetireCapacity> retired;
+    std::atomic<std::uint64_t> audible { 0 }; // tag of the fading-in or playing set
 
     // ---- audio thread
     InputRing ring;
@@ -171,6 +183,13 @@ struct Convolver::Impl
             heldBack = nullptr;
     }
 
+    /** The tag of the set in `slot` becomes the audible one (0 for no set). */
+    void publishAudible(int slot) noexcept
+    {
+        const KernelSet* set = slots[slot];
+        audible.store(set != nullptr ? set->tag_ : 0, std::memory_order_release);
+    }
+
     /** The incoming set takes over at once; the playing one is retired. */
     void switchToIncoming() noexcept
     {
@@ -181,6 +200,7 @@ struct Convolver::Impl
             stage->clearSlot(old);
         active = incoming();
         phase = ConvolverPhase::Idle;
+        publishAudible(active); // unchanged after a crossfade; new after an immediate switch
     }
 
     void pickUpPending() noexcept
@@ -228,6 +248,7 @@ struct Convolver::Impl
             {
                 phase = ConvolverPhase::Crossfading;
                 fadeStart = time;
+                publishAudible(incoming()); // the tag changes when the crossfade starts
             }
         }
         if (phase == ConvolverPhase::Crossfading && time >= fadeStart + fadeLength)
@@ -239,7 +260,10 @@ struct Convolver::Impl
         const KernelSet* set = slots[slot];
         if (set == nullptr || stage >= set->stagePartitions_.size())
             return {};
-        return { set->data_.get() + set->stageData_[stage], set->stagePartitions_[stage] };
+        const float* data = set->data_ != nullptr ? set->data_.get() + set->stageData_[stage]
+                                                  : nullptr;
+        return { data, set->stagePartitions_[stage], set->receiverPaths_.data(),
+                 set->pathSources_.data() };
     }
 
     void writeInput(const float* const* in, int offset, int n) noexcept
@@ -258,20 +282,28 @@ struct Convolver::Impl
         }
     }
 
-    /** The slot's full output for [time, time + n) of every receiver into its mix scratch. */
+    /**
+     * The slot's full output for [time, time + n) of every receiver into its mix scratch: the
+     * stored paths only; a receiver without one stays silent.
+     */
     void renderSlot(int slot, int n) noexcept
     {
         const KernelSet* set = slots[slot];
-        const int S = limits.numSources;
+        const int* receiverPaths = set->receiverPaths_.data();
+        const int* pathSources = set->pathSources_.data();
         for (int r = 0; r < limits.numReceivers; ++r)
         {
             float* y = mixBuffer(slot, r);
             std::fill(y, y + n, 0.0f);
-            for (int s = 0; s < S; ++s)
+            const int first = receiverPaths[r];
+            const int last = receiverPaths[r + 1];
+            if (first == last)
+                continue;
+            for (int i = first; i < last; ++i)
             {
                 const float* taps = set->data_.get()
-                                    + static_cast<std::size_t>(r * S + s) * Convolver::kHeadLength;
-                FirHead::accumulate(taps, set->headLength_, head.segment(s), y, n);
+                                    + static_cast<std::size_t>(i) * Convolver::kHeadLength;
+                FirHead::accumulate(taps, set->headLength_, head.segment(pathSources[i]), y, n);
             }
             for (std::size_t k = 0; k < set->stagePartitions_.size(); ++k)
                 stages[k]->addOutput(slot, r, time, n, y);
@@ -371,6 +403,7 @@ bool Convolver::prepare(const ConvolverLimits& limits)
     m.time = 0;
     m.pickupTime = 0;
     m.fadeStart = -1;
+    m.audible.store(0, std::memory_order_release);
     m.prepared = true;
     return true;
 }
@@ -402,31 +435,55 @@ std::unique_ptr<KernelSet> Convolver::makeKernels(const ImpulseResponseSet& irs)
     set->ownerLive_ = m.live;
     m.live->fetch_add(1, std::memory_order_acq_rel);
     set->headLength_ = plan.headLength;
-    set->numFloats_ = paths * plan.floatsPerPath();
-    set->data_.reset(static_cast<float*>(pffft_aligned_malloc(set->numFloats_ * sizeof(float))));
-    if (set->data_ == nullptr)
-        throw std::bad_alloc();
+
+    // Path list (receiver-major): only paths with a non-zero sample are stored.
+    auto& receiverPaths = set->receiverPaths_;
+    auto& pathSources = set->pathSources_;
+    receiverPaths.assign(static_cast<std::size_t>(irs.numReceivers) + 1, 0);
+    pathSources.reserve(paths);
+    for (int r = 0; r < irs.numReceivers; ++r)
+    {
+        receiverPaths[static_cast<std::size_t>(r)] = static_cast<int>(pathSources.size());
+        for (int s = 0; s < irs.numSources; ++s)
+            if (irs.length > 0 && pathIsStored(irs.path(r, s), irs.length))
+                pathSources.push_back(s);
+    }
+    const std::size_t stored = pathSources.size();
+    receiverPaths.back() = static_cast<int>(stored);
+
+    set->numFloats_ = stored * plan.floatsPerPath();
+    if (set->numFloats_ > 0)
+    {
+        set->data_.reset(
+            static_cast<float*>(pffft_aligned_malloc(set->numFloats_ * sizeof(float))));
+        if (set->data_ == nullptr)
+            throw std::bad_alloc();
+    }
     float* data = set->data_.get();
 
-    // Layout: head taps of all paths, then per stage the partition spectra of all paths.
-    std::size_t offset = paths * kHeadLength;
+    // Layout: head taps of all stored paths, then per stage the partition spectra of all stored
+    // paths (stored path i, partition p at (i * partitions + p) * 2B).
+    std::size_t offset = stored * kHeadLength;
     for (const auto& stage : plan.stages)
     {
         set->stagePartitions_.push_back(stage.partitions);
         set->stageData_.push_back(offset);
-        offset += paths * static_cast<std::size_t>(stage.partitions) * 2u
+        offset += stored * static_cast<std::size_t>(stage.partitions) * 2u
                   * static_cast<std::size_t>(stage.blockSize);
     }
     assert(offset == set->numFloats_);
+    if (stored == 0)
+        return set; // silent set: nothing to transform
 
     const int largestFft = plan.stages.empty() ? 0 : 2 * plan.stages.back().blockSize;
     AlignedFloats scratch(static_cast<std::size_t>(largestFft));
     AlignedFloats work(static_cast<std::size_t>(largestFft));
     for (int r = 0; r < irs.numReceivers; ++r)
-        for (int s = 0; s < irs.numSources; ++s)
+        for (int i = receiverPaths[static_cast<std::size_t>(r)];
+             i < receiverPaths[static_cast<std::size_t>(r) + 1]; ++i)
         {
-            const std::size_t path = static_cast<std::size_t>(r * irs.numSources + s);
-            const float* h = irs.path(r, s);
+            const auto path = static_cast<std::size_t>(i);
+            const float* h = irs.path(r, pathSources[path]);
             float* headTaps = data + path * kHeadLength;
             std::fill(headTaps, headTaps + kHeadLength, 0.0f);
             std::copy(h, h + plan.headLength, headTaps);
@@ -448,22 +505,37 @@ std::unique_ptr<KernelSet> Convolver::makeKernels(const ImpulseResponseSet& irs)
     return set;
 }
 
-bool Convolver::submit(std::unique_ptr<KernelSet> kernels)
+int Convolver::storedPathCount(const ImpulseResponseSet& irs) noexcept
+{
+    if (irs.empty())
+        return 0;
+    const auto paths = static_cast<std::size_t>(irs.numPaths());
+    if (irs.data.size() < paths * static_cast<std::size_t>(irs.length))
+        return 0;
+    int count = 0;
+    for (int r = 0; r < irs.numReceivers; ++r)
+        for (int s = 0; s < irs.numSources; ++s)
+            count += pathIsStored(irs.path(r, s), irs.length) ? 1 : 0;
+    return count;
+}
+
+bool Convolver::submit(std::unique_ptr<KernelSet> kernels, std::uint64_t tag)
 {
     Impl& m = *impl_;
     if (kernels == nullptr || !m.prepared || kernels->layoutKey_ != m.layoutKey)
         return false;
+    kernels->tag_ = tag; // published together with the set by the release below
     delete m.pending.exchange(kernels.release(), std::memory_order_acq_rel);
     return true;
 }
 
 int Convolver::liveKernelSets() const noexcept { return impl_->live->load(std::memory_order_acquire); }
 
-std::size_t Convolver::kernelSetBytes(int paths, int length)
+std::size_t Convolver::kernelSetBytes(int storedPaths, int length)
 {
-    if (paths <= 0)
-        return 0;
-    return static_cast<std::size_t>(paths) * PartitionPlan::make(std::max(0, length)).floatsPerPath()
+    if (storedPaths <= 0 || length <= 0)
+        return 0; // a set of length 0 stores no path
+    return static_cast<std::size_t>(storedPaths) * PartitionPlan::make(length).floatsPerPath()
            * sizeof(float);
 }
 
@@ -518,6 +590,7 @@ void Convolver::reset() noexcept
         return;
     if (m.phase != ConvolverPhase::Idle)
         m.switchToIncoming(); // without input history the new set is complete at once
+    m.publishAudible(m.active); // the set that plays from now on
     m.time = 0;
     m.fadeStart = -1;
     for (auto& stage : m.stages)
@@ -528,4 +601,9 @@ void Convolver::reset() noexcept
 ConvolverPhase Convolver::phase() const noexcept { return impl_->phase; }
 std::int64_t Convolver::position() const noexcept { return impl_->time; }
 std::int64_t Convolver::crossfadeStart() const noexcept { return impl_->fadeStart; }
+
+std::uint64_t Convolver::audibleTag() const noexcept
+{
+    return impl_->audible.load(std::memory_order_acquire);
+}
 } // namespace nowave

@@ -62,6 +62,7 @@ bool FftStage::prepare(const StageLayout& maxLayout, int numSources, int numRece
     numSources_ = numSources;
     numReceivers_ = numReceivers;
     if (ticksPerBlock_ < 1 || blockSize_ % PartitionPlan::kTickSize != 0 || maxPartitions_ < 1
+        || numSources < 1 || numReceivers < 1 || numReceivers > kMaxReceivers
         || pffft_is_valid_size(fftSize_, PFFFT_REAL) == 0)
         return false;
 
@@ -139,8 +140,8 @@ const float* FftStage::output(int slot, int receiver, int half) const noexcept
            + static_cast<std::size_t>(half) * blockSize_;
 }
 
-// Steps of one block, in order: [forward FFT per source] then, per taking-part slot and receiver,
-// [MAC per source and partition][inverse FFT].
+// Steps of one block, in order: [forward FFT per source] then, per taking-part slot and receiver
+// with stored paths, [MAC per stored path and partition][inverse FFT].
 void FftStage::beginWindow(std::int64_t block, const StageKernels (&kernels)[kSlots]) noexcept
 {
     window_ = Window {};
@@ -149,35 +150,71 @@ void FftStage::beginWindow(std::int64_t block, const StageKernels (&kernels)[kSl
     window_.totalCost = numSources_ * fftCost_;
     for (int a = 0; a < kSlots; ++a)
     {
-        if (kernels[a].spectra == nullptr || kernels[a].partitions <= 0)
+        if (kernels[a].partitions <= 0 || kernels[a].receiverPaths == nullptr)
             continue;
         window_.spectra[a] = kernels[a].spectra;
+        window_.pathSources[a] = kernels[a].pathSources;
         window_.partitions[a] = std::min(kernels[a].partitions, maxPartitions_);
         window_.alive[a] = true;
-        const int macs = numSources_ * window_.partitions[a];
-        window_.numSteps += numReceivers_ * (macs + 1);
-        window_.totalCost += numReceivers_ * (macs * macCost_ + fftCost_);
+        for (int r = 0; r <= numReceivers_; ++r)
+            window_.receiverPaths[a][r] = kernels[a].receiverPaths[r];
+        for (int r = 0; r < numReceivers_; ++r)
+        {
+            const int macs = windowPaths(a, r) * window_.partitions[a];
+            if (macs == 0)
+                continue;
+            window_.numSteps += macs + 1;
+            window_.totalCost += macs * macCost_ + fftCost_;
+        }
         if (validFrom_[a] < 0)
             validFrom_[a] = (block + 2) * blockSize_;
     }
+    seekCursor(0, 0);
+}
+
+int FftStage::windowPaths(int slot, int receiver) const noexcept
+{
+    return window_.receiverPaths[slot][receiver + 1] - window_.receiverPaths[slot][receiver];
+}
+
+// Moves the cursor to the first MAC of the first receiver with stored paths at or after
+// (slot, receiver), or past the last slot.
+void FftStage::seekCursor(int slot, int receiver) noexcept
+{
+    for (; slot < kSlots; ++slot, receiver = 0)
+    {
+        if (window_.partitions[slot] == 0)
+            continue;
+        for (; receiver < numReceivers_; ++receiver)
+            if (windowPaths(slot, receiver) > 0)
+            {
+                window_.cursor = { slot, receiver, 0 };
+                return;
+            }
+    }
+    window_.cursor = Cursor {};
+}
+
+void FftStage::advanceCursor() noexcept
+{
+    Cursor& c = window_.cursor;
+    if (c.slot >= kSlots)
+        return;
+    if (c.term < windowPaths(c.slot, c.receiver) * window_.partitions[c.slot])
+        ++c.term; // next MAC, or the inverse FFT after the last one
+    else
+        seekCursor(c.slot, c.receiver + 1);
 }
 
 double FftStage::stepCost(int step) const noexcept
 {
     if (step < numSources_)
         return fftCost_;
-    step -= numSources_;
-    for (int a = 0; a < kSlots; ++a)
-    {
-        const int macs = numSources_ * window_.partitions[a];
-        if (macs == 0)
-            continue;
-        const int steps = numReceivers_ * (macs + 1);
-        if (step < steps)
-            return step % (macs + 1) < macs ? macCost_ : fftCost_;
-        step -= steps;
-    }
-    return 0.0;
+    const Cursor& c = window_.cursor;
+    if (c.slot >= kSlots)
+        return 0.0;
+    return c.term < windowPaths(c.slot, c.receiver) * window_.partitions[c.slot] ? macCost_
+                                                                                : fftCost_;
 }
 
 void FftStage::runStep(int step, const InputRing& input) noexcept
@@ -186,7 +223,8 @@ void FftStage::runStep(int step, const InputRing& input) noexcept
     const std::int64_t B = blockSize_;
     if (step < numSources_)
     {
-        // Forward FFT of input samples [jB - B, jB + B) (zero before time 0).
+        // Forward FFT of input samples [jB - B, jB + B) (zero before time 0), for every source:
+        // the delay line stays complete, whichever paths the next set stores.
         const int s = step;
         float* frame = scratch_.data();
         const float* ring = input.channel(s);
@@ -210,51 +248,37 @@ void FftStage::runStep(int step, const InputRing& input) noexcept
         return;
     }
 
-    step -= numSources_;
-    for (int a = 0; a < kSlots; ++a)
+    const Cursor c = window_.cursor;
+    advanceCursor();
+    if (c.slot >= kSlots || !window_.alive[c.slot])
+        return;
+    const int a = c.slot;
+    const int partitions = window_.partitions[a];
+    const int first = window_.receiverPaths[a][c.receiver];
+    float* acc = accumulator(a, c.receiver);
+    if (c.term < windowPaths(a, c.receiver) * partitions)
     {
-        const int partitions = window_.partitions[a];
-        const int macs = numSources_ * partitions;
-        if (macs == 0)
-            continue;
-        const int steps = numReceivers_ * (macs + 1);
-        if (step >= steps)
+        const int path = first + c.term / partitions; // stored path
+        const int p = c.term % partitions;
+        const int s = window_.pathSources[a][path];
+        const float* h = window_.spectra[a]
+                         + (static_cast<std::size_t>(path) * partitions + p) * fftSize_;
+        if (c.term == 0)
         {
-            step -= steps;
-            continue;
-        }
-        if (!window_.alive[a])
-            return;
-        const int r = step / (macs + 1);
-        const int k = step % (macs + 1);
-        float* acc = accumulator(a, r);
-        if (k < macs)
-        {
-            const int s = k / partitions;
-            const int p = k % partitions;
-            if (k == 0)
-            {
-                // First term (s = 0, p = 0, always a valid block): overwrite the accumulator.
-                const auto path = static_cast<std::size_t>(r * numSources_);
-                const float* h = window_.spectra[a] + path * partitions * fftSize_;
-                pffft_zconvolve_scale(setup_, fdl(0, j), h, acc, 1.0f);
-                return;
-            }
-            if (j - p < 0)
-                return; // block before time 0: silent input
-            const float* h = window_.spectra[a]
-                             + (static_cast<std::size_t>(r * numSources_ + s) * partitions + p)
-                                   * fftSize_;
-            pffft_zconvolve_accumulate(setup_, fdl(s, j - p), h, acc, 1.0f);
+            // First term (first stored path, p = 0, always a valid block): overwrite.
+            pffft_zconvolve_scale(setup_, fdl(s, j), h, acc, 1.0f);
             return;
         }
-        // Inverse FFT; the last B samples of the circular result are the block's output.
-        float* frame = scratch_.data();
-        pffft_transform(setup_, acc, frame, work_.data(), PFFFT_BACKWARD);
-        std::memcpy(output(a, r, static_cast<int>(j & 1)), frame + blockSize_,
-                    sizeof(float) * static_cast<std::size_t>(blockSize_));
+        if (j - p < 0)
+            return; // block before time 0: silent input
+        pffft_zconvolve_accumulate(setup_, fdl(s, j - p), h, acc, 1.0f);
         return;
     }
+    // Inverse FFT; the last B samples of the circular result are the block's output.
+    float* frame = scratch_.data();
+    pffft_transform(setup_, acc, frame, work_.data(), PFFFT_BACKWARD);
+    std::memcpy(output(a, c.receiver, static_cast<int>(j & 1)), frame + blockSize_,
+                sizeof(float) * static_cast<std::size_t>(blockSize_));
 }
 
 void FftStage::finishWindow() noexcept

@@ -38,6 +38,15 @@ enum class ConvolverPhase
  * before its first output sample is due. Any host block size works, also sizes that change from
  * call to call. All sources share one frequency-domain delay line per stage.
  *
+ * Sparse kernel sets: makeKernels() stores only the paths whose impulse response has a non-zero
+ * sample (an all-zero path is empty and sounds silent, exactly as in a dense convolution).
+ * Memory (kernelSetBytes()) and the per-path work (FIR head, multiply-accumulate of every
+ * partition) scale with the stored paths, the inverse FFTs with the receivers that have one.
+ * The forward FFT still runs for every source: the delay line stays complete, so a path that
+ * only a later set stores has its full input history. Work per block and stage ~ numSources
+ * forward FFTs + storedPaths x partitions multiply-accumulates + receivers-with-paths inverse
+ * FFTs; per sample storedPaths x kHeadLength FIR taps.
+ *
  * Kernel handover: makeKernels() (any non-real-time thread) -> submit() (one producer thread,
  * e.g. the simulation thread) -> the audio thread takes the newest submitted set at the start of
  * process() when no crossfade is running. A set submitted while another is still waiting
@@ -46,8 +55,14 @@ enum class ConvolverPhase
  * kCrossfadeSeconds. Old sets go to a retire queue and are freed by collectRetired(), which must
  * be called from the submitting thread. The audio thread never allocates, frees, locks or waits.
  *
+ * Tags: submit() takes a caller tag per set (e.g. the serial of the published impulse responses).
+ * audibleTag() is the tag of the set that is fading in or playing; it changes when the crossfade
+ * starts (or at once when the set takes over without one), never during the warm-up, and a set
+ * replaced while waiting never shows its tag.
+ *
  * Threads: prepare() and the destructor must not run concurrently with any other member.
- * process(), reset(), phase(), position() and crossfadeStart() belong to the audio thread.
+ * process(), reset(), phase(), position() and crossfadeStart() belong to the audio thread;
+ * audibleTag() is written there and may be read anywhere.
  */
 class Convolver
 {
@@ -78,17 +93,25 @@ public:
     int crossfadeLength() const noexcept;
 
     /**
-     * Partitions and transforms the impulse responses. Thread-safe against process() and
-     * submit(); allocates. Returns nullptr if not prepared or if the set does not match the
-     * limits (sources, receivers, sample rate, length <= maxIrLength(), data size).
+     * Partitions and transforms the impulse responses of the non-empty paths (sparse set, see
+     * KernelSet::storedPaths()). Thread-safe against process() and submit(); allocates. Returns
+     * nullptr if not prepared or if the set does not match the limits (sources, receivers,
+     * sample rate, length <= maxIrLength(), data size).
      */
     std::unique_ptr<KernelSet> makeKernels(const ImpulseResponseSet& irs) const;
 
     /**
-     * Hands a kernel set to the audio thread. Returns false (and frees the set here) if it was
-     * not made by this Convolver since its last prepare(). Never blocks.
+     * Paths makeKernels() would store for `irs`: those with at least one non-zero sample (0 for
+     * an empty set or one with fewer samples than numPaths() x length). Any thread.
      */
-    bool submit(std::unique_ptr<KernelSet> kernels);
+    static int storedPathCount(const ImpulseResponseSet& irs) noexcept;
+
+    /**
+     * Hands a kernel set to the audio thread together with the caller's tag (see audibleTag()).
+     * Returns false (and frees the set here) if it was not made by this Convolver since its last
+     * prepare(). Never blocks. submit(set) is submit(set, 0).
+     */
+    bool submit(std::unique_ptr<KernelSet> kernels, std::uint64_t tag = 0);
 
     /** Frees kernel sets the audio thread has retired. Call from the submitting thread. */
     int collectRetired();
@@ -100,8 +123,11 @@ public:
      */
     int liveKernelSets() const noexcept;
 
-    /** Heap bytes of a KernelSet for `paths` paths of `length` samples (memory budgets). */
-    static std::size_t kernelSetBytes(int paths, int length);
+    /**
+     * Heap bytes of a KernelSet with `storedPaths` stored paths of `length` samples (memory
+     * budgets; 0 for storedPaths <= 0 or length <= 0). With all paths it bounds any set.
+     */
+    static std::size_t kernelSetBytes(int storedPaths, int length);
 
     /**
      * Real-time: in[numSources] -> out[numReceivers], any numSamples >= 0. An output channel may
@@ -120,6 +146,15 @@ public:
     std::int64_t position() const noexcept;
     /** position() at which the latest crossfade started, -1 if none since prepare()/reset(). */
     std::int64_t crossfadeStart() const noexcept;
+
+    /**
+     * Tag of the set that is fading in or playing; 0 before the first set and after prepare().
+     * Written only by the audio thread (release) when a crossfade starts, when a set takes over
+     * without a crossfade and by reset() (the set that then plays); a set that is warming up or
+     * was replaced while waiting is not audible yet. Lock-free; meant for the audio thread, but
+     * any thread may read it (acquire).
+     */
+    std::uint64_t audibleTag() const noexcept;
 
 private:
     struct Impl;

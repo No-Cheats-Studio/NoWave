@@ -1,7 +1,9 @@
 // Zero-latency convolution (phase-1 plan, P03): equality with a double-precision direct
 // convolution for all IR lengths, block sizes and sample rates, zero latency, the linear 25 ms
 // crossfade, allocation freedom of the audio thread and the lock-free kernel handover under
-// stress. All tests use only the public interface (Convolver, KernelSet).
+// stress. Phase-3 plan, P3-03: sparse kernel sets ([sparse]: only non-zero paths are stored) and
+// the tag per set ([serial]: audibleTag()). All tests use only the public interface (Convolver,
+// KernelSet).
 
 #include <nowave/ImpulseResponseSet.h>
 #include <nowave/convolution/Convolver.h>
@@ -290,6 +292,137 @@ void checkCrossfade(double rate, int irLength, double maxIrSeconds, int block)
     CHECK(stream.errorDb(start, start + fade, mix) <= -80.0);
     CHECK(stream.errorDb(start + fade, start + fade + 3000, y2) <= -80.0);
 }
+
+// (receiver, source) of a path.
+struct PathIndex
+{
+    int receiver, source;
+};
+
+// receivers x sources set in which only `paths` carry an impulse response (all others stay zero).
+ImpulseResponseSet makeSparseSet(double rate, int receivers, int sources, int length,
+                                 const std::vector<PathIndex>& paths, std::uint64_t seed)
+{
+    ImpulseResponseSet set;
+    set.sampleRate = rate;
+    set.resize(receivers, sources, length);
+    for (const auto& p : paths)
+    {
+        const auto h = makeImpulseResponse(length, seed + 100u * p.receiver + p.source);
+        std::copy(h.begin(), h.end(), set.path(p.receiver, p.source));
+    }
+    return set;
+}
+
+// Largest |actual - expected| over the whole signal and the peak |expected|.
+struct Deviation
+{
+    double maxError = 0.0;
+    double peak = 0.0;
+};
+
+Deviation deviation(const std::vector<float>& actual, const std::vector<double>& expected)
+{
+    Deviation d;
+    for (std::size_t n = 0; n < expected.size(); ++n)
+    {
+        d.maxError = std::max(d.maxError, std::abs(actual[n] - expected[n]));
+        d.peak = std::max(d.peak, std::abs(expected[n]));
+    }
+    return d;
+}
+
+// Feeds counter-based noise to every source of a convolver block by block and records the input
+// and the output of every receiver (the multichannel NoiseStream).
+class MultiNoiseStream
+{
+public:
+    MultiNoiseStream(Convolver& conv, int sources, int receivers, std::uint64_t seed)
+        : input(static_cast<std::size_t>(sources)), output(static_cast<std::size_t>(receivers)),
+          conv_(conv), seed_(seed)
+    {
+    }
+
+    void run(int samples, int block)
+    {
+        for (int done = 0; done < samples;)
+        {
+            const int n = std::min(block, samples - done);
+            step(n);
+            done += n;
+        }
+    }
+
+    bool runUntil(const std::function<bool()>& done, int block, int limit)
+    {
+        for (int processed = 0; !done(); processed += block)
+        {
+            if (processed > limit)
+                return false;
+            step(block);
+        }
+        return true;
+    }
+
+    std::int64_t position() const noexcept { return static_cast<std::int64_t>(output[0].size()); }
+
+    /** Double-precision output of receiver r at sample n for the impulse responses irs. */
+    double reference(const ImpulseResponseSet& irs, int r, std::int64_t n) const
+    {
+        double acc = 0.0;
+        const std::int64_t mEnd = std::min<std::int64_t>(irs.length, n + 1);
+        for (int s = 0; s < irs.numSources; ++s)
+        {
+            const float* h = irs.path(r, s);
+            const float* x = input[static_cast<std::size_t>(s)].data();
+            for (std::int64_t m = 0; m < mEnd; ++m)
+                acc += static_cast<double>(h[m]) * x[n - m];
+        }
+        return acc;
+    }
+
+    double errorDb(int r, std::int64_t begin, std::int64_t end,
+                   const std::function<double(std::int64_t)>& expected) const
+    {
+        double err = 0.0, ref = 0.0;
+        for (std::int64_t n = begin; n < end; ++n)
+        {
+            const double e = expected(n);
+            const double d = output[static_cast<std::size_t>(r)][n] - e;
+            err += d * d;
+            ref += e * e;
+        }
+        if (ref == 0.0)
+            return err == 0.0 ? -300.0 : 300.0;
+        return 10.0 * std::log10(err / ref + 1e-300);
+    }
+
+    std::vector<std::vector<float>> input;
+    std::vector<std::vector<float>> output;
+
+private:
+    void step(int n)
+    {
+        const std::size_t start = output[0].size();
+        std::vector<const float*> in(input.size());
+        std::vector<float*> out(output.size());
+        for (std::size_t s = 0; s < input.size(); ++s)
+        {
+            for (int i = 0; i < n; ++i)
+                input[s].push_back(noiseAt(seed_ + s, static_cast<std::int64_t>(start) + i));
+            in[s] = input[s].data() + start;
+        }
+        for (std::size_t r = 0; r < output.size(); ++r)
+        {
+            output[r].resize(start + n);
+            out[r] = output[r].data() + start;
+        }
+        conv_.process(in.data(), out.data(), n);
+    }
+
+    Convolver& conv_;
+    std::uint64_t seed_;
+};
 } // namespace
 
 TEST_CASE("Convolution equals a direct convolution for all IR lengths and block sizes",
@@ -681,9 +814,13 @@ TEST_CASE("The audio thread neither allocates nor frees", "[convolution]")
     REQUIRE(conv.prepare({ rate, 2, 2, 1.0 }));
     const auto setA = makeSet(rate, 2, 2, 30000, 61);
     const auto setB = makeSet(rate, 2, 2, 500, 62);
+    const auto setSparse = makeSparseSet(rate, 2, 2, 30000, { { 1, 0 } }, 63); // 1 of 4 paths
     ImpulseResponseSet empty;
     empty.sampleRate = rate;
     empty.resize(2, 2, 0);
+    ImpulseResponseSet zeros; // length 500, no stored path
+    zeros.sampleRate = rate;
+    zeros.resize(2, 2, 500);
 
     constexpr int kMaxBlock = 8192;
     std::vector<float> inData(2 * kMaxBlock), outData(2 * kMaxBlock);
@@ -735,7 +872,8 @@ TEST_CASE("The audio thread neither allocates nor frees", "[convolution]")
     processFor(60000, false); // warm-up, crossfade, retire
     for (int i = 0; i < 6; ++i) // no collectRetired(): the retire queue runs full
     {
-        REQUIRE(conv.submit(conv.makeKernels(i % 2 == 0 ? setA : setB)));
+        const ImpulseResponseSet& next = i % 3 == 0 ? setA : (i % 3 == 1 ? setSparse : setB);
+        REQUIRE(conv.submit(conv.makeKernels(next), static_cast<std::uint64_t>(i + 1)));
         processFor(60000, false);
     }
     const int collected = conv.collectRetired();
@@ -746,6 +884,14 @@ TEST_CASE("The audio thread neither allocates nor frees", "[convolution]")
     energy = 0.0;
     processFor(5000, false);
     CHECK(energy == 0.0); // the empty set is silent
+    conv.collectRetired();
+    REQUIRE(conv.submit(conv.makeKernels(setSparse), 7));
+    processFor(60000, false);
+    REQUIRE(conv.submit(conv.makeKernels(zeros), 8));
+    processFor(60000, false);
+    energy = 0.0;
+    processFor(5000, false);
+    CHECK(energy == 0.0); // the all-zero set is silent too
     REQUIRE(conv.submit(conv.makeKernels(setA)));
     processFor(60000, true); // reset() in the middle of a crossfade
 
@@ -767,6 +913,8 @@ TEST_CASE("Kernel handover survives 10000 submits during processing", "[convolut
 
     std::atomic<bool> producerDone { false };
     std::atomic<int> rejected { 0 }, missing { 0 }, maxLive { 0 };
+    int tagsBackwards = 0;
+    std::uint64_t lastTag = 0;
     std::size_t allocations = 0, deallocations = 0;
     int crossfades = 0;
     std::int64_t blocks = 0;
@@ -781,7 +929,7 @@ TEST_CASE("Kernel handover survives 10000 submits during processing", "[convolut
                     auto kernels = conv.makeKernels(i % 2 == 0 ? setA : setB);
                     if (kernels == nullptr)
                         ++missing;
-                    else if (!conv.submit(std::move(kernels)))
+                    else if (!conv.submit(std::move(kernels), static_cast<std::uint64_t>(i + 1)))
                         ++rejected;
                     conv.collectRetired();
                     const int live = KernelSet::liveCount() - base;
@@ -806,6 +954,9 @@ TEST_CASE("Kernel handover survives 10000 submits during processing", "[convolut
                 conv.process(in, out, 64);
                 pos += 64;
                 ++blocks;
+                const std::uint64_t tag = conv.audibleTag(); // newer sets carry larger tags
+                tagsBackwards += tag < lastTag ? 1 : 0;
+                lastTag = tag;
                 if (conv.crossfadeStart() != lastStart)
                 {
                     lastStart = conv.crossfadeStart();
@@ -830,6 +981,7 @@ TEST_CASE("Kernel handover survives 10000 submits during processing", "[convolut
         conv.collectRetired();
         CHECK(conv.phase() == ConvolverPhase::Idle);
         CHECK(KernelSet::liveCount() - base <= 2);
+        CHECK(conv.audibleTag() == 10000); // tag of the last submitted set
 
         double err = 0.0, ref = 0.0;
         const std::int64_t tailStart = pos - static_cast<std::int64_t>(tail.size());
@@ -852,6 +1004,363 @@ TEST_CASE("Kernel handover survives 10000 submits during processing", "[convolut
     CHECK(allocations == 0);
     CHECK(deallocations == 0);
     CHECK(crossfades >= 10);
+    CHECK(tagsBackwards == 0);
     // pending + playing + incoming + held back + retire queue (4) + the set being made
     CHECK(maxLive.load() <= 9);
+}
+
+// ------------------------------------------------------------------ sparse kernel sets (P3-03)
+
+TEST_CASE("A sparse set sounds like the dense convolution with its zero paths",
+          "[convolution][sparse]")
+{
+    struct Case
+    {
+        const char* name;
+        int sources, receivers, length;
+        double rate;
+        std::vector<PathIndex> paths;
+    };
+    std::vector<PathIndex> all16;
+    for (int r = 0; r < 2; ++r)
+        for (int s = 0; s < 8; ++s)
+            all16.push_back({ r, s });
+    const Case cases[] = {
+        { "8x2, 2 paths", 8, 2, 12000, 48000.0, { { 0, 0 }, { 1, 5 } } },
+        { "8x2, 16 paths", 8, 2, 12000, 48000.0, all16 },
+        { "3x3, receiver 1 and source 2 empty", 3, 3, 6000, 44100.0,
+          { { 0, 0 }, { 0, 1 }, { 2, 0 }, { 2, 1 } } },
+        { "2x2, one path to the second receiver", 2, 2, 3000, 96000.0, { { 1, 0 } } },
+    };
+    double worst = 0.0;
+    for (const auto& c : cases)
+    {
+        ImpulseResponseSet irs = makeSparseSet(c.rate, c.receivers, c.sources, c.length, c.paths, 17);
+        if (c.sources == 3)
+        {
+            // Path (0, 1): one non-zero sample at the very end; path (2, 1): silent FIR head and
+            // first stages, only the late part. Both are non-empty and must be stored.
+            float* last = irs.path(0, 1);
+            std::fill(last, last + c.length, 0.0f);
+            last[c.length - 1] = 0.5f;
+            float* late = irs.path(2, 1);
+            std::fill(late, late + 2500, 0.0f);
+        }
+        const int inputLength = 8000;
+        const int total = inputLength + c.length;
+        Channels in;
+        for (int s = 0; s < c.sources; ++s)
+            in.push_back(makeInput(total, inputLength, false, 140 + s)); // every source is fed
+        const auto expected = directConvolution(irs, in);
+
+        Convolver conv;
+        REQUIRE(conv.prepare({ c.rate, c.sources, c.receivers, 0.25 }));
+        const auto kernels = conv.makeKernels(irs);
+        REQUIRE(kernels != nullptr);
+        INFO(c.name);
+        CHECK(kernels->storedPaths() == static_cast<int>(c.paths.size()));
+        CHECK(Convolver::storedPathCount(irs) == static_cast<int>(c.paths.size()));
+        for (int r = 0; r < c.receivers; ++r)
+            for (int s = 0; s < c.sources; ++s)
+            {
+                const bool listed = std::any_of(c.paths.begin(), c.paths.end(),
+                                                [&](const PathIndex& p)
+                                                { return p.receiver == r && p.source == s; });
+                CHECK(kernels->hasPath(r, s) == listed);
+            }
+        CHECK(kernels->memoryBytes()
+              == Convolver::kernelSetBytes(static_cast<int>(c.paths.size()), c.length));
+
+        for (const int block : { 333, 0 })
+        {
+            Convolver run;
+            REQUIRE(run.prepare({ c.rate, c.sources, c.receivers, 0.25 }));
+            REQUIRE(run.submit(run.makeKernels(irs)));
+            const auto out = runConvolver(run, in, c.receivers,
+                                          block > 0 ? BlockSizes::fixed(block)
+                                                    : BlockSizes::random(19));
+            for (int r = 0; r < c.receivers; ++r)
+            {
+                const Deviation d = deviation(out[r], expected[r]);
+                INFO("block " << block << ", receiver " << r << ": max deviation " << d.maxError
+                              << ", peak " << d.peak);
+                if (d.peak == 0.0)
+                    CHECK(d.maxError == 0.0); // receiver without paths: exact silence
+                else
+                {
+                    CHECK(d.maxError <= 1e-6 * d.peak);
+                    worst = std::max(worst, d.maxError / d.peak);
+                }
+            }
+        }
+    }
+    WARN("worst max deviation / peak " << worst);
+
+    // Sensitivity of the comparison (plan P3-03, Gegenprobe): a set whose path list misses one
+    // path (built here by zeroing that path) fails the same criterion on that receiver.
+    const auto irs = makeSparseSet(48000.0, 2, 8, 12000, cases[0].paths, 17);
+    ImpulseResponseSet missing = irs;
+    std::fill(missing.path(1, 5), missing.path(1, 5) + missing.length, 0.0f);
+    Channels in;
+    for (int s = 0; s < 8; ++s)
+        in.push_back(makeInput(8000 + 12000, 8000, false, 140 + s));
+    const auto expected = directConvolution(irs, in);
+    Convolver conv;
+    REQUIRE(conv.prepare({ 48000.0, 8, 2, 0.25 }));
+    auto wrong = conv.makeKernels(missing);
+    REQUIRE(wrong != nullptr);
+    CHECK(wrong->storedPaths() == 1);
+    REQUIRE(conv.submit(std::move(wrong)));
+    const auto out = runConvolver(conv, in, 2, BlockSizes::fixed(333));
+    const Deviation kept = deviation(out[0], expected[0]);
+    const Deviation lost = deviation(out[1], expected[1]);
+    CHECK(kept.maxError <= 1e-6 * kept.peak);
+    CHECK(lost.maxError > 1e-1 * lost.peak);
+}
+
+TEST_CASE("Sparse sets hold memory only for their stored paths", "[convolution][sparse]")
+{
+    const double rate = 48000.0;
+    const int length = 3 * 48000;
+    CHECK(Convolver::kernelSetBytes(2, length) < Convolver::kernelSetBytes(16, length) / 4);
+
+    Convolver conv;
+    REQUIRE(conv.prepare({ rate, 8, 2, 3.0 }));
+    const auto sparse =
+        conv.makeKernels(makeSparseSet(rate, 2, 8, length, { { 0, 0 }, { 1, 1 } }, 3));
+    const auto dense = conv.makeKernels(makeSet(rate, 2, 8, length, 4));
+    REQUIRE(sparse != nullptr);
+    REQUIRE(dense != nullptr);
+    CHECK(sparse->storedPaths() == 2);
+    CHECK(dense->storedPaths() == 16);
+    CHECK(sparse->memoryBytes() == Convolver::kernelSetBytes(2, length));
+    CHECK(dense->memoryBytes() == Convolver::kernelSetBytes(16, length));
+    CHECK(sparse->memoryBytes() < dense->memoryBytes() / 4);
+
+    // Exactly zero is empty (also -0.0f); any other value keeps the path, however small.
+    ImpulseResponseSet edge;
+    edge.sampleRate = rate;
+    edge.resize(2, 8, 1000);
+    edge.path(0, 3)[500] = -0.0f;
+    edge.path(1, 7)[999] = 1e-30f;
+    CHECK(Convolver::storedPathCount(edge) == 1);
+    const auto edgeSet = conv.makeKernels(edge);
+    REQUIRE(edgeSet != nullptr);
+    CHECK(edgeSet->storedPaths() == 1);
+    CHECK(edgeSet->hasPath(1, 7));
+    CHECK_FALSE(edgeSet->hasPath(0, 3));
+
+    ImpulseResponseSet zeros;
+    zeros.sampleRate = rate;
+    zeros.resize(2, 8, 5000);
+    const auto zeroSet = conv.makeKernels(zeros);
+    REQUIRE(zeroSet != nullptr);
+    CHECK(zeroSet->storedPaths() == 0);
+    CHECK(zeroSet->memoryBytes() == 0);
+    CHECK(Convolver::storedPathCount(zeros) == 0);
+    CHECK(Convolver::kernelSetBytes(3, 0) == 0);
+}
+
+TEST_CASE("An all-zero set fades to silence after its warm-up", "[convolution][sparse]")
+{
+    const double rate = 48000.0;
+    Convolver conv;
+    REQUIRE(conv.prepare({ rate, 1, 1, 0.5 }));
+    const int fade = conv.crossfadeLength();
+    REQUIRE(conv.submit(conv.makeKernels(makeSet(rate, makeImpulseResponse(20000, 23)))));
+    NoiseStream stream(conv, 24);
+    stream.run(30000, 128);
+    const auto zeros = makeSet(rate, std::vector<float>(20000, 0.0f)); // stores no path
+    REQUIRE(conv.submit(conv.makeKernels(zeros), 5));
+    REQUIRE(stream.runUntil([&] { return fadeFinished(conv); }, 128,
+                            Convolver::kMaxWarmUpSamples + fade + 256));
+    CHECK(conv.audibleTag() == 5);
+    const std::int64_t silentFrom = stream.position();
+    stream.run(3000, 128);
+    CHECK(stream.errorDb(silentFrom, stream.position(), [](std::int64_t) { return 0.0; })
+          == -300.0);
+}
+
+TEST_CASE("Switching from 2 to 16 paths and back crossfades without a jump",
+          "[convolution][sparse]")
+{
+    const double rate = 48000.0;
+    const int length = 2000;
+    const int block = 333;
+    const auto sparse = makeSparseSet(rate, 2, 8, length, { { 0, 0 }, { 1, 1 } }, 31);
+    const auto dense = makeSet(rate, 2, 8, length, 32);
+    Convolver conv;
+    REQUIRE(conv.prepare({ rate, 8, 2, 0.1 }));
+    const int fade = conv.crossfadeLength();
+
+    REQUIRE(conv.submit(conv.makeKernels(sparse), 1));
+    MultiNoiseStream stream(conv, 8, 2, 33);
+    stream.run(6000, block);
+    CHECK(conv.audibleTag() == 1);
+
+    REQUIRE(conv.submit(conv.makeKernels(dense), 2));
+    REQUIRE(stream.runUntil([&] { return fadeFinished(conv); }, block,
+                            Convolver::kMaxWarmUpSamples + fade + 2 * block));
+    const std::int64_t toDense = conv.crossfadeStart();
+    CHECK(conv.audibleTag() == 2);
+    stream.run(3000, block);
+
+    REQUIRE(conv.submit(conv.makeKernels(sparse), 3));
+    REQUIRE(stream.runUntil([&] { return conv.crossfadeStart() > toDense && fadeFinished(conv); },
+                            block, Convolver::kMaxWarmUpSamples + fade + 2 * block));
+    const std::int64_t toSparse = conv.crossfadeStart();
+    CHECK(conv.audibleTag() == 3);
+    stream.run(2000, block);
+
+    for (int r = 0; r < 2; ++r)
+    {
+        const auto y = [&stream, r](const ImpulseResponseSet& irs)
+        { return [&stream, &irs, r](std::int64_t n) { return stream.reference(irs, r, n); }; };
+        const auto mix = [&stream, r, fade](const ImpulseResponseSet& a,
+                                            const ImpulseResponseSet& b, std::int64_t start)
+        {
+            return [&stream, &a, &b, r, start, fade](std::int64_t n)
+            {
+                const double w = static_cast<double>(n - start) / fade;
+                return (1.0 - w) * stream.reference(a, r, n) + w * stream.reference(b, r, n);
+            };
+        };
+        INFO("receiver " << r << ", crossfades at " << toDense << " and " << toSparse);
+        CHECK(stream.errorDb(r, toDense - 1000, toDense, y(sparse)) <= -80.0);
+        CHECK(stream.errorDb(r, toDense, toDense + fade, mix(sparse, dense, toDense)) <= -80.0);
+        CHECK(stream.errorDb(r, toDense + fade, toDense + fade + 1500, y(dense)) <= -80.0);
+        CHECK(stream.errorDb(r, toSparse - 1000, toSparse, y(dense)) <= -80.0);
+        CHECK(stream.errorDb(r, toSparse, toSparse + fade, mix(dense, sparse, toSparse)) <= -80.0);
+        CHECK(stream.errorDb(r, toSparse + fade, stream.position(), y(sparse)) <= -80.0);
+    }
+}
+
+// ------------------------------------------------------------------------ tag per set (P3-03)
+
+TEST_CASE("audibleTag() changes exactly when the crossfade starts", "[convolution][serial]")
+{
+    const double rate = 48000.0;
+    const auto h1 = makeImpulseResponse(3000, 91);
+    const auto h2 = makeImpulseResponse(3000, 92);
+    const auto h3 = makeImpulseResponse(3000, 93);
+    Convolver conv;
+    REQUIRE(conv.prepare({ rate, 1, 1, 0.1 }));
+    CHECK(conv.audibleTag() == 0);
+    REQUIRE(conv.submit(conv.makeKernels(makeSet(rate, h1)), 7));
+    CHECK(conv.audibleTag() == 0); // waiting is not audible
+    NoiseStream stream(conv, 13);
+    stream.run(1, 1);
+    CHECK(conv.audibleTag() == 7); // no input history: takes over at once, without a crossfade
+    CHECK(conv.crossfadeStart() == -1);
+    stream.run(10000, 64);
+
+    // Block 1: the tag changes in the very sample the crossfade starts; block 333: in the call
+    // that contains the start. Never during the warm-up, not one call early or late.
+    std::uint64_t tag = 7;
+    for (const int block : { 1, 333 })
+    {
+        const std::uint64_t before = tag;
+        tag += 2;
+        const std::int64_t previousStart = conv.crossfadeStart();
+        REQUIRE(conv.submit(conv.makeKernels(makeSet(rate, block == 1 ? h2 : h3)), tag));
+        bool warmedUp = false, jumped = false;
+        int calls = 0;
+        while (!(conv.crossfadeStart() != previousStart && conv.phase() == ConvolverPhase::Idle))
+        {
+            REQUIRE(++calls * block <= Convolver::kMaxWarmUpSamples + 2 * conv.crossfadeLength());
+            stream.run(block, block);
+            INFO("block " << block << ", position " << stream.position() << ", crossfade start "
+                          << conv.crossfadeStart());
+            if (conv.crossfadeStart() == previousStart)
+            {
+                CHECK(conv.audibleTag() == before);
+                warmedUp = warmedUp || conv.phase() == ConvolverPhase::WarmingUp;
+                continue;
+            }
+            CHECK(conv.audibleTag() == tag);
+            if (!jumped)
+            {
+                jumped = true;
+                CHECK(conv.crossfadeStart() >= stream.position() - block); // inside this call
+                CHECK(conv.crossfadeStart() <= stream.position());
+            }
+        }
+        CHECK(warmedUp);
+        CHECK(jumped);
+        CHECK(conv.audibleTag() == tag);
+    }
+
+    // reset() during a warm-up: the incoming set plays from then on, and its tag with it.
+    REQUIRE(conv.submit(conv.makeKernels(makeSet(rate, h1)), 21));
+    stream.run(64, 64);
+    REQUIRE(conv.phase() == ConvolverPhase::WarmingUp);
+    CHECK(conv.audibleTag() == tag);
+    conv.reset();
+    CHECK(conv.phase() == ConvolverPhase::Idle);
+    CHECK(conv.audibleTag() == 21);
+
+    // prepare() drops every set.
+    REQUIRE(conv.prepare({ rate, 1, 1, 0.1 }));
+    CHECK(conv.audibleTag() == 0);
+
+    // The first set while input is already running fades in from silence: tag at the fade start.
+    NoiseStream running(conv, 14);
+    running.run(5000, 64);
+    REQUIRE(conv.submit(conv.makeKernels(makeSet(rate, h2)), 31));
+    REQUIRE(running.runUntil([&] { return conv.phase() == ConvolverPhase::WarmingUp; }, 64, 64));
+    CHECK(conv.audibleTag() == 0);
+    REQUIRE(running.runUntil([&] { return conv.crossfadeStart() >= 0; }, 64,
+                             Convolver::kMaxWarmUpSamples + 64));
+    CHECK(conv.audibleTag() == 31);
+}
+
+TEST_CASE("A set replaced while waiting never reports its tag", "[convolution][serial]")
+{
+    const double rate = 48000.0;
+    const auto setA = makeSet(rate, makeImpulseResponse(3000, 95));
+    const auto setB = makeSet(rate, makeImpulseResponse(3000, 96));
+    Convolver conv;
+    REQUIRE(conv.prepare({ rate, 1, 1, 0.1 }));
+    NoiseStream stream(conv, 15);
+    std::vector<std::uint64_t> seen; // audibleTag() after every call
+    const auto note = [&] { seen.push_back(conv.audibleTag()); };
+    const auto runUntil = [&](const std::function<bool()>& done)
+    {
+        for (int processed = 0; !done(); processed += 64)
+        {
+            if (processed > Convolver::kMaxWarmUpSamples + 4 * conv.crossfadeLength())
+                return false;
+            stream.run(64, 64);
+            note();
+        }
+        return true;
+    };
+
+    note();
+    REQUIRE(conv.submit(conv.makeKernels(setA), 1));
+    note();
+    REQUIRE(runUntil([&] { return stream.position() >= 8000; }));
+
+    // Replaced before the audio thread took it.
+    REQUIRE(conv.submit(conv.makeKernels(setB), 2));
+    note();
+    REQUIRE(conv.submit(conv.makeKernels(setA), 3));
+    note();
+    REQUIRE(runUntil([&] { return conv.audibleTag() == 3 && fadeFinished(conv); }));
+
+    // Replaced while another set is fading in: the newest waiting set follows that crossfade.
+    REQUIRE(conv.submit(conv.makeKernels(setB), 4));
+    note();
+    REQUIRE(runUntil([&] { return conv.phase() == ConvolverPhase::Crossfading; }));
+    REQUIRE(conv.submit(conv.makeKernels(setA), 5));
+    note();
+    REQUIRE(conv.submit(conv.makeKernels(setB), 6));
+    note();
+    REQUIRE(runUntil([&]
+                     { return conv.audibleTag() == 6 && conv.phase() == ConvolverPhase::Idle; }));
+    CHECK(conv.collectRetired() >= 1);
+
+    std::vector<std::uint64_t> distinct = seen;
+    distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+    CHECK(distinct == std::vector<std::uint64_t> { 0, 1, 3, 4, 6 });
 }

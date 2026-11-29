@@ -3,6 +3,8 @@
 
 #include "convolution/PartitionPlan.h"
 
+#include <nowave/types.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -42,13 +44,16 @@ struct InputRing
     const float* channel(int source) const noexcept { return samples.data() + source * size; }
 };
 
-/** The partition spectra a kernel set holds for one stage; spectra == nullptr: no part. */
+/** The partition spectra a kernel set holds for one stage; partitions == 0: no part. */
 struct StageKernels
 {
-    // Spectrum of path (receiver r, source s), partition p (2B floats, scaled by 1 / 2B):
-    // spectra + ((r * numSources + s) * partitions + p) * 2B
-    const float* spectra = nullptr;
+    // Spectrum of stored path i, partition p (2B floats, scaled by 1 / 2B):
+    // spectra + (i * partitions + p) * 2B. Receiver r owns the stored paths
+    // [receiverPaths[r], receiverPaths[r + 1]); stored path i reads source pathSources[i].
+    const float* spectra = nullptr;      // may be nullptr if the set stores no path
     int partitions = 0;
+    const int* receiverPaths = nullptr;  // numReceivers + 1 offsets (required if partitions > 0)
+    const int* pathSources = nullptr;    // one source per stored path
 };
 
 /**
@@ -56,7 +61,9 @@ struct StageKernels
  * complete at time (j + 1) B; its work (forward FFT per source, complex multiply-accumulate per
  * path and partition, inverse FFT per receiver) is spread over the B / 64 ticks up to (j + 2) B,
  * which is exactly when its B output samples [(j + 2) B, (j + 3) B) start. One frequency-domain
- * delay line per source serves both kernel slots (old and new set during a crossfade).
+ * delay line per source serves both kernel slots (old and new set during a crossfade). The
+ * multiply-accumulates run only for the stored paths of a slot's set, the inverse FFTs only for
+ * receivers with at least one stored path; the outputs of other receivers are never written.
  */
 class FftStage
 {
@@ -96,19 +103,34 @@ public:
                    float* y) const noexcept;
 
 private:
+    /** Position of the next slot step: multiply-accumulate `term` or, at the end, the inverse FFT. */
+    struct Cursor
+    {
+        int slot = kSlots; // kSlots: no slot step left
+        int receiver = 0;
+        int term = 0;      // < paths x partitions: MAC of path first + term / P, partition term % P
+    };
+
     struct Window
     {
         std::int64_t block = -1;
         const float* spectra[kSlots] {};
+        const int* pathSources[kSlots] {}; // dereferenced only while the slot is alive
+        // Copied at the window start, so the step sequence never reads a set retired mid-window.
+        int receiverPaths[kSlots][kMaxReceivers + 1] {};
         int partitions[kSlots] {}; // 0: the slot takes no part in this block
         bool alive[kSlots] {};     // cleared when the slot's set is replaced mid-window
         int numSteps = 0;
         int nextStep = 0;
+        Cursor cursor;             // slot step at nextStep (once nextStep >= numSources)
         double totalCost = 0.0;
         double doneCost = 0.0;
     };
 
     void beginWindow(std::int64_t block, const StageKernels (&kernels)[kSlots]) noexcept;
+    int windowPaths(int slot, int receiver) const noexcept;
+    void seekCursor(int slot, int receiver) noexcept;
+    void advanceCursor() noexcept;
     double stepCost(int step) const noexcept;
     void runStep(int step, const InputRing& input) noexcept;
     void finishWindow() noexcept;
