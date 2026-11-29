@@ -44,17 +44,25 @@ std::string lowercase(std::string_view text)
 
 std::vector<AcousticMaterial> MaterialLibrary::builtIn()
 {
+    // Three-band literature values (low, mid, high) expanded to six bands by rule A2
+    // (bandAbsorptionFromLowMidHigh); phase 2 replaces them with six-band values.
+    const auto material = [](const char* name, float low, float mid, float high, float scattering,
+                             SurfaceTexture texture)
+    {
+        return AcousticMaterial { name, bandAbsorptionFromLowMidHigh(low, mid, high), scattering,
+                                  texture };
+    };
     return {
-        { "Polished Stone", 0.01f, 0.01f, 0.02f, 0.05f, SurfaceTexture::Stone },
-        { "Glass", 0.15f, 0.06f, 0.03f, 0.03f, SurfaceTexture::Glass },
-        { "Brick", 0.03f, 0.04f, 0.07f, 0.30f, SurfaceTexture::Brick },
-        { "Wood", 0.12f, 0.10f, 0.09f, 0.15f, SurfaceTexture::Wood },
-        { "Velour Curtain", 0.14f, 0.55f, 0.70f, 0.55f, SurfaceTexture::Curtain },
-        { "Mineral Wool", 0.45f, 0.95f, 0.97f, 0.25f, SurfaceTexture::MineralWool },
-        { "Concrete", 0.01f, 0.02f, 0.02f, 0.20f, SurfaceTexture::Concrete },
-        { "Plaster", 0.14f, 0.06f, 0.05f, 0.08f, SurfaceTexture::Plaster },
-        { "Carpet", 0.05f, 0.25f, 0.60f, 0.35f, SurfaceTexture::Carpet },
-        { "Acoustic Ceiling Tile", 0.30f, 0.70f, 0.75f, 0.20f, SurfaceTexture::CeilingTile }
+        material("Polished Stone", 0.01f, 0.01f, 0.02f, 0.05f, SurfaceTexture::Stone),
+        material("Glass", 0.15f, 0.06f, 0.03f, 0.03f, SurfaceTexture::Glass),
+        material("Brick", 0.03f, 0.04f, 0.07f, 0.30f, SurfaceTexture::Brick),
+        material("Wood", 0.12f, 0.10f, 0.09f, 0.15f, SurfaceTexture::Wood),
+        material("Velour Curtain", 0.14f, 0.55f, 0.70f, 0.55f, SurfaceTexture::Curtain),
+        material("Mineral Wool", 0.45f, 0.95f, 0.97f, 0.25f, SurfaceTexture::MineralWool),
+        material("Concrete", 0.01f, 0.02f, 0.02f, 0.20f, SurfaceTexture::Concrete),
+        material("Plaster", 0.14f, 0.06f, 0.05f, 0.08f, SurfaceTexture::Plaster),
+        material("Carpet", 0.05f, 0.25f, 0.60f, 0.35f, SurfaceTexture::Carpet),
+        material("Acoustic Ceiling Tile", 0.30f, 0.70f, 0.75f, 0.20f, SurfaceTexture::CeilingTile)
     };
 }
 
@@ -71,9 +79,7 @@ bool MaterialLibrary::matchByName(std::string_view name, AcousticMaterial& mater
                 continue;
 
             const AcousticMaterial& match = library[group.materialIndex];
-            material.absorptionLow = match.absorptionLow;
-            material.absorptionMid = match.absorptionMid;
-            material.absorptionHigh = match.absorptionHigh;
+            material.absorption = match.absorption;
             material.scattering = match.scattering;
             material.texture = match.texture;
             return true;

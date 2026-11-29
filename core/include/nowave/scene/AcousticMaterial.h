@@ -1,5 +1,8 @@
 #pragma once
 
+#include <nowave/types.h>
+
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -20,6 +23,19 @@ enum class SurfaceTexture : int32_t
     CeilingTile = 10
 };
 
+/** Absorption per octave band (kBandCenters order), energy coefficients 0..1. */
+using BandAbsorption = std::array<float, kBandCount>;
+
+/**
+ * Six-band absorption from the former three-band values (phase-1 rule A2 until the literature
+ * values of phase 2): 125 Hz = low, 250 Hz = (low + mid) / 2, 500 Hz = 1 kHz = mid,
+ * 2 kHz = (mid + high) / 2, 4 kHz = high.
+ */
+constexpr BandAbsorption bandAbsorptionFromLowMidHigh(float low, float mid, float high) noexcept
+{
+    return { low, 0.5f * (low + mid), mid, mid, 0.5f * (mid + high), high };
+}
+
 /**
  * Frequency-dependent acoustic properties and procedural viewport material.
  * Stored per material slot and referenced by Triangle::materialId.
@@ -27,11 +43,8 @@ enum class SurfaceTexture : int32_t
 struct AcousticMaterial
 {
     std::string name { "Default" };
-    float absorptionLow { 0.15f };
-    float absorptionMid { 0.12f };
-    float absorptionHigh { 0.18f };
-    float scattering { 0.10f };
+    BandAbsorption absorption { bandAbsorptionFromLowMidHigh(0.15f, 0.12f, 0.18f) };
+    float scattering { 0.10f }; // share of the reflected energy that is scattered diffusely
     SurfaceTexture texture { SurfaceTexture::Neutral };
 };
 } // namespace nowave
-

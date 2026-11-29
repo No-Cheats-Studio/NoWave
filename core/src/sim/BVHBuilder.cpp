@@ -15,18 +15,20 @@ BVHBuildResult BVHBuilder::build(const RoomMesh& mesh)
     if (!mesh.isValid())
         return result;
 
+    const auto toGpu = [](const AcousticMaterial& material)
+    {
+        GPUMaterial gpu {};
+        for (int band = 0; band < kBandCount; ++band)
+            gpu.absorption[band] =
+                std::clamp(material.absorption[static_cast<size_t>(band)], 0.0f, 1.0f);
+        gpu.scattering = std::clamp(material.scattering, 0.0f, 1.0f);
+        return gpu;
+    };
     result.materials.reserve(std::max<size_t>(mesh.materials.size(), 1));
     for (const auto& material : mesh.materials)
-    {
-        result.materials.push_back({
-            std::clamp(material.absorptionLow, 0.0f, 1.0f),
-            std::clamp(material.absorptionMid, 0.0f, 1.0f),
-            std::clamp(material.absorptionHigh, 0.0f, 1.0f),
-            std::clamp(material.scattering, 0.0f, 1.0f)
-        });
-    }
+        result.materials.push_back(toGpu(material));
     if (result.materials.empty())
-        result.materials.push_back({ 0.15f, 0.12f, 0.18f, 0.1f });
+        result.materials.push_back(toGpu(AcousticMaterial {}));
 
     result.triangles.reserve(mesh.triangles.size());
     std::vector<glm::vec3> centroids;

@@ -1,5 +1,6 @@
 # nowave_engine: simulation thread, audio path and engine API. Until phase-1 P11 it holds the
-# raytracing worker (proto-engine); the Engine itself follows in P09.
+# raytracing worker (proto-engine: raytrace -> IR synthesis -> normalisation); the Engine itself
+# follows in P09.
 
 # std::thread needs the platform thread library (pthread on Linux); a system library, no download.
 find_package(Threads REQUIRED)
@@ -18,6 +19,7 @@ target_link_libraries(nowave_engine
         nowave_sim
         Threads::Threads
     PRIVATE
+        nowave_synthesis
         nowave_core_internal
         nowave_compile_options
 )

@@ -1,18 +1,18 @@
-// Scene module: the six room presets, keyword matching of imported materials, the invariants of
-// the BVH built from a room, and the CPU mirrors of the GPU struct layouts (raytracer.comp).
+// Scene module: the six room presets, keyword matching of imported materials, the six-band
+// material rule A2 and the invariants of the BVH built from a room. The GPU struct layouts are
+// checked in tests/core/sim/LayoutTests.cpp against the compiled shader.
 
 #include "sim/BVHBuilder.h"
 #include "sim/GpuLayout.h"
-#include "sim/RaytraceParameters.h"
 
 #include <nowave/scene/MaterialLibrary.h>
 #include <nowave/scene/RoomMesh.h>
 #include <nowave/scene/RoomPresets.h>
-#include <nowave/sim/RaySegment.h>
 
 #include "support/Shoebox.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <bit>
 #include <cstddef>
@@ -198,7 +198,7 @@ TEST_CASE("matchByName maps imported material names to built-in materials", "[sc
     const auto oak = matched("Oak_Floor.001");
     REQUIRE(oak.has_value());
     CHECK(oak->texture == SurfaceTexture::Wood);
-    CHECK(oak->absorptionMid == library[3].absorptionMid);
+    CHECK(oak->absorption == library[3].absorption);
     CHECK(oak->scattering == library[3].scattering);
 
     // Case-insensitive; the first matching keyword group wins ("wool" before "wall",
@@ -211,10 +211,10 @@ TEST_CASE("matchByName maps imported material names to built-in materials", "[sc
 
     // No match: false, material untouched.
     AcousticMaterial untouched;
-    untouched.absorptionLow = 0.42f;
+    untouched.absorption[0] = 0.42f;
     untouched.name = "Custom";
     CHECK_FALSE(MaterialLibrary::matchByName("Mysterious_Surface", untouched));
-    CHECK(untouched.absorptionLow == 0.42f);
+    CHECK(untouched.absorption[0] == 0.42f);
     CHECK(untouched.name == "Custom");
     CHECK(untouched.texture == SurfaceTexture::Neutral);
 }
@@ -236,56 +236,40 @@ TEST_CASE("BVH build rejects invalid meshes", "[scene][bvh]")
     CHECK_FALSE(BVHBuilder::build(outOfRange).success);
 }
 
-TEST_CASE("GPU struct layouts match the std430 structs of raytracer.comp", "[scene][layout]")
+TEST_CASE("Six-band materials follow rule A2 and reach the GPU unchanged", "[scene][bands]")
 {
-    STATIC_REQUIRE(sizeof(GPUBVHNode) == 48);
-    STATIC_REQUIRE(alignof(GPUBVHNode) == 16);
-    STATIC_REQUIRE(offsetof(GPUBVHNode, aabbMinX) == 0);
-    STATIC_REQUIRE(offsetof(GPUBVHNode, leftChildBits) == 12);
-    STATIC_REQUIRE(offsetof(GPUBVHNode, aabbMaxX) == 16);
-    STATIC_REQUIRE(offsetof(GPUBVHNode, rightChildBits) == 28);
-    STATIC_REQUIRE(offsetof(GPUBVHNode, triIndex) == 32);
-    STATIC_REQUIRE(offsetof(GPUBVHNode, pad) == 36);
+    using Catch::Matchers::WithinAbs;
+    const auto requireBands = [](const BandAbsorption& actual, const BandAbsorption& expected)
+    {
+        for (std::size_t band = 0; band < expected.size(); ++band)
+        {
+            INFO("band " << band);
+            CHECK_THAT(actual[band], WithinAbs(expected[band], 1.0e-6));
+        }
+    };
 
-    STATIC_REQUIRE(sizeof(GPUTriangle) == 80);
-    STATIC_REQUIRE(alignof(GPUTriangle) == 16);
-    STATIC_REQUIRE(offsetof(GPUTriangle, v0x) == 0);
-    STATIC_REQUIRE(offsetof(GPUTriangle, v1x) == 16);
-    STATIC_REQUIRE(offsetof(GPUTriangle, v2x) == 32);
-    STATIC_REQUIRE(offsetof(GPUTriangle, nx) == 48);
-    STATIC_REQUIRE(offsetof(GPUTriangle, materialIndex) == 64);
-    STATIC_REQUIRE(offsetof(GPUTriangle, padding) == 68);
+    // A2: 125 = low, 250 = (low + mid) / 2, 500 = 1k = mid, 2k = (mid + high) / 2, 4k = high.
+    const auto library = MaterialLibrary::builtIn();
+    REQUIRE(library.size() == 10);
+    REQUIRE(library[2].name == "Brick");
+    requireBands(library[2].absorption, { 0.03f, 0.035f, 0.04f, 0.04f, 0.055f, 0.07f });
+    REQUIRE(library[5].name == "Mineral Wool");
+    requireBands(library[5].absorption, { 0.45f, 0.70f, 0.95f, 0.95f, 0.96f, 0.97f });
+    requireBands(AcousticMaterial {}.absorption, { 0.15f, 0.135f, 0.12f, 0.12f, 0.15f, 0.18f });
 
-    STATIC_REQUIRE(sizeof(GPUMaterial) == 16);
-    STATIC_REQUIRE(offsetof(GPUMaterial, absorptionLow) == 0);
-    STATIC_REQUIRE(offsetof(GPUMaterial, absorptionMid) == 4);
-    STATIC_REQUIRE(offsetof(GPUMaterial, absorptionHigh) == 8);
-    STATIC_REQUIRE(offsetof(GPUMaterial, scattering) == 12);
+    // matchByName copies all six bands.
+    AcousticMaterial matched;
+    REQUIRE(MaterialLibrary::matchByName("Rockwool_Panel", matched));
+    requireBands(matched.absorption, library[5].absorption);
 
-    STATIC_REQUIRE(sizeof(RayTap) == 32);
-    STATIC_REQUIRE(offsetof(RayTap, sampleIndex) == 0);
-    STATIC_REQUIRE(offsetof(RayTap, sourceIndex) == 4);
-    STATIC_REQUIRE(offsetof(RayTap, receiverIndex) == 8);
-    STATIC_REQUIRE(offsetof(RayTap, gainLow) == 16);
-    STATIC_REQUIRE(offsetof(RayTap, gainMid) == 20);
-    STATIC_REQUIRE(offsetof(RayTap, gainHigh) == 24);
-
-    STATIC_REQUIRE(sizeof(RaySegment) == 48);
-    STATIC_REQUIRE(alignof(RaySegment) == 16);
-    STATIC_REQUIRE(offsetof(RaySegment, start) == 0);
-    STATIC_REQUIRE(offsetof(RaySegment, end) == 16);
-    STATIC_REQUIRE(offsetof(RaySegment, energyLow) == 32);
-    STATIC_REQUIRE(offsetof(RaySegment, energyHigh) == 40);
-    STATIC_REQUIRE(offsetof(RaySegment, reflectionIndex) == 44);
-
-    STATIC_REQUIRE(sizeof(RaytraceParameters) == 192);
-    STATIC_REQUIRE(alignof(RaytraceParameters) == 16);
-    STATIC_REQUIRE(offsetof(RaytraceParameters, sourcePositions) == 0);
-    STATIC_REQUIRE(offsetof(RaytraceParameters, sourceDirections) == 32);
-    STATIC_REQUIRE(offsetof(RaytraceParameters, receiverPositions) == 64);
-    STATIC_REQUIRE(offsetof(RaytraceParameters, receiverDirections) == 96);
-    STATIC_REQUIRE(offsetof(RaytraceParameters, configuration) == 128);
-    STATIC_REQUIRE(offsetof(RaytraceParameters, patterns) == 144);
-    STATIC_REQUIRE(offsetof(RaytraceParameters, physics) == 160);
-    STATIC_REQUIRE(offsetof(RaytraceParameters, limits) == 176);
+    // BVHBuilder hands every band and the scattering to the GPU material.
+    RoomMesh mesh = makeShoebox();
+    mesh.materials[0].absorption = { 0.11f, 0.22f, 0.33f, 0.44f, 0.55f, 0.66f };
+    mesh.materials[0].scattering = 0.77f;
+    const BVHBuildResult bvh = BVHBuilder::build(mesh);
+    REQUIRE(bvh.success);
+    REQUIRE(bvh.materials.size() == 1);
+    for (std::size_t band = 0; band < static_cast<std::size_t>(kBandCount); ++band)
+        CHECK(bvh.materials[0].absorption[band] == mesh.materials[0].absorption[band]);
+    CHECK(bvh.materials[0].scattering == 0.77f);
 }

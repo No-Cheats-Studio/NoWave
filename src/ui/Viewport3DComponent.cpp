@@ -782,16 +782,19 @@ void Viewport3DComponent::uploadRayPathsIfNeeded()
             }
             return true;
         };
+        // Six octave bands mapped to the three view bands (phase-1 A3): Low = mean of 125/250 Hz,
+        // Mid = 500 Hz/1 kHz, High = 2/4 kHz, Broadband = mean of all six.
         const auto power = [band](const RaySegment& s)
         {
             switch (band)
             {
-                case SoundViewBand::Low:  return s.energyLow;
-                case SoundViewBand::Mid:  return s.energyMid;
-                case SoundViewBand::High: return s.energyHigh;
+                case SoundViewBand::Low:  return 0.5f * (s.energy[0] + s.energy[1]);
+                case SoundViewBand::Mid:  return 0.5f * (s.energy[2] + s.energy[3]);
+                case SoundViewBand::High: return 0.5f * (s.energy[4] + s.energy[5]);
                 case SoundViewBand::Broadband: break;
             }
-            return (s.energyLow + s.energyMid + s.energyHigh) / 3.0f;
+            return (s.energy[0] + s.energy[1] + s.energy[2] + s.energy[3] + s.energy[4]
+                    + s.energy[5]) / 6.0f;
         };
         const auto toT = [](float db)
         {

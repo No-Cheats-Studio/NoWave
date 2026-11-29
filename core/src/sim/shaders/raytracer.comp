@@ -1,14 +1,42 @@
 #version 450
 
+// Acoustic raytracer with unbiased energy estimators per octave band (phase-1 plan 3.5).
+//
+// Energies are relative to a point source with 1/d^2 spreading (1.0 = direct sound at 1 m).
+// N = rays per source, r = receiver radius, g_b^2 = band energy carried by a ray (source
+// pattern^2 times the product of (1 - absorption_b) over its reflections), R = receiver pattern
+// (amplitude), sigma = scattering. Arrival time = total path length / speed of sound.
+//  - Direct sound: deterministic, from ray 0 of each source: e = (s R)^2 / d^2, exact time.
+//  - Specular: receiver-sphere hit on a segment that starts at a specular reflection,
+//      e_b = g_b^2 R^2 4 / (N r^2).
+//    Not on the segment leaving the source (the direct sound is deterministic) and not on a
+//    segment after a diffuse scattering (that share is covered by the next-event estimate).
+//  - Diffuse: next-event estimate at every reflection with line of sight to the receiver,
+//      e_b = g_b^2 sigma 4 cos(theta) / (N d_s^2) R^2, d_s = reflection point to receiver
+//    (at least r: a reflection point inside the receiver sphere counts as on its surface).
+//    The ray continues diffusely (cosine-weighted) with probability sigma, otherwise
+//    specularly, in both cases with its full energy.
+// Every contribution is written as a tap; the CPU sums the taps into the EnergyResponse.
+//
+// The struct layouts below are std430 and mirrored on the CPU (core/src/sim/GpuLayout.h,
+// core/src/sim/RaytraceParameters.h, core/include/nowave/sim/RaySegment.h). Keep them in sync.
+
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+const int kTapDirect = 0;   // RayTapKind::Direct
+const int kTapSpecular = 1; // RayTapKind::Specular
+const int kTapDiffuse = 2;  // RayTapKind::Diffuse
+const float kOpenSegment = 1e30;
+
+// 48 bytes: GPUBVHNode.
 struct BVHNode {
-    vec4 minLeft;
-    vec4 maxRight;
-    int triIndex;
+    vec4 minLeft;   // xyz = AABB min, w = left child (int bits)
+    vec4 maxRight;  // xyz = AABB max, w = right child (int bits)
+    int triIndex;   // -1 = inner node, >= 0 = leaf
     int pad0, pad1, pad2;
 };
 
+// 80 bytes: GPUTriangle.
 struct GPUTriangle {
     vec4 v0;
     vec4 v1;
@@ -18,31 +46,30 @@ struct GPUTriangle {
     int pad0, pad1, pad2;
 };
 
+// 32 bytes: GPUMaterial.
 struct GPUMaterial {
-    vec4 absorption;
+    vec4 absorptionA; // absorption 125, 250, 500, 1000 Hz
+    vec4 absorptionB; // x, y = absorption 2000, 4000 Hz, z = scattering, w = unused
 };
 
+// 48 bytes: RayTap.
 struct RayTap {
-    int sampleIndex;
-    int sourceIndex;
-    int receiverIndex;
-    int pad0;
-    float gainLow;
-    float gainMid;
-    float gainHigh;
-    float pad1;
+    ivec4 info;    // x = bin, y = source, z = receiver, w = kind (kTap*)
+    vec4 energyA;  // energy 125, 250, 500, 1000 Hz
+    vec4 energyB;  // x, y = energy 2000, 4000 Hz, z = arrival time in s, w = unused
 };
 
-// Muss exakt zu nowave::RaySegment (<nowave/sim/RaySegment.h>) passen: 48 Byte, std430.
-// startPosition.w / endPosition.w = Breitbandenergie (0..1), energy* = Energie je Band,
-// reflectionIndex = Anzahl bisheriger Reflexionen des Segments.
+// 64 bytes: nowave::RaySegment (<nowave/sim/RaySegment.h>).
+// startPosition.w / endPosition.w = broadband level 0..1. reflectionIndex >= 0: segment of the
+// ray itself, energy = energy per ray; reflectionIndex < 0: helper segment ending at a receiver
+// (reflections = -1 - reflectionIndex), energy = energy delivered to the receiver.
 struct RaySegment {
     vec4 startPosition;
     vec4 endPosition;
-    float energyLow;
-    float energyMid;
-    float energyHigh;
+    vec4 energyA;  // energy 125, 250, 500, 1000 Hz
+    vec2 energyB;  // energy 2000, 4000 Hz
     int reflectionIndex;
+    int pad;
 };
 
 layout(set = 0, binding = 0, std430) readonly buffer BVHBuf {
@@ -58,17 +85,19 @@ layout(set = 0, binding = 3, std430) buffer TapBuf {
     RayTap taps[];
 };
 layout(set = 0, binding = 4, std430) buffer CounterBuf {
-    uint tapCount;
+    uint tapCount; // may exceed the capacity: the CPU reports that as an overflow
 };
+// 624 bytes: RaytraceParameters.
 layout(set = 0, binding = 5, std430) readonly buffer ParametersBuf {
-    vec4 sourcePositions[2];
-    vec4 sourceDirections[2];
-    vec4 receiverPositions[2];
-    vec4 receiverDirections[2];
-    ivec4 configuration;
-    ivec4 patterns;
-    vec4 physics;
-    ivec4 limits;
+    vec4 sourcePositions[8];
+    vec4 sourceDirections[8];
+    vec4 receiverPositions[8];
+    vec4 receiverDirections[8];
+    ivec4 sourcePatterns[2];   // pattern of source i = sourcePatterns[i / 4][i % 4]
+    ivec4 receiverPatterns[2];
+    ivec4 configuration;       // sourceCount, receiverCount, raysPerSource, maxBounces
+    ivec4 work;                // workOffset, workCount, tapCapacity, numBins
+    vec4 physics;              // receiver radius m, speed of sound m/s, bin width s, record paths
 } simulation;
 layout(set = 0, binding = 6, std430) buffer RayPathBuf {
     RaySegment rayPaths[];
@@ -76,6 +105,24 @@ layout(set = 0, binding = 6, std430) buffer RayPathBuf {
 layout(set = 0, binding = 7, std430) buffer RayPathCounterBuf {
     uint rayPathCount;
 };
+
+// Energy per octave band: a = 125, 250, 500, 1000 Hz, b = 2000, 4000 Hz.
+struct Bands {
+    vec4 a;
+    vec2 b;
+};
+
+Bands scaled(Bands e, float factor) {
+    return Bands(e.a * factor, e.b * factor);
+}
+
+float maxBand(Bands e) {
+    return max(max(max(e.a.x, e.a.y), max(e.a.z, e.a.w)), max(e.b.x, e.b.y));
+}
+
+float meanBand(Bands e) {
+    return (e.a.x + e.a.y + e.a.z + e.a.w + e.b.x + e.b.y) * (1.0 / 6.0);
+}
 
 bool slab(float origin, float direction, float lower, float upper,
           inout float nearT, inout float farT) {
@@ -118,20 +165,6 @@ bool rayTriangle(vec3 ro, vec3 rd, vec3 v0, vec3 v1, vec3 v2, out float t) {
     return t > EPS;
 }
 
-bool raySphere(vec3 ro, vec3 rd, vec3 center, float radius, out float t) {
-    vec3 oc = ro - center;
-    float b = dot(oc, rd);
-    float c = dot(oc, oc) - radius * radius;
-    float discriminant = b * b - c;
-    if (discriminant < 0.0)
-        return false;
-    float root = sqrt(discriminant);
-    t = -b - root;
-    if (t < 1e-5)
-        t = -b + root;
-    return t >= 0.0;
-}
-
 bool traverseBVH(vec3 ro, vec3 rd, float maxDistance,
                  out float hitT, out int hitTri, out vec3 hitNormal) {
     hitT = maxDistance;
@@ -170,6 +203,14 @@ bool traverseBVH(vec3 ro, vec3 rd, float maxDistance,
     return hitTri >= 0;
 }
 
+// True if geometry blocks the straight path of the given length.
+bool occluded(vec3 origin, vec3 direction, float distance) {
+    float t;
+    int tri;
+    vec3 normal;
+    return traverseBVH(origin, direction, max(0.0, distance - 1e-4), t, tri, normal);
+}
+
 vec3 fibonacciDirection(int index, int count, vec3 axis) {
     float cosine = 1.0 - 2.0 * (float(index) + 0.5) / float(count);
     float radius = sqrt(max(0.0, 1.0 - cosine * cosine));
@@ -200,7 +241,7 @@ float random01(inout uint state) {
 }
 
 vec3 randomHemisphere(vec3 normal, inout uint state) {
-    float z = sqrt(random01(state)); // kosinusgewichtet (Lambert)
+    float z = sqrt(random01(state)); // cosine-weighted (Lambert)
     float angle = 6.28318530718 * random01(state);
     float radius = sqrt(max(0.0, 1.0 - z * z));
     vec3 helper = abs(normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
@@ -210,6 +251,7 @@ vec3 randomHemisphere(vec3 normal, inout uint state) {
                      bitangent * (radius * sin(angle)) + normal * z);
 }
 
+// Amplitude gain of a pattern (MicrophonePattern) for the cosine to its axis.
 float patternGain(int pattern, float forwardDot) {
     float cosine = clamp(forwardDot, -1.0, 1.0);
     if (pattern == 0)
@@ -221,195 +263,198 @@ float patternGain(int pattern, float forwardDot) {
     return abs(cosine);
 }
 
-float sourcePatternGain(int pattern, float forwardDot) {
-    return patternGain(pattern, forwardDot);
+int sourcePattern(int sourceIndex) {
+    return simulation.sourcePatterns[sourceIndex >> 2][sourceIndex & 3];
 }
 
-void recordRaySegment(vec3 start, vec3 end, vec3 amplitude, float totalDistance,
-                      int reflectionIndex, bool primary) {
+int receiverPattern(int receiverIndex) {
+    return simulation.receiverPatterns[receiverIndex >> 2][receiverIndex & 3];
+}
+
+// Receiver pattern gain for sound travelling along `travel` (unit vector) into receiver m.
+float receiverGain(int receiverIndex, vec3 travel) {
+    return patternGain(receiverPattern(receiverIndex),
+                       dot(normalize(simulation.receiverDirections[receiverIndex].xyz), -travel));
+}
+
+void recordSegment(vec3 start, vec3 end, Bands energy, float level, int reflectionIndex) {
     if (simulation.physics.w <= 0.5)
         return;
 
     uint pathIndex = atomicAdd(rayPathCount, 1u);
     if (pathIndex < uint(rayPaths.length())) {
-        float spreading = 1.0 / max(totalDistance, 0.1);
-        float broadband = clamp((amplitude.x + amplitude.y + amplitude.z) / 3.0 * spreading,
-                                0.0, 1.0);
-        // Primaer: reine Leistung je Strahl (amp^2), die 1/r^2-Abnahme ergibt sich aus der
-        // Strahldichte. Hilfssegmente: Pegel am Empfaenger inkl. 1/r.
-        vec3 bandEnergy = primary ? amplitude * amplitude
-                                  : clamp(amplitude * amplitude * (spreading * spreading), 0.0, 1.0);
+        float broadband = clamp(level, 0.0, 1.0);
         rayPaths[pathIndex].startPosition = vec4(start, broadband);
         rayPaths[pathIndex].endPosition = vec4(end, broadband);
-        rayPaths[pathIndex].energyLow = bandEnergy.x;
-        rayPaths[pathIndex].energyMid = bandEnergy.y;
-        rayPaths[pathIndex].energyHigh = bandEnergy.z;
-        rayPaths[pathIndex].reflectionIndex = primary ? reflectionIndex : -1 - reflectionIndex;
+        rayPaths[pathIndex].energyA = energy.a;
+        rayPaths[pathIndex].energyB = energy.b;
+        rayPaths[pathIndex].reflectionIndex = reflectionIndex;
+        rayPaths[pathIndex].pad = 0;
     }
 }
 
-// amplitude ist der fertige Pegel je Band (inkl. 1/r, Charakteristik, Normierung).
-// Laufzeit = Gesamtweg / Schallgeschwindigkeit * Samplerate.
-void addTap(float totalDistance, vec3 amplitude, int sourceIndex, int receiverIndex) {
-    int sampleIndex = int(totalDistance / simulation.physics.y * simulation.physics.z + 0.5);
-    if (sampleIndex < 0 || sampleIndex >= simulation.limits.x)
-        return;
-    if (max(amplitude.x, max(amplitude.y, amplitude.z)) <= 0.0)
+// Writes one contribution. Taps after the histogram end are dropped, except the direct sound
+// (it carries its exact time and is kept separately). The counter also counts taps that do
+// not fit, so the CPU detects an overflow.
+void addTap(int kind, float totalDistance, Bands energy, int sourceIndex, int receiverIndex) {
+    float timeSeconds = totalDistance / simulation.physics.y;
+    int bin = int(floor(timeSeconds / simulation.physics.z));
+    if (kind != kTapDirect && (bin < 0 || bin >= simulation.work.w || maxBand(energy) <= 0.0))
         return;
 
     uint index = atomicAdd(tapCount, 1u);
-    if (index < uint(simulation.limits.y)) {
-        taps[index].sampleIndex = sampleIndex;
-        taps[index].sourceIndex = sourceIndex;
-        taps[index].receiverIndex = receiverIndex;
-        taps[index].pad0 = 0;
-        taps[index].gainLow = amplitude.x;
-        taps[index].gainMid = amplitude.y;
-        taps[index].gainHigh = amplitude.z;
-        taps[index].pad1 = 0.0;
+    if (index < uint(simulation.work.z)) {
+        taps[index].info = ivec4(bin, sourceIndex, receiverIndex, kind);
+        taps[index].energyA = energy.a;
+        taps[index].energyB = vec4(energy.b, timeSeconds, 0.0);
     }
 }
 
-// Verbindet einen Punkt mit allen EmpfÃƒÆ’Ã‚Â¤ngern (Next-Event-Estimation).
-// bounce == 0: Direktschall (Quellencharakteristik zum EmpfÃƒÆ’Ã‚Â¤nger).
-// bounce > 0: diffuser Anteil einer Reflexion, gewichtet mit Streuanteil * 2cos(ÃƒÅ½Ã‚Â¸).
-void connectReceivers(vec3 point, float pathDistance, vec3 pathGain, int bounce,
-                      int sourceIndex, vec3 surfaceNormal, float diffuseFraction,
-                      float normalization) {
-    for (int receiverIndex = 0; receiverIndex < simulation.configuration.y;
-         ++receiverIndex) {
+// Direct sound of one source to every receiver with line of sight: e = (s R)^2 / d^2
+// (d at least 0.1 m), the same for all bands, exact time.
+void directSound(int sourceIndex) {
+    vec3 source = simulation.sourcePositions[sourceIndex].xyz;
+    vec3 sourceAxis = normalize(simulation.sourceDirections[sourceIndex].xyz);
+    for (int receiverIndex = 0; receiverIndex < simulation.configuration.y; ++receiverIndex) {
+        vec3 receiver = simulation.receiverPositions[receiverIndex].xyz;
+        vec3 toReceiver = receiver - source;
+        float distance = length(toReceiver);
+        if (distance < 1e-6)
+            continue;
+        vec3 travel = toReceiver / distance;
+        if (occluded(source, travel, distance))
+            continue;
+
+        float gain = patternGain(sourcePattern(sourceIndex), dot(sourceAxis, travel)) *
+                     receiverGain(receiverIndex, travel);
+        float spreading = max(distance, 0.1);
+        float energy = gain * gain / (spreading * spreading);
+        Bands contribution = Bands(vec4(energy), vec2(energy));
+        addTap(kTapDirect, distance, contribution, sourceIndex, receiverIndex);
+        recordSegment(source, receiver, contribution, sqrt(energy), -1);
+    }
+}
+
+// Specular estimator: the ray segment from origin (length segmentLength) passes through the
+// sphere of radius r around a receiver. reflections = reflections before this segment.
+void sphereHits(vec3 origin, vec3 direction, float segmentLength, float pathDistance,
+                Bands energy, int sourceIndex, int reflections) {
+    float radius = simulation.physics.x;
+    float weight = 4.0 / (float(simulation.configuration.z) * radius * radius);
+    for (int receiverIndex = 0; receiverIndex < simulation.configuration.y; ++receiverIndex) {
+        vec3 receiver = simulation.receiverPositions[receiverIndex].xyz;
+        vec3 toReceiver = receiver - origin;
+        float along = dot(toReceiver, direction);
+        if (along <= 0.0 || along >= segmentLength)
+            continue;
+        if (length(toReceiver - direction * along) > radius)
+            continue;
+        float gain = receiverGain(receiverIndex, direction);
+        Bands contribution = scaled(energy, weight * gain * gain);
+        addTap(kTapSpecular, pathDistance + along, contribution, sourceIndex, receiverIndex);
+        recordSegment(origin, origin + direction * along, contribution,
+                      sqrt(meanBand(contribution)), -1 - reflections);
+    }
+}
+
+// Diffuse estimator (next-event estimation) at a reflection point with the given surface
+// normal (towards the incoming ray). energy is the energy after the reflection.
+void diffuseToReceivers(vec3 point, vec3 normal, float pathDistance, Bands energy,
+                        float scattering, int sourceIndex, int reflections) {
+    float radius = simulation.physics.x;
+    float numRays = float(simulation.configuration.z);
+    for (int receiverIndex = 0; receiverIndex < simulation.configuration.y; ++receiverIndex) {
         vec3 receiver = simulation.receiverPositions[receiverIndex].xyz;
         vec3 toReceiver = receiver - point;
-        float centerDistance = length(toReceiver);
-        if (centerDistance < 1e-6)
+        float distance = length(toReceiver);
+        if (distance < 1e-6)
             continue;
-        vec3 dirToReceiver = toReceiver / centerDistance;
-
-        vec3 gain = pathGain;
-        if (bounce == 0) {
-            float s = sourcePatternGain(simulation.patterns.x,
-                                        dot(normalize(simulation.sourceDirections[sourceIndex].xyz),
-                                            dirToReceiver));
-            gain = vec3(s);
-        } else {
-            float cosine = dot(surfaceNormal, dirToReceiver);
-            if (cosine <= 0.0)
-                continue;
-            gain *= clamp(diffuseFraction * 2.0 * cosine, 0.0, 2.0);
-        }
-        if (max(gain.x, max(gain.y, gain.z)) <= 0.0)
+        vec3 travel = toReceiver / distance;
+        float cosine = dot(normal, travel);
+        if (cosine <= 0.0)
+            continue;
+        float gain = receiverGain(receiverIndex, travel);
+        if (gain <= 0.0 || occluded(point, travel, distance))
             continue;
 
-        float obstructionT;
-        int obstructionTri;
-        vec3 obstructionNormal;
-        if (traverseBVH(point, dirToReceiver, max(0.0, centerDistance - 1e-4),
-                        obstructionT, obstructionTri, obstructionNormal))
-            continue;
-
-        float receiverGain = patternGain(
-            simulation.patterns[receiverIndex + 1],
-            dot(normalize(simulation.receiverDirections[receiverIndex].xyz),
-                -dirToReceiver));
-        float totalDistance = pathDistance + centerDistance;
-        vec3 weighted = gain * receiverGain * normalization;
-        addTap(totalDistance, weighted / max(totalDistance, 0.1), sourceIndex, receiverIndex);
-        recordRaySegment(point, receiver, weighted, totalDistance, bounce, false);
+        float spreading = max(distance, radius);
+        Bands contribution = scaled(energy, scattering * 4.0 * cosine * gain * gain /
+                                            (numRays * spreading * spreading));
+        addTap(kTapDiffuse, pathDistance + distance, contribution, sourceIndex, receiverIndex);
+        recordSegment(point, receiver, contribution, sqrt(meanBand(contribution)),
+                      -1 - reflections);
     }
 }
 
 void main() {
-    int workIndex = int(gl_GlobalInvocationID.x);
-    int numRays = simulation.limits.z;
-    int totalWork = numRays * simulation.configuration.x;
-    if (workIndex >= totalWork)
+    // Global work index: the same ray (direction and random sequence) for every chunk size.
+    int localIndex = int(gl_GlobalInvocationID.x);
+    if (localIndex >= simulation.work.y)
+        return;
+    int workIndex = simulation.work.x + localIndex;
+    int numRays = simulation.configuration.z;
+    if (workIndex >= numRays * simulation.configuration.x)
         return;
 
     int sourceIndex = workIndex / numRays;
     int rayIndex = workIndex - sourceIndex * numRays;
-    int maxBounces = simulation.limits.w;
-    float radius = simulation.physics.x;
+    int maxBounces = simulation.configuration.w;
     vec3 origin = simulation.sourcePositions[sourceIndex].xyz;
-    vec3 sourceDirection = normalize(simulation.sourceDirections[sourceIndex].xyz);
-    vec3 direction = fibonacciDirection(rayIndex, numRays, sourceDirection);
-    float sourceGain = sourcePatternGain(simulation.patterns.x,
-                                         dot(sourceDirection, direction));
-    float pathDistance = 0.0;
-    // Amplitudenfaktor je Band (Low, Mid, High)
-    vec3 pathGain = vec3(sourceGain);
-    bool specularChain = true;
+    vec3 sourceAxis = normalize(simulation.sourceDirections[sourceIndex].xyz);
+    vec3 direction = fibonacciDirection(rayIndex, numRays, sourceAxis);
+    float sourceGain = patternGain(sourcePattern(sourceIndex), dot(sourceAxis, direction));
+    Bands energy = Bands(vec4(sourceGain * sourceGain), vec2(sourceGain * sourceGain));
     uint randomState = uint(workIndex + 1) * 0x9e3779b9u;
 
-    // Direktschall deterministisch, genau einmal je Quelle.
+    // Direct sound: deterministic, exactly once per source.
     if (rayIndex == 0)
-        connectReceivers(origin, 0.0, vec3(1.0), 0, sourceIndex, vec3(0.0), 0.0, 1.0);
+        directSound(sourceIndex);
+    if (sourceGain <= 0.0)
+        return;
 
+    float pathDistance = 0.0;
+    bool countSphereHits = false; // the segment leaving the source is never counted
     for (int bounce = 0; bounce <= maxBounces; ++bounce) {
-        if (bounce == 0 && sourceGain <= 0.0)
-            break;
-
         float hitT;
         int hitTri;
         vec3 hitNormal;
-        if (!traverseBVH(origin, direction, 1e30, hitT, hitTri, hitNormal))
+        bool hit = traverseBVH(origin, direction, kOpenSegment, hitT, hitTri, hitNormal);
+
+        // An escaping segment (no hit, open geometry) can still pass a receiver.
+        if (countSphereHits)
+            sphereHits(origin, direction, hit ? hitT : kOpenSegment, pathDistance, energy,
+                       sourceIndex, bounce);
+        if (!hit)
             break;
 
-        // Kugeltreffer spekularer Pfade ab der ersten Reflexion. Erwartete Trefferzahl
-        // N rÃƒâ€šÃ‚Â²/(4 dÃƒâ€šÃ‚Â²) => Gewicht 4d/(N rÃƒâ€šÃ‚Â²) liefert im Mittel die Amplitude 1/d.
-        if (bounce >= 1 && specularChain) {
-            for (int receiverIndex = 0; receiverIndex < simulation.configuration.y;
-                 ++receiverIndex) {
-                vec3 receiver = simulation.receiverPositions[receiverIndex].xyz;
-                vec3 toReceiver = receiver - origin;
-                float along = dot(toReceiver, direction);
-                if (along <= 0.0 || along >= hitT)
-                    continue;
-                if (length(toReceiver - direction * along) > radius)
-                    continue;
-                float totalDistance = pathDistance + along;
-                float receiverGain = patternGain(
-                    simulation.patterns[receiverIndex + 1],
-                    dot(normalize(simulation.receiverDirections[receiverIndex].xyz),
-                        -direction));
-                vec3 weighted = pathGain * receiverGain * 4.0 * totalDistance /
-                                (float(numRays) * radius * radius);
-                addTap(totalDistance, weighted, sourceIndex, receiverIndex);
-                recordRaySegment(origin, origin + direction * along,
-                                 weighted * max(totalDistance, 0.1), totalDistance, bounce, false);
-            }
-        }
-
-        recordRaySegment(origin, origin + direction * hitT, pathGain,
-                         pathDistance + hitT, bounce, true);
-
+        recordSegment(origin, origin + direction * hitT, energy,
+                      sqrt(meanBand(energy)) / max(pathDistance + hitT, 0.1), bounce);
         if (bounce == maxBounces)
             break;
 
         vec3 hitPoint = origin + direction * hitT;
         pathDistance += hitT;
-        GPUTriangle tri = tris[hitTri];
-        GPUMaterial material = materials[tri.materialIndex];
-        // absorption ist ein Energiegrad; die Amplitude skaliert mit sqrt(1 - alpha).
-        pathGain.x *= sqrt(clamp(1.0 - material.absorption.x, 0.0, 1.0));
-        pathGain.y *= sqrt(clamp(1.0 - material.absorption.y, 0.0, 1.0));
-        pathGain.z *= sqrt(clamp(1.0 - material.absorption.z, 0.0, 1.0));
-        if (max(pathGain.x, max(pathGain.y, pathGain.z)) < 1e-5)
+        GPUMaterial material = materials[tris[hitTri].materialIndex];
+        energy.a *= clamp(vec4(1.0) - material.absorptionA, 0.0, 1.0);
+        energy.b *= clamp(vec2(1.0) - material.absorptionB.xy, 0.0, 1.0);
+        if (maxBand(energy) < 1e-10)
             break;
 
         vec3 normal = dot(hitNormal, direction) < 0.0 ? hitNormal : -hitNormal;
-        float scattering = clamp(material.absorption.w, 0.0, 1.0);
+        float scattering = clamp(material.absorptionB.z, 0.0, 1.0);
         vec3 surfacePoint = hitPoint + normal * 1e-4;
 
         if (scattering > 0.0)
-            connectReceivers(surfacePoint, pathDistance, pathGain, bounce + 1,
-                             sourceIndex, normal, scattering, 1.0 / float(numRays));
+            diffuseToReceivers(surfacePoint, normal, pathDistance, energy, scattering,
+                               sourceIndex, bounce + 1);
 
-        // Diffus mit Wahrscheinlichkeit = Streuung, sonst spiegelnd.
+        // Diffuse with probability = scattering, otherwise specular; full energy either way.
         if (random01(randomState) < scattering) {
             direction = randomHemisphere(normal, randomState);
-            specularChain = false;
+            countSphereHits = false;
         } else {
             direction = normalize(reflect(direction, normal));
+            countSphereHits = true;
         }
         origin = surfacePoint;
     }

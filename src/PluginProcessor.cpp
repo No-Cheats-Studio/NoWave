@@ -58,10 +58,9 @@ NoWaveAudioProcessor::NoWaveAudioProcessor()
     params.bind(apvts);
     raytracingWorker = std::make_unique<nowave::RaytracingWorker>(
         [this] { return nowave::makeSimulationSetup(params); },
-        [this](const nowave::IrMatrix3Band& impulseResponse)
-        { return publishImpulseResponse(impulseResponse); },
+        [this](const nowave::ImpulseResponseSet& impulseResponses)
+        { return publishImpulseResponse(impulseResponses); },
         [this] { return getRoomMesh(); },
-        nowave::IRUpdateQueue::kMaxIRSamples,
         [](nowave::LogLevel, std::string_view message)
         {
             juce::Logger::writeToLog(
@@ -189,13 +188,15 @@ nowave::SimulationStatus NoWaveAudioProcessor::getSimulationStatus() const noexc
                                        : nowave::SimulationStatus::Idle;
 }
 
-// IR sink of the raytracing worker (worker thread, the only writer of the IR queue): copy into
-// the free slot, prepare the JUCE convolution buffers there and publish it to the audio thread.
-bool NoWaveAudioProcessor::publishImpulseResponse(const nowave::IrMatrix3Band& impulseResponse)
+// IR sink of the raytracing worker (worker thread, the only writer of the IR queue): copy the
+// broadband, normalised IRs into the free slot (all three band channels of each route, cut to
+// the slot capacity; interim until P11), prepare the JUCE convolution buffers there and publish
+// it to the audio thread.
+bool NoWaveAudioProcessor::publishImpulseResponse(const nowave::ImpulseResponseSet& impulseResponses)
 {
     auto& queue = reverbEngine.getIRQueue();
     nowave::IRBuffer* slot = queue.getWriteBuffer();
-    slot->assign(impulseResponse);
+    slot->assignBroadband(impulseResponses);
 
     bool accepted = true;
     if (!slot->isEmpty() && !slot->prepareConvolutionBuffers())

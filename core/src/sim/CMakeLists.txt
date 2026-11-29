@@ -1,5 +1,5 @@
-# nowave_sim: BVH, GPU layouts, compute shader, Vulkan raytracer (CPU raytracer and device list
-# follow in phase-1 P06).
+# nowave_sim: BVH, GPU layouts, compute shader with the energy estimators, chunked Vulkan
+# raytracer, emitter layout (CPU raytracer and device list follow in phase-1 P06).
 
 # Compute shader -> SPIR-V -> C header (raytracer_spv.h, private to this module).
 set(NOWAVE_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/raytracer.comp")
@@ -26,10 +26,13 @@ add_custom_command(
 set(NOWAVE_SIM_PUBLIC_DIR "${NoWave_SOURCE_DIR}/core/include/nowave/sim")
 
 add_library(nowave_sim STATIC
-    "${NOWAVE_SIM_PUBLIC_DIR}/IrMatrix3Band.h"
+    "${NOWAVE_SIM_PUBLIC_DIR}/EmitterLayout.h"
     "${NOWAVE_SIM_PUBLIC_DIR}/RaySegment.h"
     BVHBuilder.cpp
     BVHBuilder.h
+    ChunkPlan.cpp
+    ChunkPlan.h
+    EmitterLayout.cpp
     GpuLayout.h
     RaytraceParameters.h
     VulkanContext.cpp
@@ -53,3 +56,9 @@ target_link_libraries(nowave_sim
 )
 
 target_link_libraries(nowave_core INTERFACE nowave_sim)
+
+# Generated SPIR-V header for white-box tests (tests/core/sim/LayoutTests.cpp compares the shader's
+# std430 offsets with the CPU mirrors). Build order: the header is a custom command of nowave_sim,
+# which every consumer of NoWave::core depends on.
+add_library(nowave_sim_spirv INTERFACE)
+target_include_directories(nowave_sim_spirv INTERFACE "${NOWAVE_SHADER_DIR}")

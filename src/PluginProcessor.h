@@ -63,7 +63,7 @@ public:
     std::shared_ptr<const nowave::RoomMesh> getRoomMesh() const;
 
 private:
-    bool publishImpulseResponse(const nowave::IrMatrix3Band& impulseResponse);
+    bool publishImpulseResponse(const nowave::ImpulseResponseSet& impulseResponses);
     void restoreRoomFromState();
     void saveCurrentRoomAudioSettings();
     void restoreRoomAudioSettings(const juce::String& sourceType,
