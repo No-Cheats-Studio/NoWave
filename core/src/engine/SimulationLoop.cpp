@@ -1,5 +1,7 @@
 #include "engine/SimulationLoop.h"
 
+#include "engine/FaultInjection.h"
+
 #include "sim/CpuRaytracer.h"
 #include "sim/RaytraceBackend.h"
 #include "sim/RaytraceParameters.h"
@@ -76,6 +78,23 @@ SimulationSettings clamped(SimulationSettings settings) noexcept
     settings.rays = std::clamp(settings.rays, kMinRayCount, kMaxRayCount);
     settings.bounces = std::clamp(settings.bounces, 0, kMaxRayBounces);
     return settings;
+}
+
+// "<what> (<detail>)." for a caught exception. Building the text can fail as well (the usual
+// exception is std::bad_alloc); the message is then empty and only the status reports the error.
+std::string describe(const char* what, const char* detail) noexcept
+{
+    try
+    {
+        std::string text(what);
+        if (detail != nullptr)
+            text.append(" (").append(detail).append(")");
+        return text.append(".");
+    }
+    catch (...)
+    {
+        return {};
+    }
 }
 } // namespace
 
@@ -284,6 +303,8 @@ void SimulationLoop::run()
     {
         bool changed = false;
         bool resynthesis = false;
+        bool inputsFailed = false;
+        std::string inputsError;
         std::optional<Snapshot> snapshot;
         {
             std::unique_lock<std::mutex> lock(inputMutex);
@@ -298,18 +319,41 @@ void SimulationLoop::run()
                 if (wake.wait_for(lock, kDebounce, [&] { return stopRequested; }))
                     break;
                 seenGeneration = inputGeneration;
-                snapshot = Snapshot { inputs, wantedDevice, deviceGeneration };
+                // The copy allocates (emitters, device id). An exception here fails this pass
+                // like one inside it instead of ending the host program (review R2-W1); the
+                // inputs are copied again after the next change.
+                try
+                {
+                    testing::injectFault(testing::FaultPoint::Inputs);
+                    snapshot = Snapshot { inputs, wantedDevice, deviceGeneration };
+                }
+                catch (const std::exception& exception)
+                {
+                    inputsFailed = true;
+                    inputsError = describe("Copying the inputs for a pass failed with an exception", exception.what());
+                }
+                catch (...)
+                {
+                    inputsFailed = true;
+                    inputsError = describe("Copying the inputs for a pass failed with an unknown exception", nullptr);
+                }
             }
             resynthesis = resynthesisRequested;
             resynthesisRequested = false;
         }
 
-        if (snapshot || resynthesis)
+        if (snapshot || resynthesis || inputsFailed)
         {
             const std::lock_guard<std::mutex> pass(passMutex);
             std::string error;
             Outcome outcome = Outcome::Skipped;
-            if (snapshot)
+            if (inputsFailed)
+            {
+                lastTraced.reset(); // the next change traces, however small
+                finish(SimulationStatus::Failed, inputsError);
+                outcome = Outcome::Finished;
+            }
+            else if (snapshot)
                 outcome = runPass(*snapshot, false, error);
             // A full pass synthesises at the current rate; otherwise synthesise again.
             if (resynthesis && outcome != Outcome::Finished && !cancelled())
@@ -373,9 +417,24 @@ SimulationResult SimulationLoop::simulate()
 
 void SimulationLoop::sampleRateChanged()
 {
+    // The convolver was prepared again and plays nothing until the IR at the new rate is handed
+    // over (review R2-W2): no IR, no tail, and Ready becomes Computing, so the plugin passes its
+    // dry signal and shows no false Ready. Ready implies a cached energy response, so the
+    // resynthesis below (or on the thread) follows. An IR that a pass already published for this
+    // very preparation (it read the new layout) stays.
     {
         const std::lock_guard<std::mutex> lock(resultMutex);
-        currentIr.reset(); // the convolver was prepared again and plays nothing
+        if (publishedGeneration != audio->generation())
+        {
+            currentIr.reset();
+            publishedGeneration = 0;
+            tail.store(0.0, std::memory_order_release);
+            if (engineStatus.status == SimulationStatus::Ready)
+            {
+                engineStatus.status = SimulationStatus::Computing;
+                statusMirror.store(SimulationStatus::Computing, std::memory_order_release);
+            }
+        }
     }
     if (running.load(std::memory_order_acquire))
     {
@@ -426,11 +485,11 @@ void SimulationLoop::resynthesize() noexcept
     }
     catch (const std::exception& exception)
     {
-        error = std::string("The resynthesis failed with an exception (") + exception.what() + ").";
+        error = describe("The resynthesis failed with an exception", exception.what());
     }
     catch (...)
     {
-        error = "The resynthesis failed with an unknown exception.";
+        error = describe("The resynthesis failed with an unknown exception", nullptr);
     }
     finish(SimulationStatus::Failed, error);
 }
@@ -444,11 +503,11 @@ SimulationLoop::Outcome SimulationLoop::runPass(const Snapshot& snapshot, bool f
     }
     catch (const std::exception& exception)
     {
-        error = std::string("The simulation pass failed with an exception (") + exception.what() + ").";
+        error = describe("The simulation pass failed with an exception", exception.what());
     }
     catch (...)
     {
-        error = "The simulation pass failed with an unknown exception.";
+        error = describe("The simulation pass failed with an unknown exception", nullptr);
     }
     // Unknown state after an exception (review R1-W1): upload the scene again next time.
     lastTraced.reset();
@@ -595,6 +654,7 @@ SimulationLoop::Outcome SimulationLoop::synthesizeAndPublish(std::string& error)
     settings.seed = Engine::kSynthesisSeed;
     settings.truncated = length.truncated;
     settings.cancel = &cancel;
+    testing::injectFault(testing::FaultPoint::Synthesis);
     ImpulseResponseSet irs = synthesizeIr(*energy, settings);
     if (cancelled())
         return Outcome::Cancelled;
@@ -622,7 +682,8 @@ SimulationLoop::Outcome SimulationLoop::synthesizeAndPublish(std::string& error)
         ++engineStatus.syntheses;
     }
 
-    if (!audio->handOver(*result))
+    const std::uint64_t accepted = audio->handOver(*result);
+    if (accepted == 0)
     {
         if (!audio->isPrepared() || audio->sampleRate() != layout.sampleRate)
             return Outcome::Cancelled; // prepared for a new rate meanwhile: the resynthesis follows
@@ -631,14 +692,20 @@ SimulationLoop::Outcome SimulationLoop::synthesizeAndPublish(std::string& error)
         return Outcome::Finished;
     }
     silencePublished = false;
+    testing::injectFault(testing::FaultPoint::Publish);
     {
+        // Tail and status together under the lock: whoever sees Ready sees the tail (finish() and
+        // sampleRateChanged() clear the tail no later than they change the status).
         const std::lock_guard<std::mutex> lock(resultMutex);
+        if (audio->generation() != accepted)
+            return Outcome::Cancelled; // prepared again since the handover, which dropped this IR
         currentIr = result;
+        publishedGeneration = accepted;
         engineStatus.irTruncated = result->truncated;
         engineStatus.status = SimulationStatus::Ready;
         statusMirror.store(SimulationStatus::Ready, std::memory_order_release);
+        tail.store(result->durationSeconds(), std::memory_order_release);
     }
-    tail.store(result->durationSeconds(), std::memory_order_release);
     if (result->truncated)
         log(LogLevel::Warning, "NoWave: Impulse response shortened to " + std::to_string(result->durationSeconds())
                                    + " s (length cap or memory budget).");
@@ -650,14 +717,23 @@ SimulationLoop::Outcome SimulationLoop::synthesizeAndPublish(std::string& error)
 // passMutex held: final status of a pass without an IR; the output becomes silent.
 void SimulationLoop::finish(SimulationStatus finalStatus, const std::string& error) noexcept
 {
-    if (!error.empty())
-        log(finalStatus == SimulationStatus::Failed ? LogLevel::Error : LogLevel::Warning, "NoWave: " + error);
+    try
+    {
+        if (!error.empty())
+            log(finalStatus == SimulationStatus::Failed ? LogLevel::Error : LogLevel::Warning, "NoWave: " + error);
+    }
+    catch (...)
+    {
+        // The message could not be built (out of memory); the status still reports the error.
+    }
     energy.reset(); // nothing to synthesise again at a new rate
     publishSilence();
+    tail.store(0.0, std::memory_order_release); // before the status: whoever sees it sees no tail
     try
     {
         const std::lock_guard<std::mutex> lock(resultMutex);
         currentIr.reset();
+        publishedGeneration = 0;
         engineStatus.irTruncated = false;
         engineStatus.status = finalStatus;
     }
@@ -665,7 +741,6 @@ void SimulationLoop::finish(SimulationStatus finalStatus, const std::string& err
     {
     }
     statusMirror.store(finalStatus, std::memory_order_release);
-    tail.store(0.0, std::memory_order_release);
     notifyStatus();
 }
 
@@ -679,7 +754,7 @@ void SimulationLoop::publishSilence() noexcept
         auto silence = std::make_shared<ImpulseResponseSet>();
         silence->sampleRate = layout.sampleRate;
         silence->resize(layout.numReceivers, layout.numSources, 0);
-        if (audio->handOver(*silence))
+        if (audio->handOver(*silence) != 0)
             silencePublished = true;
     }
     catch (const std::exception& exception)

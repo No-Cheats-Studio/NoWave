@@ -1,11 +1,29 @@
 #include "engine/AudioPath.h"
 
+#include "engine/FaultInjection.h"
+
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 
 namespace nowave::engine
 {
+namespace
+{
+// True if no sample is NaN or Inf (exponent bits all ones). No branch per sample, so the loop
+// vectorises; far cheaper than the convolution of the same block.
+bool allFinite(const float* samples, int numSamples) noexcept
+{
+    std::uint32_t nonFinite = 0;
+    for (int i = 0; i < numSamples; ++i)
+        nonFinite |= static_cast<std::uint32_t>((std::bit_cast<std::uint32_t>(samples[i]) & 0x7f800000u)
+                                                == 0x7f800000u);
+    return nonFinite == 0;
+}
+} // namespace
+
 AudioPath::AudioPath(const AudioLayout& layout) noexcept
     : current(layout)
 {
@@ -16,6 +34,7 @@ AudioPath::AudioPath(const AudioLayout& layout) noexcept
 bool AudioPath::prepare(const AudioLayout& layout)
 {
     const std::lock_guard<std::mutex> lock(mutex);
+    preparedGeneration.fetch_add(1, std::memory_order_acq_rel);
     prepared.store(false, std::memory_order_release);
     if (layout.maxBlockSize < kMinBlockSize || layout.maxBlockSize > kMaxBlockSize)
         return false;
@@ -43,20 +62,21 @@ void AudioPath::setMaxBlockSize(int maxBlockSize) noexcept
     }
 }
 
-bool AudioPath::handOver(const ImpulseResponseSet& irs)
+std::uint64_t AudioPath::handOver(const ImpulseResponseSet& irs)
 {
     const std::lock_guard<std::mutex> lock(mutex);
     if (!prepared.load(std::memory_order_acquire) || irs.numSources != current.numSources
         || irs.numReceivers != current.numReceivers
         || std::abs(irs.sampleRate - current.sampleRate) > 1e-6 * current.sampleRate
         || irs.length > convolver.maxIrLength())
-        return false;
+        return 0;
+    testing::injectFault(testing::FaultPoint::HandOver);
     convolver.collectRetired(); // before building: keeps the live sets <= kMaxLiveKernelSets
     auto kernels = convolver.makeKernels(irs);
     if (kernels == nullptr || !convolver.submit(std::move(kernels)))
-        return false;
+        return 0;
     convolver.collectRetired();
-    return true;
+    return preparedGeneration.load(std::memory_order_relaxed); // prepare() needs the mutex
 }
 
 void AudioPath::collectRetired()
@@ -96,7 +116,7 @@ void AudioPath::process(const float* const* in, float* const* out, int numSample
     const int block = maxBlock.load(std::memory_order_relaxed);
     if (numSamples <= block)
     {
-        convolver.process(in, out, numSamples);
+        convolve(in, out, numSamples);
         return;
     }
     // Longer host blocks are split into maxBlockSize pieces (phase-1 plan, P09 step 7).
@@ -111,8 +131,23 @@ void AudioPath::process(const float* const* in, float* const* out, int numSample
             inPiece[s] = in[s] + pos;
         for (int r = 0; r < receivers; ++r)
             outPiece[r] = out[r] + pos;
-        convolver.process(inPiece, outPiece, n);
+        convolve(inPiece, outPiece, n);
     }
+}
+
+// One piece of at most maxBlockSize samples, with the guard against non-finite samples.
+void AudioPath::convolve(const float* const* in, float* const* out, int numSamples) noexcept
+{
+    convolver.process(in, out, numSamples);
+    const int receivers = current.numReceivers;
+    bool finite = true;
+    for (int r = 0; r < receivers; ++r)
+        finite = allFinite(out[r], numSamples) && finite;
+    if (finite)
+        return;
+    convolver.reset(); // forgets the poisoned input history; the IR keeps playing
+    for (int r = 0; r < receivers; ++r)
+        std::memset(out[r], 0, sizeof(float) * static_cast<std::size_t>(numSamples));
 }
 
 void AudioPath::reset() noexcept

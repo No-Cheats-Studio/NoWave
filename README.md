@@ -1,5 +1,6 @@
 # NoWave
 
+[![CI](https://github.com/No-Cheats-Studio/NoWave/actions/workflows/ci.yml/badge.svg)](https://github.com/No-Cheats-Studio/NoWave/actions/workflows/ci.yml)
 [![Build and publish release](https://github.com/No-Cheats-Studio/NoWave/actions/workflows/release.yml/badge.svg)](https://github.com/No-Cheats-Studio/NoWave/actions/workflows/release.yml)
 
 NoWave is a room-acoustics effect for audio. You describe a room (geometry, surface

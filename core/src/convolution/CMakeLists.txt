@@ -29,4 +29,5 @@ target_link_libraries(nowave_convolution
     PRIVATE
         PFFFT
         nowave_compile_options
+        nowave_warnings
 )

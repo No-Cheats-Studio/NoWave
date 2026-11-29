@@ -6,6 +6,7 @@
 #include <nowave/convolution/Convolver.h>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 
@@ -30,6 +31,11 @@ struct AudioLayout
  * pending to a slot to the retire queue, and only handOver() adds sets, so at most
  * kMaxLiveKernelSets exist: playing, incoming (warm-up or crossfade), pending and the one being
  * built. The memory budget of the engine counts that many.
+ *
+ * Non-finite samples (review R2): NaN or Inf in the input, or an overflow, would stay in the
+ * convolver's input history for the length of the IR. process() checks every output block; if a
+ * sample is not finite, the block is silenced and the history forgotten (Convolver::reset(), the
+ * kernel sets stay). One pass over the output, no allocation.
  */
 class AudioPath
 {
@@ -48,15 +54,21 @@ public:
 
     /**
      * Non-real-time. Builds the kernels and submits them; the audio thread takes them at the start
-     * of the next process(). False if not prepared or if the set does not match (channels, sample
-     * rate, length). May throw std::bad_alloc.
+     * of the next process(). Returns the generation() the set was accepted in, 0 if rejected (not
+     * prepared, or the set does not match: channels, sample rate, length). May throw
+     * std::bad_alloc.
      */
-    bool handOver(const ImpulseResponseSet& irs);
+    std::uint64_t handOver(const ImpulseResponseSet& irs);
     /** Non-real-time: frees the kernel sets the audio thread has retired. */
     void collectRetired();
 
     AudioLayout layout() const;
     bool isPrepared() const noexcept { return prepared.load(std::memory_order_acquire); }
+    /**
+     * Counts the calls of prepare() (each drops every kernel set). A handover belongs to the
+     * generation it was accepted in; once the generation moves on, its IR no longer plays.
+     */
+    std::uint64_t generation() const noexcept { return preparedGeneration.load(std::memory_order_acquire); }
     double sampleRate() const;
     int maxIrLength() const;
     int liveKernelSets() const noexcept { return convolver.liveKernelSets(); }
@@ -65,10 +77,13 @@ public:
     void reset() noexcept;
 
 private:
+    void convolve(const float* const* in, float* const* out, int numSamples) noexcept;
+
     mutable std::mutex mutex; // non-real-time side only
     Convolver convolver;
     AudioLayout current;
     std::atomic<bool> prepared { false };
+    std::atomic<std::uint64_t> preparedGeneration { 0 };
     std::atomic<int> maxBlock { 512 };
     int silentOutputs = 0; // outputs to clear while unprepared (written by prepare())
 };

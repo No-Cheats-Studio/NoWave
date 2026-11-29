@@ -1,8 +1,11 @@
 // The plugin on the NoWave engine (phase-1 P11): latency 0, the tail equals the IR length in
 // seconds at every sample rate (no 192 000-sample cut any more), the supported bus layouts, the
-// status sequence Computing -> Ready, the dry signal without an IR, the version.
+// status sequence Computing -> Ready, the dry signal without an IR (also right after a sample-rate
+// change, review R2-W2), the version.
 
 #include "PluginTestSupport.h"
+
+#include "engine/FaultInjection.h"
 
 #include <nowave/juce/DeviceMenu.h>
 #include <nowave/version.h>
@@ -11,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <vector>
 
@@ -35,6 +39,39 @@ std::shared_ptr<const ImpulseResponseSet> waitForIrAt(NoWaveAudioProcessor& proc
         std::this_thread::sleep_for(5ms);
     }
 }
+
+// Engine fault hook (core/src/engine/FaultInjection.h) that only pauses: while held, the
+// simulation thread waits right before the next IR synthesis.
+std::atomic<bool> synthesisHeld { false };
+std::atomic<bool> synthesisWaiting { false };
+
+void holdBeforeSynthesis(engine::testing::FaultPoint point)
+{
+    if (point != engine::testing::FaultPoint::Synthesis)
+        return;
+    synthesisWaiting = synthesisHeld.load();
+    while (synthesisHeld.load())
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    synthesisWaiting = false;
+}
+
+/** Installs the hook and releases and removes it again, also after a failed REQUIRE. */
+struct ScopedSynthesisHold
+{
+    ScopedSynthesisHold()
+    {
+        synthesisHeld = true;
+        engine::testing::setFaultHook(&holdBeforeSynthesis);
+    }
+    ~ScopedSynthesisHold() { release(); }
+    ScopedSynthesisHold(const ScopedSynthesisHold&) = delete;
+    ScopedSynthesisHold& operator=(const ScopedSynthesisHold&) = delete;
+    void release()
+    {
+        synthesisHeld = false;
+        engine::testing::setFaultHook(nullptr);
+    }
+};
 
 double energyOf(const juce::AudioBuffer<float>& buffer, int channels)
 {
@@ -96,6 +133,60 @@ TEST_CASE("Plugin latency is 0 and the tail equals the IR length at 44.1 to 192 
         CHECK(std::abs(tail - tails.front()) <= 2.0 / 44100.0); // equal in seconds (within 2 samples)
     // 192 kHz: longer than the former hard cut of 192 000 samples (1 s at 192 kHz).
     CHECK(lengths.back() > 192000);
+    processor.releaseResources();
+}
+
+TEST_CASE("Plugin after a sample-rate change: dry signal and no Ready until the IR at the new rate", "[plugin]")
+{
+    NoWaveAudioProcessor processor;
+    setUpStudio(processor);
+    setParameter(processor, ParamIDs::dryWet, 100.0f); // wet only once an IR plays
+    prepare(processor, 48000.0, kBlockSize);
+    REQUIRE(waitForIrAt(processor, 48000.0) != nullptr);
+
+    // The host switches to 96 kHz; the resynthesis waits in the hook. Until the new IR plays the
+    // plugin must pass the dry signal (it plays no wet one) and must not show Ready.
+    {
+        ScopedSynthesisHold hold;
+        prepare(processor, 96000.0, kBlockSize);
+        using namespace std::chrono_literals;
+        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        while (!synthesisWaiting.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        REQUIRE(synthesisWaiting.load());
+        CHECK(processor.getSimulationStatus() == SimulationStatus::Computing);
+        CHECK(juce_adapter::describeStatus(processor.getEngineStatus()).text.startsWith("Computing"));
+        CHECK(processor.getEngine().tailSeconds() == 0.0);
+        CHECK(processor.getTailLengthSeconds() == kMaxIrSeconds); // conservative without an IR
+
+        Noise noise(61u);
+        juce::AudioBuffer<float> buffer(2, kBlockSize);
+        juce::MidiBuffer midi;
+        double maxError = 0.0;
+        for (int block = 0; block < 40; ++block) // 213 ms, far beyond the 25 ms mix ramp
+        {
+            std::vector<float> input(static_cast<std::size_t>(2 * kBlockSize));
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < kBlockSize; ++i)
+                {
+                    input[static_cast<std::size_t>(ch * kBlockSize + i)] = 0.5f * noise.next();
+                    buffer.setSample(ch, i, input[static_cast<std::size_t>(ch * kBlockSize + i)]);
+                }
+            processor.processBlock(buffer, midi);
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < kBlockSize; ++i)
+                    maxError = std::max(maxError, static_cast<double>(std::abs(
+                        buffer.getSample(ch, i) - input[static_cast<std::size_t>(ch * kBlockSize + i)])));
+        }
+        INFO("largest deviation from the dry input " << maxError);
+        CHECK(maxError < 1.0e-6);
+    }
+
+    // Released: the IR at 96 kHz arrives, Ready again, and the wet signal replaces the dry one.
+    const auto irs = waitForIrAt(processor, 96000.0);
+    REQUIRE(irs != nullptr);
+    CHECK(processor.getTailLengthSeconds() == irs->durationSeconds());
+    CHECK(juce_adapter::describeStatus(processor.getEngineStatus()).text == "Ready | CPU");
     processor.releaseResources();
 }
 

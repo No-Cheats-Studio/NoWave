@@ -22,6 +22,9 @@ nowave_add_test(nowave_tests_plugin
 )
 target_include_directories(nowave_tests_plugin PRIVATE "$<TARGET_PROPERTY:NoWave,INCLUDE_DIRECTORIES>")
 target_compile_definitions(nowave_tests_plugin PRIVATE "$<TARGET_PROPERTY:NoWave,COMPILE_DEFINITIONS>")
+# The engine's fault hook (core/src/engine/FaultInjection.h, defined in nowave_engine) pauses the
+# resynthesis after a sample-rate change (review R2-W2). Only the header path, no Vulkan headers.
+target_include_directories(nowave_tests_plugin PRIVATE "${NoWave_SOURCE_DIR}/core/src")
 
 # The plugin with the real Vulkan loader but no drivers (P06): the hidden Catch2 test [.no-vulkan]
 # must reach Ready on the CPU; it fails if started without the variable.

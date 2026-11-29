@@ -14,6 +14,8 @@ add_library(nowave_engine STATIC
     AudioPath.cpp
     AudioPath.h
     Engine.cpp
+    FaultInjection.cpp
+    FaultInjection.h
     SimulationLoop.cpp
     SimulationLoop.h
 )
@@ -28,6 +30,7 @@ target_link_libraries(nowave_engine
     PRIVATE
         nowave_core_internal
         nowave_compile_options
+        nowave_warnings
 )
 
 target_link_libraries(nowave_core INTERFACE nowave_engine)

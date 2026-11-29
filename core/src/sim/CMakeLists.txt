@@ -64,6 +64,7 @@ target_link_libraries(nowave_sim
     PRIVATE
         nowave_core_internal
         nowave_compile_options
+        nowave_warnings
 )
 
 # volk goes into the plugin (a shared library on Linux) and later into NoWave::c_shared.

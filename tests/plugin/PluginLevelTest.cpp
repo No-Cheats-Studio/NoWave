@@ -151,6 +151,19 @@ TEST_CASE("Plugin level: 9 type combinations x 3 input classes, spread <= +-1 dB
     CHECK(spreadDb(identical) <= 1.0);
     INFO("mono: spread +-" << spreadDb(mono) << " dB");
     CHECK(spreadDb(mono) <= 1.0);
+    // The spread alone misses an offset common to all types (review R2), so every class is also
+    // held to the dry level. Limit +-1 dB as for uncorrelated stereo (plan 3.8); measured
+    // -0.42 to +0.17 dB over all classes (P11, R2), deterministic (fixed seeds).
+    for (std::size_t i = 0; i < identical.size(); ++i)
+    {
+        INFO(kCombinations[i].name << ": identical stereo wet vs dry " << identical[i] << " dB");
+        CHECK(std::abs(identical[i]) <= 1.0);
+    }
+    for (std::size_t i = 0; i < mono.size(); ++i)
+    {
+        INFO(kCombinations[i].name << ": mono wet vs dry " << mono[i] << " dB");
+        CHECK(std::abs(mono[i]) <= 1.0);
+    }
 }
 
 // Mixed buses (P11: input and output independently mono or stereo): uncorrelated stereo into a

@@ -26,6 +26,7 @@ target_link_libraries(nowave_scene
     PRIVATE
         nowave_core_internal
         nowave_compile_options
+        nowave_warnings
         tinyobjloader
         ufbx
 )

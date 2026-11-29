@@ -21,6 +21,7 @@ target_link_libraries(nowave_synthesis
         nowave_headers
     PRIVATE
         nowave_compile_options
+        nowave_warnings
 )
 
 target_link_libraries(nowave_core INTERFACE nowave_synthesis)

@@ -29,7 +29,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # install_runtime: the test programs import vulkan-1.dll and must start for test discovery.
+      # The SDK provides the Vulkan headers and glslc for the shaders. install_runtime adds the
+      # loader (vulkan-1.dll): nothing imports it since volk (phase-1 P06), volk loads it at run
+      # time, so device enumeration goes through the real loader. The runner has no GPU: [gpu]
+      # tests report skipped.
       - name: Install Vulkan SDK and runtime
         uses: jakoch/install-vulkan-sdk-action@v1
         with:

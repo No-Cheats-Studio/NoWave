@@ -17,6 +17,15 @@ add_library(nowave_compile_options INTERFACE)
 target_compile_features(nowave_compile_options INTERFACE cxx_std_20)
 target_compile_options(nowave_compile_options INTERFACE $<$<CXX_COMPILER_ID:MSVC>:/MP>)
 
+# Warnings of the core modules (core/src/*, reviews R1 and R2): /W4 or -Wall -Wextra, without
+# -Werror, so a new compiler or third-party header cannot break a build. C4324 ("structure was
+# padded due to alignment specifier") is intended: the lock-free queues align to cache lines.
+add_library(nowave_warnings INTERFACE)
+target_compile_options(nowave_warnings INTERFACE
+    "$<$<CXX_COMPILER_ID:MSVC>:/W4;/wd4324>"
+    "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall;-Wextra>"
+)
+
 include(cmake/NoWaveDependencies.cmake)
 
 add_subdirectory(core)

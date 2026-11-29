@@ -28,7 +28,8 @@ add_library(NoWave::core ALIAS nowave_core)
 target_link_libraries(nowave_core INTERFACE nowave_headers)
 
 # Modules (nowave_<module>, STATIC, position-independent so they can go into shared libraries).
-# Module targets link nowave_compile_options PRIVATE (MSVC /MP, so CL_MPCount takes effect).
+# Module targets link nowave_compile_options PRIVATE (MSVC /MP, so CL_MPCount takes effect) and
+# nowave_warnings (/W4 or -Wall -Wextra, see the top level).
 add_subdirectory(src/scene)
 add_subdirectory(src/sim)
 add_subdirectory(src/engine)

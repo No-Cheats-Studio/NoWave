@@ -2,10 +2,13 @@
 // debounce, sample-rate change without a new trace, allocation-free process(), kernel handover
 // under stress, the memory budget with 8 x 8 paths, callbacks that stop or destroy the engine,
 // and on the GPU the device switch, the CPU fallback after a device loss mid-trace and the time
-// slices of the dispatches (review R1-W3). Also the exception safety of the raytracing worker
-// that the plugin uses until P11 (review R1-W1).
+// slices of the dispatches (review R1-W3). Also exceptions in a pass, injected through the fault
+// hook of the engine (reviews R1-W1, R2-W1), a sample-rate change while the thread runs (R2-W2)
+// and NaN/Inf in the input (R2).
 
 #include "SimTestScenes.h"
+
+#include "engine/FaultInjection.h"
 
 #include <nowave/convolution/Convolver.h>
 #include <nowave/engine/Engine.h>
@@ -16,6 +19,7 @@
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -715,6 +720,393 @@ TEST_CASE("prepare() with a new rate from a callback of simulate() synthesises a
     CHECK(engine.impulseResponses()->sampleRate == 96000.0);
     CHECK(engine.status().traces == 1);
     CHECK(engine.status().syntheses == 2);
+}
+
+// ---------------------------------------------- exceptions in a pass (reviews R1-W1, R2-W1)
+namespace
+{
+using engine::testing::FaultPoint;
+
+enum class Fault
+{
+    BadAlloc,     // std::bad_alloc, as from a large IR or kernel allocation
+    RuntimeError, // another std::exception
+    Unknown       // not derived from std::exception: only catch (...) sees it
+};
+
+struct NotAStdException
+{
+};
+
+/**
+ * What the fault hook does at `point`: throw `fault` while armed, or pause the calling thread
+ * while held (until held is cleared or the point moves). waitingAt is the point a thread waits
+ * at (-1: none).
+ */
+struct FaultPlan
+{
+    std::atomic<FaultPoint> point { FaultPoint::Synthesis };
+    std::atomic<Fault> fault { Fault::BadAlloc };
+    std::atomic<bool> armed { false };
+    std::atomic<bool> held { false };
+    std::atomic<int> waitingAt { -1 };
+    std::atomic<int> thrown { 0 };
+};
+FaultPlan faultPlan;
+
+void faultHook(FaultPoint point)
+{
+    if (point != faultPlan.point.load())
+        return;
+    if (faultPlan.held.load())
+    {
+        faultPlan.waitingAt = static_cast<int>(point);
+        while (faultPlan.held.load() && faultPlan.point.load() == point)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        faultPlan.waitingAt = -1;
+        if (faultPlan.point.load() != point)
+            return;
+    }
+    if (!faultPlan.armed.load())
+        return;
+    ++faultPlan.thrown;
+    switch (faultPlan.fault.load())
+    {
+    case Fault::BadAlloc:
+        throw std::bad_alloc();
+    case Fault::RuntimeError:
+        throw std::runtime_error("injected by the test");
+    case Fault::Unknown:
+        throw NotAStdException {};
+    }
+}
+
+/**
+ * Installs the hook for one test and removes it again, also after a failed REQUIRE. Declare it
+ * after the Engine: it is destroyed first and so releases a held simulation thread before the
+ * engine joins it.
+ */
+class ScopedFaultHook
+{
+public:
+    explicit ScopedFaultHook(FaultPoint point, Fault fault = Fault::BadAlloc)
+    {
+        faultPlan.point = point;
+        faultPlan.fault = fault;
+        faultPlan.armed = false;
+        faultPlan.held = false;
+        faultPlan.waitingAt = -1;
+        faultPlan.thrown = 0;
+        engine::testing::setFaultHook(&faultHook);
+    }
+    ~ScopedFaultHook()
+    {
+        faultPlan.armed = false;
+        faultPlan.held = false;
+        engine::testing::setFaultHook(nullptr);
+    }
+    ScopedFaultHook(const ScopedFaultHook&) = delete;
+    ScopedFaultHook& operator=(const ScopedFaultHook&) = delete;
+
+    void arm(bool on) { faultPlan.armed = on; }
+    void hold(bool on) { faultPlan.held = on; }
+    /** Moves the hook to another point; a thread held at the old point goes on. */
+    void moveTo(FaultPoint point) { faultPlan.point = point; }
+    bool waitingAt(FaultPoint point) const { return faultPlan.waitingAt.load() == static_cast<int>(point); }
+    int thrown() const { return faultPlan.thrown.load(); }
+};
+
+const char* nameOf(FaultPoint point)
+{
+    switch (point)
+    {
+    case FaultPoint::Inputs:
+        return "copy of the inputs";
+    case FaultPoint::Synthesis:
+        return "synthesis";
+    case FaultPoint::HandOver:
+        return "IR sink (handOver)";
+    case FaultPoint::Publish:
+        return "publication";
+    }
+    return "?";
+}
+
+const char* nameOf(Fault fault)
+{
+    switch (fault)
+    {
+    case Fault::BadAlloc:
+        return "std::bad_alloc";
+    case Fault::RuntimeError:
+        return "std::runtime_error";
+    case Fault::Unknown:
+        return "non-std exception";
+    }
+    return "?";
+}
+
+bool statusIs(const Engine& engine, SimulationStatus status)
+{
+    return engine.status().status == status;
+}
+
+bool readyAt(const Engine& engine, double sampleRate)
+{
+    const auto irs = engine.impulseResponses();
+    return statusIs(engine, SimulationStatus::Ready) && irs != nullptr && irs->sampleRate == sampleRate;
+}
+
+/** Engine on the CPU with the stereo scene of the tests above. */
+std::unique_ptr<Engine> stereoEngine(LogSink* log = nullptr)
+{
+    auto engine = std::make_unique<Engine>(cpuConfig(2, 2, log));
+    engine->setScene(studio());
+    engine->setSettings(quickSettings());
+    setStereoEmitters(*engine);
+    return engine;
+}
+} // namespace
+
+TEST_CASE("An exception in the synthesis or the IR sink fails the pass; the engine recovers", "[engine]")
+{
+    const FaultPoint point = GENERATE(FaultPoint::Synthesis, FaultPoint::HandOver);
+    const Fault fault = GENERATE(Fault::BadAlloc, Fault::RuntimeError, Fault::Unknown);
+    INFO(nameOf(fault) << " in the " << nameOf(point));
+    LogSink log;
+    const auto engine = stereoEngine(&log);
+    ScopedFaultHook hook(point, fault);
+
+    // A pass on the simulation thread (runPass).
+    REQUIRE(engine->start());
+    REQUIRE(waitFor([&] { return readyAt(*engine, 48000.0); }, 30.0));
+    hook.arm(true);
+    setStereoEmitters(*engine, 0.2f);
+    REQUIRE(waitFor([&] { return statusIs(*engine, SimulationStatus::Failed); }, 30.0));
+    CHECK(hook.thrown() >= 1);
+    CHECK(log.contains("The simulation pass failed with"));
+    CHECK(engine->impulseResponses() == nullptr);
+    CHECK(engine->tailSeconds() == 0.0);
+    // The thread survived: the next change gives an IR again.
+    hook.arm(false);
+    setStereoEmitters(*engine, 0.4f);
+    REQUIRE(waitFor([&] { return readyAt(*engine, 48000.0); }, 30.0));
+    CHECK(engine->tailSeconds() > 0.0);
+    REQUIRE(engine->stop());
+
+    // The same pass in simulate() on the calling thread.
+    hook.arm(true);
+    const int before = hook.thrown();
+    SimulationResult result = engine->simulate();
+    CHECK(hook.thrown() > before);
+    CHECK(result.status == SimulationStatus::Failed);
+    CHECK(result.error.find("exception") != std::string::npos);
+    CHECK(result.impulseResponses == nullptr);
+    CHECK(engine->tailSeconds() == 0.0);
+    hook.arm(false);
+    result = engine->simulate();
+    CHECK(result.status == SimulationStatus::Ready);
+    CHECK(result.impulseResponses != nullptr);
+}
+
+TEST_CASE("An exception in the resynthesis after a rate change fails it; the engine recovers", "[engine]")
+{
+    const FaultPoint point = GENERATE(FaultPoint::Synthesis, FaultPoint::HandOver);
+    const Fault fault = GENERATE(Fault::BadAlloc, Fault::Unknown);
+    INFO(nameOf(fault) << " in the " << nameOf(point));
+    LogSink log;
+    const auto engine = stereoEngine(&log);
+    ScopedFaultHook hook(point, fault);
+
+    // The resynthesis on the simulation thread.
+    REQUIRE(engine->start());
+    REQUIRE(waitFor([&] { return readyAt(*engine, 48000.0); }, 30.0));
+    hook.arm(true);
+    REQUIRE(engine->prepare(96000.0, 512));
+    REQUIRE(waitFor([&] { return statusIs(*engine, SimulationStatus::Failed); }, 30.0));
+    CHECK(hook.thrown() >= 1);
+    CHECK(log.contains("The resynthesis failed with"));
+    CHECK(engine->impulseResponses() == nullptr);
+    CHECK(engine->tailSeconds() == 0.0);
+    hook.arm(false);
+    setStereoEmitters(*engine, 0.2f);
+    REQUIRE(waitFor([&] { return readyAt(*engine, 96000.0); }, 30.0));
+    REQUIRE(engine->stop());
+
+    // The resynthesis in prepare() on the calling thread (thread stopped).
+    hook.arm(true);
+    const int before = hook.thrown();
+    CHECK(engine->prepare(48000.0, 512)); // the convolver is prepared, only the resynthesis fails
+    CHECK(hook.thrown() > before);
+    CHECK(statusIs(*engine, SimulationStatus::Failed));
+    CHECK(engine->impulseResponses() == nullptr);
+    CHECK(engine->tailSeconds() == 0.0);
+    hook.arm(false);
+    const SimulationResult result = engine->simulate();
+    CHECK(result.status == SimulationStatus::Ready);
+    REQUIRE(result.impulseResponses != nullptr);
+    CHECK(result.impulseResponses->sampleRate == 48000.0);
+}
+
+TEST_CASE("An exception while copying the inputs for a pass fails it instead of ending the program", "[engine]")
+{
+    const Fault fault = GENERATE(Fault::BadAlloc, Fault::Unknown);
+    INFO(nameOf(fault) << " in the " << nameOf(FaultPoint::Inputs));
+    LogSink log;
+    const auto engine = stereoEngine(&log);
+    ScopedFaultHook hook(FaultPoint::Inputs, fault);
+
+    REQUIRE(engine->start());
+    REQUIRE(waitFor([&] { return readyAt(*engine, 48000.0); }, 30.0));
+    hook.arm(true);
+    setStereoEmitters(*engine, 0.2f);
+    REQUIRE(waitFor([&] { return statusIs(*engine, SimulationStatus::Failed); }, 30.0));
+    CHECK(hook.thrown() >= 1);
+    CHECK(log.contains("Copying the inputs"));
+    CHECK(engine->impulseResponses() == nullptr);
+    CHECK(engine->tailSeconds() == 0.0);
+    hook.arm(false);
+    setStereoEmitters(*engine, 0.4f);
+    REQUIRE(waitFor([&] { return readyAt(*engine, 48000.0); }, 30.0));
+    CHECK(engine->stop());
+}
+
+// ------------------------------------------------ sample rate with the thread running (R2-W2)
+TEST_CASE("A rate change with the thread running drops the tail and Ready until the IR at the new rate",
+          "[engine]")
+{
+    const auto engine = stereoEngine();
+    ScopedFaultHook hook(FaultPoint::Synthesis); // only pauses, never armed
+    REQUIRE(engine->start());
+    REQUIRE(waitFor([&] { return readyAt(*engine, 48000.0); }, 30.0));
+    const double tail48 = engine->tailSeconds();
+    REQUIRE(tail48 > 0.0);
+
+    // The resynthesis at 96 kHz waits in the hook. The convolver was prepared again and plays
+    // nothing, so the engine must report neither a tail nor Ready (the plugin keys its dry signal
+    // and its status line on them).
+    hook.hold(true);
+    REQUIRE(engine->prepare(96000.0, 512));
+    REQUIRE(waitFor([&] { return hook.waitingAt(FaultPoint::Synthesis); }, 30.0));
+    CHECK(engine->tailSeconds() == 0.0);
+    CHECK(statusIs(*engine, SimulationStatus::Computing));
+    CHECK(engine->impulseResponses() == nullptr);
+    AudioBuffers buffers(2, 2, 512);
+    buffers.fillNoise(5);
+    engine->process(buffers.in.data(), buffers.out.data(), 512);
+    CHECK(buffers.outputEnergy() == 0.0); // no IR plays, as reported
+
+    hook.hold(false);
+    REQUIRE(waitFor([&] { return readyAt(*engine, 96000.0); }, 30.0));
+    CHECK(std::abs(engine->tailSeconds() - tail48) <= 1.0 / 48000.0);
+    CHECK(engine->status().traces == 1); // synthesised again, not traced again
+    CHECK(engine->stop());
+}
+
+TEST_CASE("A rate change while a pass publishes its IR does not leave a stale Ready behind", "[engine]")
+{
+    const auto engine = stereoEngine();
+    ScopedFaultHook hook(FaultPoint::Publish); // only pauses, never armed
+    REQUIRE(engine->start());
+    REQUIRE(waitFor([&] { return readyAt(*engine, 48000.0); }, 30.0));
+
+    // A new pass has handed its 48 kHz IR to the convolver and waits before publishing it; then
+    // the host prepares 96 kHz, which drops that IR again.
+    hook.hold(true);
+    setStereoEmitters(*engine, 0.2f);
+    REQUIRE(waitFor([&] { return hook.waitingAt(FaultPoint::Publish); }, 30.0));
+    REQUIRE(engine->prepare(96000.0, 512));
+    // Release the pass, but hold the resynthesis that follows at 96 kHz.
+    hook.moveTo(FaultPoint::Synthesis);
+    REQUIRE(waitFor([&] { return hook.waitingAt(FaultPoint::Synthesis); }, 30.0));
+    CHECK(engine->tailSeconds() == 0.0);
+    CHECK(statusIs(*engine, SimulationStatus::Computing));
+    CHECK(engine->impulseResponses() == nullptr);
+
+    hook.hold(false);
+    REQUIRE(waitFor([&] { return readyAt(*engine, 96000.0); }, 30.0));
+    CHECK(engine->tailSeconds() > 0.0);
+    CHECK(engine->stop());
+}
+
+// ------------------------------------------------------------------- NaN and Inf in the input
+TEST_CASE("NaN or Inf in the input does not stick in the convolver; the output stays finite", "[engine]")
+{
+    const auto engine = stereoEngine();
+    REQUIRE(engine->simulate().status == SimulationStatus::Ready);
+
+    constexpr int kBlock = 512;
+    AudioBuffers buffers(2, 2, kBlock);
+    std::uint32_t seed = 100;
+    std::size_t nonFinite = 0;
+    const auto run = [&](int blocks, double& energy)
+    {
+        energy = 0.0;
+        for (int b = 0; b < blocks; ++b)
+        {
+            buffers.fillNoise(seed++);
+            engine->process(buffers.in.data(), buffers.out.data(), kBlock);
+            for (const auto& channel : buffers.output)
+                nonFinite += static_cast<std::size_t>(
+                    std::count_if(channel.begin(), channel.end(), [](float v) { return !std::isfinite(v); }));
+            energy += buffers.outputEnergy();
+        }
+    };
+
+    double before = 0.0;
+    double ignored = 0.0;
+    run(80, ignored); // pick-up, warm-up (at most 2 x 16384 samples) and fade-in of the IR
+    run(40, before);
+    REQUIRE(nonFinite == 0);
+    REQUIRE(before > 0.0);
+
+    // One NaN and one +Inf in a block, then -Inf in a block longer than maxBlockSize (split into
+    // pieces), then clean input for longer than the IR.
+    AudioBuffers longBlock(2, 2, 3 * kBlock + 1);
+    std::size_t heapCalls = 0;
+    bool finiteAtOnce = true;
+    buffers.fillNoise(seed++);
+    buffers.input[0][100] = std::numeric_limits<float>::quiet_NaN();
+    buffers.input[1][300] = std::numeric_limits<float>::infinity();
+    longBlock.fillNoise(seed++);
+    longBlock.input[1][kBlock + 7] = -std::numeric_limits<float>::infinity();
+    {
+        ScopedAllocationCounter counter;
+        engine->process(buffers.in.data(), buffers.out.data(), kBlock);
+        finiteAtOnce = buffers.outputFinite();
+        engine->process(longBlock.in.data(), longBlock.out.data(), 3 * kBlock + 1);
+        finiteAtOnce = finiteAtOnce && longBlock.outputFinite();
+        heapCalls = counter.allocations() + counter.deallocations();
+    }
+    CHECK(finiteAtOnce);
+    CHECK(heapCalls == 0);
+    double after = 0.0;
+    run(400, ignored);
+    run(40, after);
+    INFO("non-finite output samples " << nonFinite << ", energy of 40 blocks before " << before << ", after "
+                                      << after);
+    CHECK(nonFinite == 0);
+    // The reverb goes on at the same level: the input history was cleared, not the IR.
+    REQUIRE(after > 0.0);
+    CHECK(std::abs(10.0 * std::log10(after / before)) < 1.0);
+
+    // A NaN before the first IR (nothing plays yet) must not come out once the IR arrives.
+    const auto fresh = stereoEngine();
+    buffers.fillNoise(seed++);
+    buffers.input[0][0] = std::numeric_limits<float>::quiet_NaN();
+    fresh->process(buffers.in.data(), buffers.out.data(), kBlock);
+    REQUIRE(fresh->simulate().status == SimulationStatus::Ready);
+    bool finite = true;
+    double energy = 0.0;
+    for (int b = 0; b < 100; ++b)
+    {
+        buffers.fillNoise(seed++);
+        fresh->process(buffers.in.data(), buffers.out.data(), kBlock);
+        finite = finite && buffers.outputFinite();
+        energy += buffers.outputEnergy();
+    }
+    CHECK(finite);
+    CHECK(energy > 0.0);
 }
 
 // ------------------------------------------------------------------------------------- GPU

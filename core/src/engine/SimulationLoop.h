@@ -44,8 +44,11 @@ bool significantChange(const SimulationInputs& current, const SimulationInputs& 
 
 /**
  * The simulation thread and the passes. A pass runs either on the thread or synchronously
- * (simulate(), resynthesis in prepare()), never both at once (passMutex). Results and the status
- * are published under resultMutex; callbacks are called without holding any lock.
+ * (simulate(), resynthesis in prepare()), never both at once (passMutex). Results, the status and
+ * the tail are published under resultMutex. Callbacks run inside the pass, so passMutex is held
+ * (never inputMutex or resultMutex); no member a callback may call takes passMutex: simulate()
+ * and prepare() see the running pass and fail or defer the resynthesis, stop() from the thread
+ * fails.
  */
 class SimulationLoop : public std::enable_shared_from_this<SimulationLoop>
 {
@@ -153,7 +156,8 @@ private:
     EngineStatus engineStatus;
     std::atomic<SimulationStatus> statusMirror { SimulationStatus::Idle }; // for status() without memory
     std::shared_ptr<const ImpulseResponseSet> currentIr;
+    std::uint64_t publishedGeneration = 0; // AudioPath::generation() of the handover of currentIr
     std::shared_ptr<const std::vector<RaySegment>> currentRayPaths;
-    std::atomic<double> tail { 0.0 };
+    std::atomic<double> tail { 0.0 }; // written under resultMutex (finish(): just before), read without
 };
 } // namespace nowave::engine

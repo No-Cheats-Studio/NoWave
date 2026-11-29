@@ -277,11 +277,13 @@ NW_API nw_result nw_engine_stop(nw_engine* engine) NW_NOEXCEPT;
  * NW_ERROR_INVALID_STATE while the simulation thread runs or from a callback. */
 NW_API nw_result nw_engine_simulate(nw_engine* engine) NW_NOEXCEPT;
 
-/* Not real-time. A new sample rate re-synthesises the IR from the cached simulation (no new trace). */
+/* Not real-time. A new sample rate re-synthesises the IR from the cached simulation (no new trace);
+ * until it is ready the engine has no IR (tail 0, NW_ERROR_NO_DATA) and READY reads COMPUTING. */
 NW_API nw_result nw_engine_prepare(nw_engine* engine, double sample_rate, int32_t max_block_size) NW_NOEXCEPT;
 /*
  * Real-time: inputs[config.num_sources] -> outputs[config.num_receivers], num_samples >= 0 (longer
  * blocks than max_block_size are split). Outputs are silent without an IR and may alias inputs.
+ * NaN or Inf in the inputs silences the affected block and clears the input history.
  */
 NW_API nw_result nw_engine_process(nw_engine* engine, const float* const* inputs, float* const* outputs,
                                    int32_t num_samples) NW_NOEXCEPT;

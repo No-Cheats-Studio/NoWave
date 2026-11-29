@@ -67,8 +67,10 @@ public:
 
     /**
      * Not real-time. A new sample rate re-prepares the convolver (silence until the next IR) and
-     * synthesises the IR again from the cached energy response, without a new trace. A new block
-     * size alone changes nothing audible. False (unchanged) for values out of range.
+     * synthesises the IR again from the cached energy response, without a new trace. Until that
+     * IR is published, impulseResponses() is nullptr, tailSeconds() is 0 and a Ready status reads
+     * Computing (with the thread running, the resynthesis runs there). A new block size alone
+     * changes nothing audible. False (unchanged) for values out of range.
      */
     bool prepare(double sampleRate, int maxBlockSize);
 
@@ -108,6 +110,8 @@ public:
     /**
      * Real-time: in[numSources] -> out[numReceivers], any numSamples >= 0 (blocks longer than
      * maxBlockSize are split). Outputs are silent without an IR. Outputs may alias inputs.
+     * A piece whose output is not finite (NaN or Inf in the input) is silenced and the input
+     * history forgotten as by reset(), so a bad sample does not stick for the length of the IR.
      */
     void process(const float* const* in, float* const* out, int numSamples) noexcept;
     /** Real-time: forgets the input history; a running crossfade finishes at once. */
