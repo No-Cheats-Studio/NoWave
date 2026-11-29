@@ -1,0 +1,77 @@
+# tests/CMakeLists.txt
+# Catch2 v3 test programs, registered with CTest. Every Catch2 tag becomes a ctest label, so
+#   ctest --test-dir build/<preset> -C Release -L "sim|plugin" -LE bench
+# runs exactly the tagged tests. GPU tests are tagged [gpu] and call SKIP() without a device;
+# Catch2 then exits with 4 and ctest reports "Skipped" instead of "Failed".
+#
+# nowave_add_test(<target> SOURCES <files...> [LIBS <targets...>] [ALLOC_COUNTER] [CUSTOM_MAIN])
+#   ALLOC_COUNTER  compile tests/support/AllocationCounter.cpp into the program (replaces the
+#                  global operator new/delete to count heap use per thread)
+#   CUSTOM_MAIN    the program defines main() itself (Catch2::Catch2 instead of Catch2WithMain)
+# Test names are prefixed with the module, e.g. "sim/..." for nowave_tests_sim.
+
+include(Catch)
+
+# JUCE-free helpers shared by all test programs: include as "support/<File>.h".
+add_library(nowave_test_support STATIC
+    support/Schroeder.cpp
+    support/Schroeder.h
+    support/Shoebox.cpp
+    support/Shoebox.h
+    support/AllocationCounter.h
+)
+target_include_directories(nowave_test_support PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(nowave_test_support PRIVATE nowave_compile_options)
+target_compile_features(nowave_test_support PUBLIC cxx_std_20)
+
+function(nowave_add_test target)
+    cmake_parse_arguments(PARSE_ARGV 1 ARG "ALLOC_COUNTER;CUSTOM_MAIN" "" "SOURCES;LIBS")
+    if(NOT ARG_SOURCES)
+        message(FATAL_ERROR "nowave_add_test(${target}): SOURCES is required")
+    endif()
+    if(ARG_UNPARSED_ARGUMENTS)
+        message(FATAL_ERROR "nowave_add_test(${target}): unknown arguments ${ARG_UNPARSED_ARGUMENTS}")
+    endif()
+
+    add_executable(${target} ${ARG_SOURCES})
+    if(ARG_ALLOC_COUNTER)
+        target_sources(${target} PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/support/AllocationCounter.cpp")
+    endif()
+    if(ARG_CUSTOM_MAIN)
+        set(catch_target Catch2::Catch2)
+    else()
+        set(catch_target Catch2::Catch2WithMain)
+    endif()
+    target_link_libraries(${target} PRIVATE ${catch_target} nowave_test_support nowave_compile_options ${ARG_LIBS})
+
+    string(REGEX REPLACE "^nowave_tests_" "" module "${target}")
+    # PRE_TEST: tests are listed when ctest runs, not as a post-build step, so building never
+    # needs to start the program (missing runtime DLLs on build machines cannot break the build).
+    catch_discover_tests(${target}
+        TEST_PREFIX "${module}/"
+        ADD_TAGS_AS_LABELS
+        DISCOVERY_MODE PRE_TEST
+        DISCOVERY_TIMEOUT 60
+    )
+endfunction()
+
+# Self-test of the helpers above (allocation counter, Schroeder fit, shoebox formulas).
+nowave_add_test(nowave_tests_support ALLOC_COUNTER SOURCES support/SupportSelfTest.cpp)
+
+# Frozen core interfaces: version source, limits, data layouts.
+nowave_add_test(nowave_tests_types SOURCES core/TypesTest.cpp LIBS NoWave::core)
+target_compile_definitions(nowave_tests_types PRIVATE "NOWAVE_TEST_PROJECT_VERSION=\"${NoWave_VERSION}\"")
+
+add_subdirectory(core/scene)
+add_subdirectory(core/sim)
+add_subdirectory(core/convolution)
+add_subdirectory(core/synthesis)
+add_subdirectory(core/engine)
+
+if(NOWAVE_BUILD_C_API)
+    add_subdirectory(capi)
+endif()
+
+if(NOWAVE_BUILD_PLUGIN)
+    add_subdirectory(plugin)
+endif()
