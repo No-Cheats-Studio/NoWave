@@ -35,6 +35,8 @@ Source: "{#BuildDir}\VST3\NoWave.vst3\*"; DestDir: "{commoncf}\VST3\NoWave.vst3"
 Source: "{#LicenseFile}"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "ufbx-LICENSE.txt"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\PFFFT-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "PFFFT-LICENSE.txt"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\volk-LICENSE.md"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "volk-LICENSE.md"; Flags: ignoreversion
+Source: "{#BundledLicenseDir}\glm-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "glm-LICENSE.txt"; Flags: ignoreversion
+Source: "{#BundledLicenseDir}\tinyobjloader-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "tinyobjloader-LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\NoWave"; Filename: "{app}\NoWave.exe"

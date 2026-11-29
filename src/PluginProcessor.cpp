@@ -3,6 +3,7 @@
 
 #include <nowave/scene/RoomPresets.h>
 #include <nowave/scene/SceneFileLoader.h>
+#include <nowave/types.h>
 
 #include <algorithm>
 #include <array>
@@ -81,8 +82,11 @@ bool NoWaveAudioProcessor::isMidiEffect() const { return false; }
 
 double NoWaveAudioProcessor::getTailLengthSeconds() const
 {
-    // Length of the current IR, the same in seconds at every sample rate (0 without one).
-    return bridge.engine().tailSeconds();
+    // Length of the current IR, the same in seconds at every sample rate. Without an IR (before
+    // the first one) the longest possible IR is reported: some hosts ask only on activation and
+    // would cut the reverb tail otherwise.
+    const double tail = bridge.engine().tailSeconds();
+    return tail > 0.0 ? tail : nowave::kMaxIrSeconds;
 }
 
 int NoWaveAudioProcessor::getNumPrograms() { return 1; }

@@ -77,6 +77,8 @@ jobs:
           $ufbxLicense = Join-Path $env:GITHUB_WORKSPACE "build\release\_deps\ufbx-src\LICENSE"
           $pffftLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\PFFFT-LICENSE.txt"
           $volkLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\volk-LICENSE.md"
+          $glmLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\glm-LICENSE.txt"
+          $tinyobjLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\tinyobjloader-LICENSE.txt"
           $archive = Join-Path $env:GITHUB_WORKSPACE "NoWave-$safeTag-Windows.zip"
 
           if (!(Test-Path $standalone)) {
@@ -94,6 +96,12 @@ jobs:
           if (!(Test-Path $volkLicense)) {
             throw "volk license was not found: $volkLicense"
           }
+          if (!(Test-Path $glmLicense)) {
+            throw "glm license was not found: $glmLicense"
+          }
+          if (!(Test-Path $tinyobjLicense)) {
+            throw "tinyobjloader license was not found: $tinyobjLicense"
+          }
 
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item $standalone -Destination $stage
@@ -103,6 +111,8 @@ jobs:
           Copy-Item $ufbxLicense -Destination (Join-Path $licenseDirectory "ufbx-LICENSE.txt")
           Copy-Item $pffftLicense -Destination (Join-Path $licenseDirectory "PFFFT-LICENSE.txt")
           Copy-Item $volkLicense -Destination (Join-Path $licenseDirectory "volk-LICENSE.md")
+          Copy-Item $glmLicense -Destination (Join-Path $licenseDirectory "glm-LICENSE.txt")
+          Copy-Item $tinyobjLicense -Destination (Join-Path $licenseDirectory "tinyobjloader-LICENSE.txt")
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive -Force
 
       - name: Build Windows installer
@@ -171,6 +181,8 @@ jobs:
           ufbx_license="$GITHUB_WORKSPACE/build/linux-release/_deps/ufbx-src/LICENSE"
           pffft_license="$GITHUB_WORKSPACE/packaging/licenses/PFFFT-LICENSE.txt"
           volk_license="$GITHUB_WORKSPACE/packaging/licenses/volk-LICENSE.md"
+          glm_license="$GITHUB_WORKSPACE/packaging/licenses/glm-LICENSE.txt"
+          tinyobj_license="$GITHUB_WORKSPACE/packaging/licenses/tinyobjloader-LICENSE.txt"
           archive="$GITHUB_WORKSPACE/NoWave-$safe_tag-Linux.tar.gz"
 
           test -x "$standalone" || { echo "Standalone executable was not produced: $standalone"; exit 1; }
@@ -178,6 +190,8 @@ jobs:
           test -f "$ufbx_license" || { echo "ufbx license was not found: $ufbx_license"; exit 1; }
           test -f "$pffft_license" || { echo "PFFFT license was not found: $pffft_license"; exit 1; }
           test -f "$volk_license" || { echo "volk license was not found: $volk_license"; exit 1; }
+          test -f "$glm_license" || { echo "glm license was not found: $glm_license"; exit 1; }
+          test -f "$tinyobj_license" || { echo "tinyobjloader license was not found: $tinyobj_license"; exit 1; }
 
           mkdir -p "$stage"
           cp "$standalone" "$stage/"
@@ -186,6 +200,8 @@ jobs:
           cp "$ufbx_license" "$stage/THIRD_PARTY_LICENSES/ufbx-LICENSE.txt"
           cp "$pffft_license" "$stage/THIRD_PARTY_LICENSES/PFFFT-LICENSE.txt"
           cp "$volk_license" "$stage/THIRD_PARTY_LICENSES/volk-LICENSE.md"
+          cp "$glm_license" "$stage/THIRD_PARTY_LICENSES/glm-LICENSE.txt"
+          cp "$tinyobj_license" "$stage/THIRD_PARTY_LICENSES/tinyobjloader-LICENSE.txt"
           tar -czf "$archive" -C "$stage" .
 
       - name: Build Linux installer
@@ -202,12 +218,16 @@ jobs:
           ufbx_license="$GITHUB_WORKSPACE/build/linux-release/_deps/ufbx-src/LICENSE"
           pffft_license="$GITHUB_WORKSPACE/packaging/licenses/PFFFT-LICENSE.txt"
           volk_license="$GITHUB_WORKSPACE/packaging/licenses/volk-LICENSE.md"
+          glm_license="$GITHUB_WORKSPACE/packaging/licenses/glm-LICENSE.txt"
+          tinyobj_license="$GITHUB_WORKSPACE/packaging/licenses/tinyobjloader-LICENSE.txt"
 
           test -x "$standalone" || { echo "Standalone executable was not produced: $standalone"; exit 1; }
           test -d "$vst3" || { echo "VST3 bundle was not produced: $vst3"; exit 1; }
           test -f "$ufbx_license" || { echo "ufbx license was not found: $ufbx_license"; exit 1; }
           test -f "$pffft_license" || { echo "PFFFT license was not found: $pffft_license"; exit 1; }
           test -f "$volk_license" || { echo "volk license was not found: $volk_license"; exit 1; }
+          test -f "$glm_license" || { echo "glm license was not found: $glm_license"; exit 1; }
+          test -f "$tinyobj_license" || { echo "tinyobjloader license was not found: $tinyobj_license"; exit 1; }
 
           mkdir -p "$package_root/DEBIAN" \
             "$package_root/usr/bin" \
@@ -221,6 +241,8 @@ jobs:
           cp "$ufbx_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/ufbx-LICENSE.txt"
           cp "$pffft_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/PFFFT-LICENSE.txt"
           cp "$volk_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/volk-LICENSE.md"
+          cp "$glm_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/glm-LICENSE.txt"
+          cp "$tinyobj_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/tinyobjloader-LICENSE.txt"
           chmod 755 "$package_root/usr/bin/NoWave"
           dpkg-deb --build --root-owner-group "$package_root" "$installer"
           dpkg-deb --info "$installer"

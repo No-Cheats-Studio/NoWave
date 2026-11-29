@@ -55,7 +55,8 @@ TEST_CASE("Plugin latency is 0 and the tail equals the IR length at 44.1 to 192 
     setParameter(processor, ParamIDs::rayBounces, static_cast<float>(kMaxRayBounces));
     processor.setRoomMesh(RoomPresets::createMesh(RoomPresetId::ConcertHall), "preset",
                           RoomPresets::toKey(RoomPresetId::ConcertHall));
-    CHECK(processor.getTailLengthSeconds() == 0.0); // no IR yet
+    CHECK(processor.getEngine().tailSeconds() == 0.0); // no IR yet ...
+    CHECK(processor.getTailLengthSeconds() == kMaxIrSeconds); // ... so the longest possible tail
 
     setParameter(processor, ParamIDs::dryWet, 100.0f);
     std::vector<double> tails;
@@ -164,6 +165,28 @@ TEST_CASE("Plugin status: Computing, then Ready on the CPU; the status line show
     processor.releaseResources();
 }
 
+TEST_CASE("Plugin reports the longest possible tail before the first IR and the IR length afterwards", "[plugin]")
+{
+    NoWaveAudioProcessor processor;
+    processor.setDevice(DeviceId::cpu());
+    // Fresh plugin, before prepareToPlay and without any IR: hosts that ask only on activation must
+    // not see 0 s (they would cut the tail).
+    REQUIRE(processor.getEngine().tailSeconds() == 0.0);
+    CHECK(processor.getTailLengthSeconds() == kMaxIrSeconds);
+    CHECK(processor.getTailLengthSeconds() >= 1.0);
+
+    // With an IR the tail is its length again.
+    setParameter(processor, ParamIDs::dryWet, 100.0f);
+    processor.setRoomMesh(RoomPresets::createMesh(RoomPresetId::Studio), "preset",
+                          RoomPresets::toKey(RoomPresetId::Studio));
+    prepare(processor, 48000.0, kBlockSize);
+    const auto irs = waitForIrAt(processor, 48000.0);
+    REQUIRE(irs != nullptr);
+    CHECK(processor.getTailLengthSeconds() == irs->durationSeconds());
+    CHECK(processor.getTailLengthSeconds() < kMaxIrSeconds);
+    processor.releaseResources();
+}
+
 TEST_CASE("Plugin without a room: the dry signal passes, the wet one is silent, status No room", "[plugin]")
 {
     for (const auto& layout : { std::array<int, 2> { 2, 2 }, std::array<int, 2> { 1, 2 },
@@ -184,7 +207,8 @@ TEST_CASE("Plugin without a room: the dry signal passes, the wet one is silent, 
             std::this_thread::sleep_for(5ms);
         REQUIRE(processor.getSimulationStatus() == SimulationStatus::NoRoom);
         CHECK(juce_adapter::describeStatus(processor.getEngineStatus()).text.startsWith("No room"));
-        CHECK(processor.getTailLengthSeconds() == 0.0);
+        CHECK(processor.getEngine().tailSeconds() == 0.0);
+        CHECK(processor.getTailLengthSeconds() == kMaxIrSeconds); // conservative without an IR
 
         Noise noise(77u);
         juce::AudioBuffer<float> buffer(std::max(inputs, outputs), kBlockSize);
