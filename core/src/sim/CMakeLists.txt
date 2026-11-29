@@ -1,2 +1,55 @@
-# nowave_sim: BVH, GPU layouts, compute shader, Vulkan and CPU raytracer, device list.
-# Placeholder until the core extraction (phase-1 P02) moves src/raytracing here.
+# nowave_sim: BVH, GPU layouts, compute shader, Vulkan raytracer (CPU raytracer and device list
+# follow in phase-1 P06).
+
+# Compute shader -> SPIR-V -> C header (raytracer_spv.h, private to this module).
+set(NOWAVE_SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/raytracer.comp")
+set(NOWAVE_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(NOWAVE_SHADER_SPV "${NOWAVE_SHADER_DIR}/raytracer.spv")
+set(NOWAVE_SHADER_HEADER "${NOWAVE_SHADER_DIR}/raytracer_spv.h")
+
+add_custom_command(
+    OUTPUT "${NOWAVE_SHADER_SPV}" "${NOWAVE_SHADER_HEADER}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${NOWAVE_SHADER_DIR}"
+    COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.1 -O
+            "${NOWAVE_SHADER_SOURCE}" -o "${NOWAVE_SHADER_SPV}"
+    COMMAND "${CMAKE_COMMAND}"
+            "-DSPV_FILE=${NOWAVE_SHADER_SPV}"
+            "-DHEADER_FILE=${NOWAVE_SHADER_HEADER}"
+            -P "${NoWave_SOURCE_DIR}/cmake/spv_to_header.cmake"
+    DEPENDS
+        "${NOWAVE_SHADER_SOURCE}"
+        "${NoWave_SOURCE_DIR}/cmake/spv_to_header.cmake"
+    COMMENT "Compiling raytracer.comp to SPIR-V"
+    VERBATIM
+)
+
+set(NOWAVE_SIM_PUBLIC_DIR "${NoWave_SOURCE_DIR}/core/include/nowave/sim")
+
+add_library(nowave_sim STATIC
+    "${NOWAVE_SIM_PUBLIC_DIR}/IrMatrix3Band.h"
+    "${NOWAVE_SIM_PUBLIC_DIR}/RaySegment.h"
+    BVHBuilder.cpp
+    BVHBuilder.h
+    GpuLayout.h
+    RaytraceParameters.h
+    VulkanContext.cpp
+    VulkanContext.h
+    VulkanRaytracer.cpp
+    VulkanRaytracer.h
+    shaders/raytracer.comp
+    "${NOWAVE_SHADER_HEADER}"
+)
+set_source_files_properties(shaders/raytracer.comp PROPERTIES HEADER_FILE_ONLY TRUE)
+set_target_properties(nowave_sim PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+target_include_directories(nowave_sim PRIVATE "${NOWAVE_SHADER_DIR}")
+target_link_libraries(nowave_sim
+    PUBLIC
+        nowave_scene
+    PRIVATE
+        nowave_core_internal
+        nowave_compile_options
+        Vulkan::Vulkan
+)
+
+target_link_libraries(nowave_core INTERFACE nowave_sim)

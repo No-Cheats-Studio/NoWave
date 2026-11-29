@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scene/RoomPresets.h"
+#include <nowave/scene/RoomPresets.h>
 
 #include <functional>
 #include <juce_gui_basics/juce_gui_basics.h>

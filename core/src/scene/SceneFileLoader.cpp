@@ -1,6 +1,7 @@
-#include "scene/SceneFileLoader.h"
+#include <nowave/scene/SceneFileLoader.h>
 
 #include "scene/FbxSceneLoader.h"
+#include "scene/ObjSceneLoader.h"
 
 #include <algorithm>
 #include <cctype>

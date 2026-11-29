@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scene/ObjSceneLoader.h"
+#include <nowave/scene/SceneFileLoader.h>
 
 #include <filesystem>
 

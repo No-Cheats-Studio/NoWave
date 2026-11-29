@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scene/RoomMesh.h"
+#include <nowave/scene/RoomMesh.h>
 
 #include <filesystem>
 #include <memory>
@@ -15,10 +15,10 @@ struct SceneLoadResult
     std::string errorMessage;
 };
 
-class ObjSceneLoader
+/** Loads an OBJ or FBX room (chosen by file extension). */
+class SceneFileLoader
 {
 public:
     static SceneLoadResult loadFromFile(const std::filesystem::path& filePath);
 };
 } // namespace nowave
-

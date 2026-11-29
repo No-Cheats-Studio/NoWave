@@ -1,11 +1,12 @@
 // Validates the GPU raytracer against the classical reverberation-time formulas
 // (Sabine / Eyring) in a shoebox room. Without a Vulkan GPU the tests are skipped.
 
-#include "audio/IRBuffer.h"
-#include "raytracing/AcousticSimulation.h"
-#include "raytracing/BVHNode.h"
-#include "raytracing/VulkanRaytracer.h"
-#include "scene/RoomMesh.h"
+#include "sim/RaytraceParameters.h"
+#include "sim/VulkanRaytracer.h"
+
+#include <nowave/scene/RoomMesh.h>
+#include <nowave/sim/IrMatrix3Band.h>
+#include <nowave/sim/RaySegment.h>
 
 #include "support/Schroeder.h"
 #include "support/Shoebox.h"
@@ -20,15 +21,6 @@
 #include <vector>
 
 using namespace nowave;
-
-// C++ side of the GPU layouts (the GLSL structs in raytracer.comp must match).
-static_assert(offsetof(RayTap, gainLow) == 16);
-static_assert(offsetof(RaySegment, energyLow) == 32);
-static_assert(offsetof(RaySegment, reflectionIndex) == 44);
-static_assert(offsetof(GPUTriangle, materialIndex) == 64);
-static_assert(offsetof(GPUBVHNode, triIndex) == 32);
-static_assert(offsetof(RaytraceParameters, configuration) == 128);
-static_assert(offsetof(RaytraceParameters, limits) == 176);
 
 namespace
 {
@@ -82,7 +74,7 @@ void checkReverbTime(const Case& c)
     const double eyring = test::eyringRt60(kRoom.volume(), kRoom.surface(), c.absorption);
 
     const int irLength = static_cast<int>(kSampleRate * 1.5);
-    IRBuffer ir;
+    IrMatrix3Band ir;
     ir.allocate(irLength);
 
     RaytraceParameters p {};
@@ -106,7 +98,7 @@ void checkReverbTime(const Case& c)
     REQUIRE(traced);
     REQUIRE_FALSE(ir.isEmpty());
 
-    const auto& channel = ir.channels[IRBuffer::channelIndex(1, 0, 0)];
+    const auto& channel = ir.channels[IrMatrix3Band::channelIndex(1, 0, 0)];
     const double measured = test::measureRt60(
         std::span<const float>(channel.data(), static_cast<std::size_t>(ir.sampleLength)), kSampleRate,
         -5.0, -25.0);

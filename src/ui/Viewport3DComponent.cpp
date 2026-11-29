@@ -1,6 +1,8 @@
 ﻿#include "ui/Viewport3DComponent.h"
 #include "ui/Palette.h"
 
+#include <nowave/engine/SimulationSetup.h>
+
 #include <algorithm>
 #include <cmath>
 #include <glm/geometric.hpp>

@@ -1,7 +1,8 @@
 ﻿#include "ui/BottomControlBar.h"
 #include "parameters/ParameterLayout.h"
-#include "raytracing/VulkanContext.h"
 #include "ui/Palette.h"
+
+#include <nowave/engine/RaytracingWorker.h>
 
 #include <algorithm>
 #include <cmath>
@@ -267,7 +268,7 @@ BottomControlBar::BottomControlBar(juce::AudioProcessorValueTreeState& apvts,
     gpuBox.addItem("Automatic", 1);
     int gpuSelection = 1;
     int gpuItemId = 2;
-    for (const auto& name : VulkanContext::listComputeDevices())
+    for (const auto& name : RaytracingWorker::listComputeDevices())
     {
         gpuBox.addItem(juce::String(name), gpuItemId);
         if (initialGpu == juce::String(name))

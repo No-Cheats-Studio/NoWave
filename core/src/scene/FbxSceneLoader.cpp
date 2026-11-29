@@ -1,6 +1,6 @@
 #include "scene/FbxSceneLoader.h"
 
-#include "scene/MaterialLibrary.h"
+#include <nowave/scene/MaterialLibrary.h>
 
 #include <ufbx.h>
 

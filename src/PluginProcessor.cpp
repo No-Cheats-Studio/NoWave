@@ -1,9 +1,11 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
-#include "scene/RoomPresets.h"
-#include "scene/SceneFileLoader.h"
+
+#include <nowave/scene/RoomPresets.h>
+#include <nowave/scene/SceneFileLoader.h>
 
 #include <array>
+#include <string_view>
 
 namespace
 {
@@ -55,7 +57,16 @@ NoWaveAudioProcessor::NoWaveAudioProcessor()
 {
     params.bind(apvts);
     raytracingWorker = std::make_unique<nowave::RaytracingWorker>(
-        params, reverbEngine.getIRQueue(), [this] { return getRoomMesh(); });
+        [this] { return nowave::makeSimulationSetup(params); },
+        [this](const nowave::IrMatrix3Band& impulseResponse)
+        { return publishImpulseResponse(impulseResponse); },
+        [this] { return getRoomMesh(); },
+        nowave::IRUpdateQueue::kMaxIRSamples,
+        [](nowave::LogLevel, std::string_view message)
+        {
+            juce::Logger::writeToLog(
+                juce::String::fromUTF8(message.data(), static_cast<int>(message.size())));
+        });
     apvts.state.setProperty(nowave::StateProps::roomSourceType, "none", nullptr);
     apvts.state.setProperty(nowave::StateProps::roomIdentifier, "", nullptr);
 }
@@ -170,6 +181,31 @@ juce::String NoWaveAudioProcessor::getActiveGpuName() const
 {
     return raytracingWorker != nullptr ? juce::String(raytracingWorker->getActiveGpuName())
                                        : juce::String();
+}
+
+nowave::SimulationStatus NoWaveAudioProcessor::getSimulationStatus() const noexcept
+{
+    return raytracingWorker != nullptr ? raytracingWorker->getStatus()
+                                       : nowave::SimulationStatus::Idle;
+}
+
+// IR sink of the raytracing worker (worker thread, the only writer of the IR queue): copy into
+// the free slot, prepare the JUCE convolution buffers there and publish it to the audio thread.
+bool NoWaveAudioProcessor::publishImpulseResponse(const nowave::IrMatrix3Band& impulseResponse)
+{
+    auto& queue = reverbEngine.getIRQueue();
+    nowave::IRBuffer* slot = queue.getWriteBuffer();
+    slot->assign(impulseResponse);
+
+    bool accepted = true;
+    if (!slot->isEmpty() && !slot->prepareConvolutionBuffers())
+    {
+        slot->clear();
+        accepted = false;
+        juce::Logger::writeToLog("NoWave: Failed to prepare convolution buffers for the generated IR.");
+    }
+    queue.publishWriteBuffer();
+    return accepted;
 }
 
 void NoWaveAudioProcessor::setRoomMesh(std::shared_ptr<const nowave::RoomMesh> mesh,

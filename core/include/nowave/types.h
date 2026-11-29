@@ -1,7 +1,5 @@
 // Shared limits and basic types of the NoWave core.
-// Frozen interface: changes only after agreement (phase-1 plan 3.2). The core extraction adds the
-// simulation enums (OutputType, InputType, MicrophonePattern, SimulationStatus) and the ray limits
-// here when it moves them out of the plugin's AcousticSimulation.h.
+// Frozen interface: changes only after agreement (phase-1 plan 3.2).
 #pragma once
 
 #include <array>
@@ -26,6 +24,47 @@ inline constexpr double kMinSampleRate = 44100.0;
 inline constexpr double kMaxSampleRate = 192000.0;
 inline constexpr int kMinBlockSize = 1;
 inline constexpr int kMaxBlockSize = 8192;
+
+// Ray limits: rays per source and reflections per ray.
+inline constexpr int kMinRayCount = 128;
+inline constexpr int kDefaultRayCount = 1024;
+inline constexpr int kMaxRayCount = 8192;
+inline constexpr int kDefaultRayBounces = 10;
+inline constexpr int kMaxRayBounces = 16;
+
+// Emitter types of the plugin (phase 1: at most 2 sources x 2 receivers). The integer values are
+// stored in plugin states and passed to the compute shader; do not reorder.
+enum class OutputType : int32_t
+{
+    Vocal = 0,
+    SpeakerBox = 1,
+    PA = 2
+};
+
+enum class InputType : int32_t
+{
+    Microphone = 0,
+    Ears = 1,
+    PA = 2
+};
+
+enum class MicrophonePattern : int32_t
+{
+    Omnidirectional = 0,
+    Cardioid = 1,
+    Supercardioid = 2,
+    FigureEight = 3
+};
+
+enum class SimulationStatus : int32_t
+{
+    Idle = 0,  // not started
+    NoRoom,    // no valid room mesh
+    NoDevice,  // no compute device (GPU) available
+    Computing, // a simulation is running
+    Ready,     // the last simulation produced an impulse response
+    Failed     // the last simulation failed (see log)
+};
 
 enum class LogLevel : int32_t
 {

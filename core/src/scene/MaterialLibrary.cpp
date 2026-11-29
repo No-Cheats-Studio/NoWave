@@ -1,4 +1,4 @@
-﻿#include "scene/MaterialLibrary.h"
+﻿#include <nowave/scene/MaterialLibrary.h>
 
 #include <algorithm>
 #include <cctype>

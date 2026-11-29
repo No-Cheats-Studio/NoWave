@@ -1,6 +1,7 @@
 ﻿#pragma once
 
-#include "raytracing/AcousticSimulation.h"
+#include <nowave/engine/SimulationSetup.h>
+#include <nowave/types.h>
 
 #include <atomic>
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -130,5 +131,12 @@ struct ParameterPointers
 };
 
 juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+
+/**
+ * Reads the simulation inputs from the parameters (lock-free, callable from the raytracing worker
+ * thread). Choices are rounded and clamped to their range; a missing parameter keeps the
+ * SimulationSetup default.
+ */
+SimulationSetup makeSimulationSetup(const ParameterPointers& params) noexcept;
 } // namespace nowave
 

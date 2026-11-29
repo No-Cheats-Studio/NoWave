@@ -1,6 +1,6 @@
 #include "scene/ObjSceneLoader.h"
 
-#include "scene/MaterialLibrary.h"
+#include <nowave/scene/MaterialLibrary.h>
 
 #include <glm/geometric.hpp>
 #include <tiny_obj_loader.h>

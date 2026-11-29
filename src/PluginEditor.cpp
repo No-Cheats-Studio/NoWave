@@ -1,7 +1,8 @@
 #include "PluginEditor.h"
 #include "ui/Palette.h"
-#include "scene/RoomPresets.h"
-#include "scene/SceneFileLoader.h"
+
+#include <nowave/scene/RoomPresets.h>
+#include <nowave/scene/SceneFileLoader.h>
 
 NoWaveAudioProcessorEditor::NoWaveAudioProcessorEditor(NoWaveAudioProcessor& processor)
     : AudioProcessorEditor(&processor),

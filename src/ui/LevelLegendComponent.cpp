@@ -1,5 +1,5 @@
 ﻿#include "ui/LevelLegendComponent.h"
-#include "raytracing/AcousticSimulation.h"
+#include "ui/SoundView.h"
 #include "ui/Palette.h"
 
 #include <cmath>

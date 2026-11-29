@@ -1,9 +1,11 @@
 ﻿#pragma once
 
 #include "parameters/ParameterLayout.h"
-#include "raytracing/BVHNode.h"
-#include "scene/RoomMesh.h"
 #include "ui/LevelLegendComponent.h"
+#include "ui/SoundView.h"
+
+#include <nowave/scene/RoomMesh.h>
+#include <nowave/sim/RaySegment.h>
 
 #include <atomic>
 #include <array>

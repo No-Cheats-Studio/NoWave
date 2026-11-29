@@ -1,7 +1,8 @@
 #pragma once
 
-#include "raytracing/BVHNode.h"
-#include "scene/RoomMesh.h"
+#include "sim/GpuLayout.h"
+
+#include <nowave/scene/RoomMesh.h>
 
 #include <vector>
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scene/RoomMesh.h"
+#include <nowave/scene/RoomMesh.h>
 
 #include <memory>
 #include <optional>

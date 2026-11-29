@@ -1,5 +1,9 @@
 ﻿#include "ParameterLayout.h"
 
+#include "ui/SoundView.h"
+
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -64,6 +68,41 @@ void addRotationParams(std::vector<std::unique_ptr<juce::RangedAudioParameter>>&
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID{idPitch, 1}, prefix + " Pitch",
         juce::NormalisableRange<float>(-89.0f, 89.0f, 0.1f), 0.0f, angleAttrs));
+}
+
+float parameterValue(const std::atomic<float>* parameter, float fallback) noexcept
+{
+    return parameter != nullptr ? parameter->load(std::memory_order_relaxed) : fallback;
+}
+
+int roundedValue(const std::atomic<float>* parameter, int fallback, int minimum, int maximum) noexcept
+{
+    const int value = static_cast<int>(std::round(parameterValue(parameter,
+                                                                 static_cast<float>(fallback))));
+    return std::clamp(value, minimum, maximum);
+}
+
+template <typename Enum>
+Enum choiceValue(const std::atomic<float>* parameter, Enum fallback, Enum maximum) noexcept
+{
+    return static_cast<Enum>(roundedValue(parameter, static_cast<int>(fallback), 0,
+                                          static_cast<int>(maximum)));
+}
+
+EmitterPose poseValue(const std::atomic<float>* x,
+                      const std::atomic<float>* y,
+                      const std::atomic<float>* z,
+                      const std::atomic<float>* yaw,
+                      const std::atomic<float>* pitch,
+                      const EmitterPose& fallback) noexcept
+{
+    EmitterPose pose;
+    pose.position = { parameterValue(x, fallback.position.x),
+                      parameterValue(y, fallback.position.y),
+                      parameterValue(z, fallback.position.z) };
+    pose.yawDegrees = parameterValue(yaw, fallback.yawDegrees);
+    pose.pitchDegrees = parameterValue(pitch, fallback.pitchDegrees);
+    return pose;
 }
 
 void addChoiceParam(std::vector<std::unique_ptr<juce::RangedAudioParameter>>& params,
@@ -256,6 +295,44 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
                       "PA Listener Right", -90.0f);
 
     return {params.begin(), params.end()};
+}
+
+SimulationSetup makeSimulationSetup(const ParameterPointers& p) noexcept
+{
+    const SimulationSetup defaults;
+    SimulationSetup setup;
+    setup.outputType = choiceValue(p.outputType, defaults.outputType, OutputType::PA);
+    setup.inputType = choiceValue(p.inputType, defaults.inputType, InputType::PA);
+    setup.microphonePattern = choiceValue(p.microphonePattern, defaults.microphonePattern,
+                                          MicrophonePattern::FigureEight);
+    setup.paMicrophonePatterns[0] = choiceValue(p.leftMicrophonePattern,
+                                                defaults.paMicrophonePatterns[0],
+                                                MicrophonePattern::FigureEight);
+    setup.paMicrophonePatterns[1] = choiceValue(p.rightMicrophonePattern,
+                                                defaults.paMicrophonePatterns[1],
+                                                MicrophonePattern::FigureEight);
+
+    setup.source = poseValue(p.srcX, p.srcY, p.srcZ, p.srcYawDeg, p.srcPitchDeg, defaults.source);
+    setup.receiver = poseValue(p.dstX, p.dstY, p.dstZ, p.dstYawDeg, p.dstPitchDeg,
+                               defaults.receiver);
+    for (size_t channel = 0; channel < 2; ++channel)
+    {
+        setup.paSources[channel] = poseValue(p.paSrcX[channel], p.paSrcY[channel],
+                                             p.paSrcZ[channel], p.paSrcYawDeg[channel],
+                                             p.paSrcPitchDeg[channel], defaults.paSources[channel]);
+        setup.paReceivers[channel] = poseValue(p.paDstX[channel], p.paDstY[channel],
+                                               p.paDstZ[channel], p.paDstYawDeg[channel],
+                                               p.paDstPitchDeg[channel],
+                                               defaults.paReceivers[channel]);
+    }
+
+    setup.rayCount = roundedValue(p.rayDensity, defaults.rayCount, kMinRayCount, kMaxRayCount);
+    setup.rayBounces = roundedValue(p.rayBounces, defaults.rayBounces, 0, kMaxRayBounces);
+    // Ray segments are only captured while the cloud or the ray view is active.
+    setup.recordRayPaths = parameterValue(p.showRayPaths, 0.0f) >= 0.5f ||
+                           choiceValue(p.soundView, SoundViewMode::Cloud, SoundViewMode::Cloud) !=
+                               SoundViewMode::Off;
+    return setup;
 }
 } // namespace nowave
 

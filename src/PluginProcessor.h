@@ -2,8 +2,9 @@
 
 #include "audio/ReverbEngine.h"
 #include "parameters/ParameterLayout.h"
-#include "raytracing/RaytracingWorker.h"
-#include "scene/RoomMesh.h"
+
+#include <nowave/engine/RaytracingWorker.h>
+#include <nowave/scene/RoomMesh.h>
 
 #include <atomic>
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -54,6 +55,7 @@ public:
     void setPreferredGpu(const juce::String& deviceName);
     juce::String getPreferredGpu() const;
     juce::String getActiveGpuName() const;
+    nowave::SimulationStatus getSimulationStatus() const noexcept;
 
     void setRoomMesh(std::shared_ptr<const nowave::RoomMesh> mesh,
                      const juce::String& sourceType,
@@ -61,6 +63,7 @@ public:
     std::shared_ptr<const nowave::RoomMesh> getRoomMesh() const;
 
 private:
+    bool publishImpulseResponse(const nowave::IrMatrix3Band& impulseResponse);
     void restoreRoomFromState();
     void saveCurrentRoomAudioSettings();
     void restoreRoomAudioSettings(const juce::String& sourceType,

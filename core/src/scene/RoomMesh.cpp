@@ -1,4 +1,4 @@
-#include "scene/RoomMesh.h"
+#include <nowave/scene/RoomMesh.h>
 
 #include <algorithm>
 #include <glm/geometric.hpp>

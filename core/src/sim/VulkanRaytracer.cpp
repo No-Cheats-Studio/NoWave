@@ -1,6 +1,6 @@
-#include "raytracing/VulkanRaytracer.h"
+#include "sim/VulkanRaytracer.h"
 
-#include "raytracing/BVHBuilder.h"
+#include "sim/BVHBuilder.h"
 #include "raytracer_spv.h"
 
 #include <algorithm>
@@ -313,7 +313,7 @@ bool VulkanRaytracer::setScene(const RoomMesh& mesh)
 }
 
 bool VulkanRaytracer::trace(const RaytraceParameters& parameters,
-                            int numRays, int maxBounces, IRBuffer& output,
+                            int numRays, int maxBounces, IrMatrix3Band& output,
                             std::vector<RaySegment>& rayPaths)
 {
     rayPaths.clear();
@@ -415,9 +415,9 @@ bool VulkanRaytracer::trace(const RaytraceParameters& parameters,
         const size_t receiver = static_cast<size_t>(tap.receiverIndex);
         const size_t source = static_cast<size_t>(tap.sourceIndex);
         const float bandGains[] = { tap.gainLow, tap.gainMid, tap.gainHigh };
-        for (size_t band = 0; band < IRBuffer::kBandCount; ++band)
+        for (size_t band = 0; band < IrMatrix3Band::kBandCount; ++band)
         {
-            const size_t route = IRBuffer::channelIndex(band, receiver, source);
+            const size_t route = IrMatrix3Band::channelIndex(band, receiver, source);
             output.channels[route][static_cast<size_t>(tap.sampleIndex)] += bandGains[band];
         }
         sampleLength = std::max(sampleLength, tap.sampleIndex + 1);
@@ -458,15 +458,15 @@ bool VulkanRaytracer::trace(const RaytraceParameters& parameters,
 
     if (output.receiverCount == 1)
     {
-        for (size_t band = 0; band < IRBuffer::kBandCount; ++band)
+        for (size_t band = 0; band < IrMatrix3Band::kBandCount; ++band)
         {
-            const size_t bandOffset = band * IRBuffer::kRoutesPerBand;
+            const size_t bandOffset = band * IrMatrix3Band::kRoutesPerBand;
             std::copy(output.channels[bandOffset].begin(),
                       output.channels[bandOffset].begin() + sampleLength,
-                      output.channels[bandOffset + IRBuffer::kRightFromLeft].begin());
-            std::copy(output.channels[bandOffset + IRBuffer::kLeftFromRight].begin(),
-                      output.channels[bandOffset + IRBuffer::kLeftFromRight].begin() + sampleLength,
-                      output.channels[bandOffset + IRBuffer::kRightFromRight].begin());
+                      output.channels[bandOffset + IrMatrix3Band::kRightFromLeft].begin());
+            std::copy(output.channels[bandOffset + IrMatrix3Band::kLeftFromRight].begin(),
+                      output.channels[bandOffset + IrMatrix3Band::kLeftFromRight].begin() + sampleLength,
+                      output.channels[bandOffset + IrMatrix3Band::kRightFromRight].begin());
         }
     }
     output.sampleLength = sampleLength;

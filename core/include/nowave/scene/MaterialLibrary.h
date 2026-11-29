@@ -1,6 +1,6 @@
 ﻿#pragma once
 
-#include "scene/AcousticMaterial.h"
+#include <nowave/scene/AcousticMaterial.h>
 
 #include <string_view>
 #include <vector>

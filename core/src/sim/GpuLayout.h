@@ -1,7 +1,10 @@
 ﻿#pragma once
 
 // GPU-compatible struct layouts (std430 / 16-byte aligned on both CPU and GPU).
-// CPU-side versions mirror GLSL std430 layout exactly so we can memcpy to Vulkan buffers.
+// CPU-side versions mirror GLSL std430 layout exactly so we can memcpy to Vulkan buffers
+// (shaders/raytracer.comp). RaySegment is public: <nowave/sim/RaySegment.h>.
+
+#include <nowave/sim/RaySegment.h>
 
 #include <cstdint>
 #include <bit>
@@ -75,21 +78,5 @@ struct alignas(16) RayTap
     float pad1;
 };
 static_assert(sizeof(RayTap) == 32);
-
-// Ray segment for visualisation (48 bytes, std430; mirrors GLSL RaySegment):
-//   start[3] / end[3] = broadband energy 0..1, energy* = energy per band,
-//   reflectionIndex >= 0: segment of the ray path itself, energy* = power per ray (amp^2).
-//   reflectionIndex < 0: helper segment ending at a receiver, reflections = -1 - reflectionIndex,
-//   energy* = level at the receiver including 1/r.
-struct alignas(16) RaySegment
-{
-    float start[4];
-    float end[4];
-    float energyLow;
-    float energyMid;
-    float energyHigh;
-    int32_t reflectionIndex;
-};
-static_assert(sizeof(RaySegment) == 48);
 } // namespace nowave
 

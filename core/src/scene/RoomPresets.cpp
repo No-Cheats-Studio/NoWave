@@ -1,6 +1,6 @@
-#include "scene/RoomPresets.h"
+#include <nowave/scene/RoomPresets.h>
 
-#include "scene/MaterialLibrary.h"
+#include <nowave/scene/MaterialLibrary.h>
 
 #include <array>
 #include <functional>

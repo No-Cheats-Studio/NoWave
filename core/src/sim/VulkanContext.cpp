@@ -1,4 +1,6 @@
-#include "raytracing/VulkanContext.h"
+#include "sim/VulkanContext.h"
+
+#include <nowave/version.h>
 
 #include <algorithm>
 #include <vector>
@@ -70,9 +72,11 @@ bool VulkanContext::createInstance() noexcept
 {
     VkApplicationInfo applicationInfo { VK_STRUCTURE_TYPE_APPLICATION_INFO };
     applicationInfo.pApplicationName = "NoWave";
-    applicationInfo.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
+    applicationInfo.applicationVersion =
+        VK_MAKE_VERSION(NOWAVE_VERSION_MAJOR, NOWAVE_VERSION_MINOR, NOWAVE_VERSION_PATCH);
     applicationInfo.pEngineName = "NoWave";
-    applicationInfo.engineVersion = VK_MAKE_VERSION(0, 1, 0);
+    applicationInfo.engineVersion =
+        VK_MAKE_VERSION(NOWAVE_VERSION_MAJOR, NOWAVE_VERSION_MINOR, NOWAVE_VERSION_PATCH);
     applicationInfo.apiVersion = VK_API_VERSION_1_1;
 
     VkInstanceCreateInfo createInfo { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };

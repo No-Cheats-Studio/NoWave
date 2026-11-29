@@ -1,23 +1,32 @@
 # core/CMakeLists.txt
-# NoWave::core: the JUCE-free library (scene, raytracer, synthesis, convolution, engine).
-# nowave_core is an INTERFACE aggregate; the modules below are linked into it as they are filled.
+# NoWave::core: the plugin-framework-free library (scene, raytracer, synthesis, convolution, engine).
+# nowave_core is an INTERFACE aggregate; every module links its target into it once it exists.
 
 configure_file(include/nowave/version.h.in
                "${CMAKE_CURRENT_BINARY_DIR}/include/nowave/version.h"
                @ONLY)
 
-add_library(nowave_core INTERFACE)
-add_library(NoWave::core ALIAS nowave_core)
-
-target_include_directories(nowave_core
+# Public headers <nowave/...> (source tree and generated version.h), shared by all modules.
+add_library(nowave_headers INTERFACE)
+target_include_directories(nowave_headers
     INTERFACE
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>"
 )
-target_compile_features(nowave_core INTERFACE cxx_std_20)
+target_compile_features(nowave_headers INTERFACE cxx_std_20)
 
-# Modules (nowave_<module>); each links its target into nowave_core once it exists. Module targets
-# link nowave_compile_options PRIVATE (MSVC /MP, so CL_MPCount takes effect).
+# Private module headers ("scene/...", "sim/..."): only for module sources and white-box tests,
+# never for the plugin, the C API or the plugin adapter. The sim headers include <vulkan/vulkan.h>.
+add_library(nowave_core_internal INTERFACE)
+target_include_directories(nowave_core_internal INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(nowave_core_internal INTERFACE Vulkan::Vulkan)
+
+add_library(nowave_core INTERFACE)
+add_library(NoWave::core ALIAS nowave_core)
+target_link_libraries(nowave_core INTERFACE nowave_headers)
+
+# Modules (nowave_<module>, STATIC, position-independent so they can go into shared libraries).
+# Module targets link nowave_compile_options PRIVATE (MSVC /MP, so CL_MPCount takes effect).
 add_subdirectory(src/scene)
 add_subdirectory(src/sim)
 add_subdirectory(src/engine)

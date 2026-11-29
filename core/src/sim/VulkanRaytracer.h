@@ -1,10 +1,11 @@
 #pragma once
 
-#include "audio/IRBuffer.h"
-#include "raytracing/AcousticSimulation.h"
-#include "raytracing/BVHNode.h"
-#include "raytracing/VulkanContext.h"
-#include "scene/RoomMesh.h"
+#include "sim/GpuLayout.h"
+#include "sim/RaytraceParameters.h"
+#include "sim/VulkanContext.h"
+
+#include <nowave/scene/RoomMesh.h>
+#include <nowave/sim/IrMatrix3Band.h>
 
 #include <string>
 #include <vector>
@@ -25,7 +26,7 @@ public:
     bool isAvailable() const noexcept { return context.isValid() && pipeline != VK_NULL_HANDLE; }
     bool setScene(const RoomMesh& mesh);
     bool trace(const RaytraceParameters& parameters,
-               int numRays, int maxBounces, IRBuffer& output,
+               int numRays, int maxBounces, IrMatrix3Band& output,
                std::vector<RaySegment>& rayPaths);
 
     const std::string& getLastError() const noexcept { return lastError; }

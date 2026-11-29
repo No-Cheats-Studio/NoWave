@@ -1,4 +1,4 @@
-#include "raytracing/BVHBuilder.h"
+#include "sim/BVHBuilder.h"
 
 #include <algorithm>
 #include <cmath>

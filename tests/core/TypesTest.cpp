@@ -36,6 +36,34 @@ TEST_CASE("Core limits", "[types]")
     STATIC_REQUIRE(kMaxBlockSize == 8192);
 }
 
+TEST_CASE("Ray limits and simulation enums", "[types]")
+{
+    STATIC_REQUIRE(kMinRayCount == 128);
+    STATIC_REQUIRE(kDefaultRayCount == 1024);
+    STATIC_REQUIRE(kMaxRayCount == 8192);
+    STATIC_REQUIRE(kDefaultRayBounces == 10);
+    STATIC_REQUIRE(kMaxRayBounces == 16);
+
+    // The integer values are stored in plugin states and read by the compute shader.
+    STATIC_REQUIRE(static_cast<int>(OutputType::Vocal) == 0);
+    STATIC_REQUIRE(static_cast<int>(OutputType::SpeakerBox) == 1);
+    STATIC_REQUIRE(static_cast<int>(OutputType::PA) == 2);
+    STATIC_REQUIRE(static_cast<int>(InputType::Microphone) == 0);
+    STATIC_REQUIRE(static_cast<int>(InputType::Ears) == 1);
+    STATIC_REQUIRE(static_cast<int>(InputType::PA) == 2);
+    STATIC_REQUIRE(static_cast<int>(MicrophonePattern::Omnidirectional) == 0);
+    STATIC_REQUIRE(static_cast<int>(MicrophonePattern::Cardioid) == 1);
+    STATIC_REQUIRE(static_cast<int>(MicrophonePattern::Supercardioid) == 2);
+    STATIC_REQUIRE(static_cast<int>(MicrophonePattern::FigureEight) == 3);
+
+    STATIC_REQUIRE(static_cast<int>(SimulationStatus::Idle) == 0);
+    STATIC_REQUIRE(static_cast<int>(SimulationStatus::NoRoom) == 1);
+    STATIC_REQUIRE(static_cast<int>(SimulationStatus::NoDevice) == 2);
+    STATIC_REQUIRE(static_cast<int>(SimulationStatus::Computing) == 3);
+    STATIC_REQUIRE(static_cast<int>(SimulationStatus::Ready) == 4);
+    STATIC_REQUIRE(static_cast<int>(SimulationStatus::Failed) == 5);
+}
+
 TEST_CASE("EnergyResponse layout is [source][receiver][band][bin]", "[types]")
 {
     EnergyResponse response;

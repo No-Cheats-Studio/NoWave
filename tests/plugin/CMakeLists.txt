@@ -6,6 +6,7 @@ nowave_add_test(nowave_tests_plugin
     CUSTOM_MAIN
     SOURCES
         main.cpp
+        PluginRoomTest.cpp
         PluginSmokeTest.cpp
     LIBS
         NoWave

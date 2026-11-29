@@ -13,31 +13,6 @@ target_compile_definitions(nowave_juce_defaults
         JUCE_VST3_CAN_REPLACE_VST2=0
 )
 
-# Raytracer compute shader -> SPIR-V -> C header (moves to core/src/sim with the core extraction)
-set(RAYTRACER_SHADER "${NoWave_SOURCE_DIR}/src/raytracing/shaders/raytracer.comp")
-set(RAYTRACER_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
-set(RAYTRACER_SPV "${RAYTRACER_GENERATED_DIR}/raytracer.spv")
-set(RAYTRACER_SHADER_HEADER "${RAYTRACER_GENERATED_DIR}/raytracer_spv.h")
-
-add_custom_command(
-    OUTPUT "${RAYTRACER_SPV}" "${RAYTRACER_SHADER_HEADER}"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${RAYTRACER_GENERATED_DIR}"
-    COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.1 -O
-            "${RAYTRACER_SHADER}" -o "${RAYTRACER_SPV}"
-    COMMAND "${CMAKE_COMMAND}"
-            "-DSPV_FILE=${RAYTRACER_SPV}"
-            "-DHEADER_FILE=${RAYTRACER_SHADER_HEADER}"
-            -P "${NoWave_SOURCE_DIR}/cmake/spv_to_header.cmake"
-    DEPENDS
-        "${RAYTRACER_SHADER}"
-        "${NoWave_SOURCE_DIR}/cmake/spv_to_header.cmake"
-    VERBATIM
-)
-
-add_custom_target(NoWaveRaytracerShader
-    DEPENDS "${RAYTRACER_SPV}" "${RAYTRACER_SHADER_HEADER}"
-)
-
 juce_add_plugin(NoWave
     COMPANY_NAME "NoWave"
     IS_SYNTH FALSE
@@ -60,19 +35,7 @@ target_sources(NoWave
         src/PluginEditor.h
         src/parameters/ParameterLayout.cpp
         src/parameters/ParameterLayout.h
-        src/scene/AcousticMaterial.h
-        src/scene/RoomMesh.cpp
-        src/scene/RoomMesh.h
-        src/scene/ObjSceneLoader.cpp
-        src/scene/ObjSceneLoader.h
-        src/scene/FbxSceneLoader.cpp
-        src/scene/FbxSceneLoader.h
-        src/scene/SceneFileLoader.cpp
-        src/scene/SceneFileLoader.h
-        src/scene/MaterialLibrary.cpp
-        src/scene/MaterialLibrary.h
-        src/scene/RoomPresets.cpp
-        src/scene/RoomPresets.h
+        src/ui/SoundView.h
         src/ui/StartScreenComponent.cpp
         src/ui/StartScreenComponent.h
         src/ui/Viewport3DComponent.cpp
@@ -89,37 +52,23 @@ target_sources(NoWave
         src/audio/CrossfadeConvolver.h
         src/audio/ReverbEngine.cpp
         src/audio/ReverbEngine.h
-        src/raytracing/BVHBuilder.cpp
-        src/raytracing/BVHBuilder.h
-        src/raytracing/BVHNode.h
-        src/raytracing/AcousticSimulation.h
-        src/raytracing/RaytracingWorker.cpp
-        src/raytracing/RaytracingWorker.h
-        src/raytracing/VulkanContext.cpp
-        src/raytracing/VulkanContext.h
-        src/raytracing/VulkanRaytracer.cpp
-        src/raytracing/VulkanRaytracer.h
-        "${RAYTRACER_SHADER_HEADER}"
 )
-
-add_dependencies(NoWave NoWaveRaytracerShader)
 
 target_include_directories(NoWave
     PRIVATE
         "${NoWave_SOURCE_DIR}/src"
-        "${RAYTRACER_GENERATED_DIR}"
 )
 
+# The scene, the raytracer (shader included) and the worker come from the JUCE-free core.
+# PUBLIC: the plugin headers expose core types, so targets using them (plugin tests) need the core.
 target_link_libraries(NoWave
     PRIVATE
         juce::juce_audio_utils
         juce::juce_dsp
         juce::juce_opengl
-        tinyobjloader
-        ufbx
         glm::glm
-        Vulkan::Vulkan
     PUBLIC
+        NoWave::core
         nowave_juce_defaults
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags

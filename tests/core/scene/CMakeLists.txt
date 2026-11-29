@@ -1,1 +1,9 @@
-# nowave_tests_scene: placeholder until the core extraction (phase-1 P02).
+# nowave_tests_scene: room presets, material matching, BVH invariants and the GPU struct layouts.
+
+nowave_add_test(nowave_tests_scene
+    SOURCES
+        SceneTests.cpp
+    LIBS
+        NoWave::core
+        nowave_core_internal
+)

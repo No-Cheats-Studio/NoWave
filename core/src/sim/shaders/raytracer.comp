@@ -33,7 +33,7 @@ struct RayTap {
     float pad1;
 };
 
-// Muss exakt zu nowave::RaySegment (BVHNode.h) passen: 48 Byte, std430.
+// Muss exakt zu nowave::RaySegment (<nowave/sim/RaySegment.h>) passen: 48 Byte, std430.
 // startPosition.w / endPosition.w = Breitbandenergie (0..1), energy* = Energie je Band,
 // reflectionIndex = Anzahl bisheriger Reflexionen des Segments.
 struct RaySegment {
