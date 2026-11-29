@@ -3,7 +3,7 @@ build/
 out/
 cmake-build-*/
 _deps/
-
+CLAUDE.md
 # IDEs & Editors
 .vs/
 .vscode/
@@ -38,3 +38,6 @@ _deps/
 Thumbs.db
 desktop.ini
 
+
+# Local planning docs (not versioned)
+docs/
