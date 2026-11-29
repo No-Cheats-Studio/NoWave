@@ -1,0 +1,38 @@
+{
+  "format": "nowave-scene",
+  "version": 1,
+  "name": "Living Room",
+  "description": "5 x 4 x 2.5 m - plaster walls, window with light curtains and a door, parquet with a large carpet, plaster ceiling, living room furniture",
+  "room": {
+    "width": 5.0,
+    "length": 4.0,
+    "height": 2.5,
+    "floorPlan": { "type": "regular", "walls": 4, "rotationDegrees": 0.0 },
+    "patchSize": 0.5,
+    "seed": 41,
+    "walls": [
+      { "material": "glass_window", "percent": 5.0, "placement": { "rule": "openings", "opening": "window", "panelWidthM": 1.5, "panelHeightM": 1.5, "sillM": 0.5, "cornerMarginM": 0.5, "walls": [1] } },
+      { "material": "solid_wood", "percent": 4.0, "placement": { "rule": "openings", "opening": "door", "panelWidthM": 1.0, "panelHeightM": 2.0, "cornerMarginM": 0.5, "walls": [2] } },
+      { "material": "curtain_light", "percent": 12.5, "placement": { "rule": "band", "heightFromM": 0.25, "heightToM": 2.25, "walls": [1] } },
+      { "material": "plaster", "fill": true }
+    ],
+    "floor": [
+      { "material": "carpet_thick", "percent": 40.0, "placement": { "rule": "central" } },
+      { "material": "parquet", "fill": true }
+    ],
+    "ceiling": [
+      { "material": "plaster", "fill": true }
+    ]
+  },
+  "furnishing": {
+    "enabled": true,
+    "style": "living",
+    "density": 0.7,
+    "seed": 13,
+    "keepClear": [
+      { "shape": "rect", "center": [0.0, 0.0], "halfSize": [2.55, 0.45] }
+    ]
+  },
+  "furniture": { "overrides": [], "added": [] },
+  "materials": []
+}

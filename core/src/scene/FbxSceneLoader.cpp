@@ -1,6 +1,6 @@
 #include "scene/FbxSceneLoader.h"
 
-#include "scene/LegacyMaterials.h"
+#include "scene/ImportedMaterial.h"
 
 #include <ufbx.h>
 
@@ -72,7 +72,7 @@ SceneLoadResult FbxSceneLoader::loadFromFile(const std::filesystem::path& filePa
 
         const auto id = static_cast<uint32_t>(mesh->materials.size());
         AcousticMaterial acoustic { name };
-        legacy::matchByName(name, acoustic);
+        applyBuiltInMatch(name, acoustic);
         mesh->materials.push_back(std::move(acoustic));
         materialIds.emplace(material, id);
         return id;

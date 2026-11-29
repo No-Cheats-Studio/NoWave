@@ -1,0 +1,38 @@
+{
+  "format": "nowave-scene",
+  "version": 1,
+  "name": "Concert Hall",
+  "description": "22 x 36 x 12 m - wood panelling, curtains above, limestone band, brick base, parquet, plaster ceiling with absorbers, stage and seating rows",
+  "room": {
+    "width": 22.0,
+    "length": 36.0,
+    "height": 12.0,
+    "floorPlan": { "type": "regular", "walls": 4, "rotationDegrees": 0.0 },
+    "patchSize": 1.0,
+    "seed": 21,
+    "walls": [
+      { "material": "curtain_heavy", "percent": 12.0, "placement": { "rule": "panels", "panelWidthM": 3.0, "panelHeightM": 4.0, "heightFromM": 6.0, "spacingM": 2.0, "walls": [1, 3] } },
+      { "material": "limestone", "percent": 16.67, "placement": { "rule": "band", "heightFromM": 10.0, "heightToM": 12.0 } },
+      { "material": "brick_rough", "percent": 16.67, "placement": { "rule": "band", "heightFromM": 0.0, "heightToM": 2.0 } },
+      { "material": "wood_panel", "fill": true }
+    ],
+    "floor": [
+      { "material": "parquet", "fill": true }
+    ],
+    "ceiling": [
+      { "material": "ceiling_tile", "percent": 10.0, "placement": { "rule": "grid", "gridPeriod": 10 } },
+      { "material": "plaster", "fill": true }
+    ]
+  },
+  "furnishing": {
+    "enabled": true,
+    "style": "concert",
+    "density": 0.4,
+    "seed": 18,
+    "keepClear": [
+      { "shape": "rect", "center": [0.0, 0.0], "halfSize": [2.55, 0.45] }
+    ]
+  },
+  "furniture": { "overrides": [], "added": [] },
+  "materials": []
+}

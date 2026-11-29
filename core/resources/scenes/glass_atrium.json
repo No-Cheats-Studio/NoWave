@@ -1,0 +1,38 @@
+{
+  "format": "nowave-scene",
+  "version": 1,
+  "name": "Glass Atrium",
+  "description": "18 x 28 x 11 m - octagonal hall with large glass areas, mineral wool and limestone bands, brick base, marble floor, glass skylight grid, lobby furniture",
+  "room": {
+    "width": 18.0,
+    "length": 28.0,
+    "height": 11.0,
+    "floorPlan": { "type": "regular", "walls": 8, "rotationDegrees": 0.0 },
+    "patchSize": 1.0,
+    "seed": 31,
+    "walls": [
+      { "material": "brick_rough", "percent": 18.18, "placement": { "rule": "band", "heightFromM": 0.0, "heightToM": 2.0 } },
+      { "material": "mineral_wool", "percent": 18.18, "placement": { "rule": "band", "heightFromM": 4.0, "heightToM": 6.0 } },
+      { "material": "limestone", "percent": 18.18, "placement": { "rule": "band", "heightFromM": 9.0, "heightToM": 11.0 } },
+      { "material": "glass_window", "fill": true }
+    ],
+    "floor": [
+      { "material": "marble", "fill": true }
+    ],
+    "ceiling": [
+      { "material": "glass_window", "percent": 40.0, "placement": { "rule": "grid", "gridPeriod": 2 } },
+      { "material": "plasterboard", "fill": true }
+    ]
+  },
+  "furnishing": {
+    "enabled": true,
+    "style": "lobby",
+    "density": 0.4,
+    "seed": 3,
+    "keepClear": [
+      { "shape": "rect", "center": [0.0, 0.0], "halfSize": [2.55, 0.45] }
+    ]
+  },
+  "furniture": { "overrides": [], "added": [] },
+  "materials": []
+}

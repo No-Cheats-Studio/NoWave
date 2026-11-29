@@ -1,7 +1,6 @@
 # nowave_scene: room meshes and OBJ/FBX loading. Materials live in nowave_material, the room
-# presets in nowave_generator (phase 2). Until P2-07 the former ten built-in materials and their
-# keyword matching stay here privately (LegacyMaterials, namespace nowave::legacy), so presets
-# and loaders keep producing bit-identical meshes.
+# presets in nowave_generator (phase 2). Imported material names are matched against the built-in
+# material library (ImportedMaterial.h).
 
 set(NOWAVE_SCENE_PUBLIC_DIR "${NoWave_SOURCE_DIR}/core/include/nowave/scene")
 
@@ -11,8 +10,7 @@ add_library(nowave_scene STATIC
     "${NOWAVE_SCENE_PUBLIC_DIR}/SceneFileLoader.h"
     FbxSceneLoader.cpp
     FbxSceneLoader.h
-    LegacyMaterials.cpp
-    LegacyMaterials.h
+    ImportedMaterial.h
     ObjSceneLoader.cpp
     ObjSceneLoader.h
     RoomMesh.cpp

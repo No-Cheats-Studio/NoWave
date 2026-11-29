@@ -5,7 +5,9 @@
 #include "sim/BVHBuilder.h"
 #include "sim/GpuLayout.h"
 
-#include "scene/LegacyMaterials.h"
+#include "scene/ImportedMaterial.h"
+#include <nowave/material/MaterialDefinition.h>
+#include <nowave/material/MaterialLibrary.h>
 #include <nowave/scene/RoomMesh.h>
 #include <nowave/scene/RoomPresets.h>
 
@@ -182,38 +184,45 @@ TEST_CASE("All six room presets build valid meshes", "[scene]")
     CHECK_FALSE(RoomPresets::fromKey("no_such_room").has_value());
 }
 
-TEST_CASE("matchByName maps imported material names to built-in materials", "[scene]")
+TEST_CASE("Imported material names map to built-in library materials", "[scene]")
 {
-    const auto library = legacy::builtIn();
-    REQUIRE(library.size() == 10);
+    const MaterialLibrary& library = MaterialLibrary::builtIn();
+    REQUIRE(library.size() >= 24);
 
     const auto matched = [](const char* name) -> std::optional<AcousticMaterial>
     {
         AcousticMaterial material;
-        if (!legacy::matchByName(name, material))
+        material.name = name; // the loaders keep the imported name
+        if (!applyBuiltInMatch(name, material))
             return std::nullopt;
         return material;
     };
 
     const auto oak = matched("Oak_Floor.001");
     REQUIRE(oak.has_value());
+    const MaterialDefinition* wood = library.find("wood_panel");
+    REQUIRE(wood != nullptr);
     CHECK(oak->texture == SurfaceTexture::Wood);
-    CHECK(oak->absorption == library[3].absorption);
-    CHECK(oak->scattering == library[3].scattering);
+    CHECK(oak->absorption == wood->absorption);
+    CHECK(oak->scattering == midFrequencyScattering(wood->scattering));
+    CHECK(oak->name == "Oak_Floor.001"); // the imported name stays
+    CHECK(oak->id.empty());              // imported materials carry no library id
 
-    // Case-insensitive; the first matching keyword group wins ("wool" before "wall",
-    // "ceilingtile" before "tile").
+    // Case-insensitive; the highest priority wins ("wool" before "wall", "ceilingtile" before "tile").
     CHECK(matched("CONCRETE_wall")->texture == SurfaceTexture::Concrete);
     CHECK(matched("Mineral Wool Wall")->texture == SurfaceTexture::MineralWool);
     CHECK(matched("CeilingTile_A")->texture == SurfaceTexture::CeilingTile);
-    CHECK(matched("Bathroom_Tile")->texture == SurfaceTexture::Stone);
     CHECK(matched("Window.002")->texture == SurfaceTexture::Glass);
+    // Intended change of phase 2: "tile" is ceramic now, no longer stone.
+    CHECK(matched("Bathroom_Tile")->absorption == library.find("ceramic_tiles")->absorption);
+    CHECK(matched("Limestone_Block")->absorption == library.find("limestone")->absorption);
+    CHECK(matched("Rockwool_Panel")->absorption == library.find("mineral_wool")->absorption);
 
     // No match: false, material untouched.
     AcousticMaterial untouched;
     untouched.absorption[0] = 0.42f;
     untouched.name = "Custom";
-    CHECK_FALSE(legacy::matchByName("Mysterious_Surface", untouched));
+    CHECK_FALSE(applyBuiltInMatch("Mysterious_Surface", untouched));
     CHECK(untouched.absorption[0] == 0.42f);
     CHECK(untouched.name == "Custom");
     CHECK(untouched.texture == SurfaceTexture::Neutral);
@@ -249,18 +258,18 @@ TEST_CASE("Six-band materials follow rule A2 and reach the GPU unchanged", "[sce
     };
 
     // A2: 125 = low, 250 = (low + mid) / 2, 500 = 1k = mid, 2k = (mid + high) / 2, 4k = high.
-    const auto library = legacy::builtIn();
-    REQUIRE(library.size() == 10);
-    REQUIRE(library[2].name == "Brick");
-    requireBands(library[2].absorption, { 0.03f, 0.035f, 0.04f, 0.04f, 0.055f, 0.07f });
-    REQUIRE(library[5].name == "Mineral Wool");
-    requireBands(library[5].absorption, { 0.45f, 0.70f, 0.95f, 0.95f, 0.96f, 0.97f });
+    // The rule is tested on the function itself (the built-in materials carry literature values).
+    requireBands(bandAbsorptionFromLowMidHigh(0.03f, 0.04f, 0.07f), { 0.03f, 0.035f, 0.04f, 0.04f, 0.055f, 0.07f });
+    const BandAbsorption wool = bandAbsorptionFromLowMidHigh(0.45f, 0.95f, 0.97f);
+    requireBands(wool, { 0.45f, 0.70f, 0.95f, 0.95f, 0.96f, 0.97f });
     requireBands(AcousticMaterial {}.absorption, { 0.15f, 0.135f, 0.12f, 0.12f, 0.15f, 0.18f });
 
-    // matchByName copies all six bands.
+    // A matched imported material copies all six bands of the library material.
     AcousticMaterial matched;
-    REQUIRE(legacy::matchByName("Rockwool_Panel", matched));
-    requireBands(matched.absorption, library[5].absorption);
+    REQUIRE(applyBuiltInMatch("Rockwool_Panel", matched));
+    const MaterialDefinition* mineralWool = MaterialLibrary::builtIn().find("mineral_wool");
+    REQUIRE(mineralWool != nullptr);
+    requireBands(matched.absorption, mineralWool->absorption);
 
     // BVHBuilder hands every band and the scattering to the GPU material.
     RoomMesh mesh = makeShoebox();

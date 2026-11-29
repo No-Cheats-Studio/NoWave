@@ -1,0 +1,42 @@
+{
+  "format": "nowave-scene",
+  "version": 1,
+  "name": "Treated Studio",
+  "description": "6 x 5.5 x 3 m - brick walls with mineral wool panels, heavy curtain and wood base, parquet with carpet, acoustic ceiling grid, studio furniture",
+  "room": {
+    "width": 6.0,
+    "length": 5.5,
+    "height": 3.0,
+    "floorPlan": { "type": "regular", "walls": 4, "rotationDegrees": 0.0 },
+    "patchSize": 0.5,
+    "seed": 11,
+    "walls": [
+      { "material": "curtain_heavy", "percent": 8.3, "placement": { "rule": "panels", "panelWidthM": 2.4, "panelHeightM": 2.4, "heightFromM": 0.5, "spacingM": 0.0, "walls": [0] } },
+      { "material": "mineral_wool", "percent": 15.5, "placement": { "rule": "panels", "panelWidthM": 1.0, "panelHeightM": 1.2, "heightFromM": 0.8, "spacingM": 0.6, "walls": [1, 2, 3] } },
+      { "material": "wood_panel", "percent": 16.67, "placement": { "rule": "band", "heightFromM": 0.0, "heightToM": 0.5 } },
+      { "material": "brick_rough", "fill": true }
+    ],
+    "floor": [
+      { "material": "carpet_thick", "percent": 15.0, "placement": { "rule": "central" } },
+      { "material": "parquet", "fill": true }
+    ],
+    "ceiling": [
+      { "material": "ceiling_tile", "percent": 50.0, "placement": { "rule": "grid", "gridPeriod": 2 } },
+      { "material": "plasterboard", "fill": true }
+    ]
+  },
+  "furnishing": {
+    "enabled": true,
+    "style": "studio",
+    "density": 0.6,
+    "seed": 7,
+    "keepClear": [
+      { "shape": "rect", "center": [0.0, 0.0], "halfSize": [2.55, 0.45] },
+      { "shape": "rect", "center": [-1.725, 0.0], "halfSize": [0.725, 1.8] },
+      { "shape": "rect", "center": [1.725, 0.0], "halfSize": [0.725, 1.8] },
+      { "shape": "rect", "center": [0.4, -0.7], "halfSize": [0.45, 0.45] }
+    ]
+  },
+  "furniture": { "overrides": [], "added": [] },
+  "materials": []
+}
