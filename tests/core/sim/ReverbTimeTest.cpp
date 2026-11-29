@@ -1,6 +1,6 @@
-// Validates the GPU raytracer against the classical reverberation-time formulas in a shoebox
-// room, per octave band: T60 from the Schroeder decay of each band's energy histogram (direct
-// sound included) against Eyring, +-20 %. Without a Vulkan GPU the tests are skipped.
+// Validates the GPU raytracer and its CPU port against the classical reverberation-time formulas
+// in a shoebox room, per octave band: T60 from the Schroeder decay of each band's energy histogram
+// (direct sound included) against Eyring, +-20 %. Without a Vulkan GPU the GPU tests are skipped.
 
 #include "SimTestScenes.h"
 
@@ -29,11 +29,11 @@ BandAbsorption spreadAround(float mid)
 }
 
 // Traces the shoebox and checks every band's T60 against Eyring, tolerance +-20 %.
-void checkReverbTime(float midAbsorption, float scattering, int bounces)
+void checkReverbTime(Backend backend, float midAbsorption, float scattering, int bounces)
 {
     const BandAbsorption absorption = spreadAround(midAbsorption);
-    VulkanRaytracer raytracer;
-    prepareRaytracer(raytracer, makeShoeboxMesh(kRoom, makeMaterial(absorption, scattering)));
+    const auto raytracer =
+        prepareBackend(backend, makeShoeboxMesh(kRoom, makeMaterial(absorption, scattering)));
 
     TraceRequest request;
     request.emitters.sources = { emitter({ 1.5f, 1.2f, 1.0f }, { 0.0f, 0.0f, 1.0f }) };
@@ -41,7 +41,7 @@ void checkReverbTime(float midAbsorption, float scattering, int bounces)
     request.raysPerSource = kMaxRayCount / 2;
     request.maxBounces = bounces;
     request.maxSeconds = 1.5;
-    const EnergyResponse response = traceOrFail(raytracer, request);
+    const EnergyResponse response = traceOrFail(*raytracer, request);
 
     const DirectPath& direct = response.directAt(0, 0);
     REQUIRE(direct.visible);
@@ -79,15 +79,30 @@ void checkReverbTime(float midAbsorption, float scattering, int bounces)
 
 TEST_CASE("RT60 of a shoebox matches Eyring in all bands, alpha around 0.20", "[sim][gpu][rt60]")
 {
-    checkReverbTime(0.20f, 0.30f, 64);
+    checkReverbTime(Backend::Gpu, 0.20f, 0.30f, 64);
 }
 
 TEST_CASE("RT60 of a shoebox matches Eyring in all bands, alpha around 0.35", "[sim][gpu][rt60]")
 {
-    checkReverbTime(0.35f, 0.30f, 48);
+    checkReverbTime(Backend::Gpu, 0.35f, 0.30f, 48);
 }
 
 TEST_CASE("RT60 of a shoebox matches Eyring in all bands, alpha around 0.50", "[sim][gpu][rt60]")
 {
-    checkReverbTime(0.50f, 0.30f, 32);
+    checkReverbTime(Backend::Gpu, 0.50f, 0.30f, 32);
+}
+
+TEST_CASE("CPU: RT60 of a shoebox matches Eyring in all bands, alpha around 0.20", "[sim][cpu][rt60]")
+{
+    checkReverbTime(Backend::Cpu, 0.20f, 0.30f, 64);
+}
+
+TEST_CASE("CPU: RT60 of a shoebox matches Eyring in all bands, alpha around 0.35", "[sim][cpu][rt60]")
+{
+    checkReverbTime(Backend::Cpu, 0.35f, 0.30f, 48);
+}
+
+TEST_CASE("CPU: RT60 of a shoebox matches Eyring in all bands, alpha around 0.50", "[sim][cpu][rt60]")
+{
+    checkReverbTime(Backend::Cpu, 0.50f, 0.30f, 32);
 }

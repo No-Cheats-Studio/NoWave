@@ -1,4 +1,5 @@
 ﻿#include "ui/BottomControlBar.h"
+#include "PluginProcessor.h"
 #include "parameters/ParameterLayout.h"
 #include "ui/Palette.h"
 
@@ -132,7 +133,8 @@ BottomControlBar::BottomControlBar(juce::AudioProcessorValueTreeState& apvts,
                                    juce::String initialGpu,
                                    std::function<void(const juce::String&)> gpuSelected)
     : onLayoutChanged(std::move(layoutChanged)),
-      onGpuSelected(std::move(gpuSelected))
+      onGpuSelected(std::move(gpuSelected)),
+      processor(apvts.processor)
 {
     configureGroupCaption(sourceGroupLabel, "SOURCE", *this);
     configureGroupCaption(listenerGroupLabel, "LISTENER", *this);
@@ -261,27 +263,40 @@ BottomControlBar::BottomControlBar(juce::AudioProcessorValueTreeState& apvts,
         std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
             apvts, ParamIDs::rayBounces, rayBouncesSlider);
 
-    configureChoice(gpuBox, gpuLabel, "GPU",
-                    "Graphics card used for the physical sound simulation. "
-                    "Automatic picks the fastest available GPU.",
+    configureChoice(gpuBox, gpuLabel, "Device",
+                    "Device used for the physical sound simulation: a graphics card or the CPU. "
+                    "Automatic picks the fastest available GPU and uses the CPU without one.",
                     *this);
+    // Items: "Automatic", every GPU, "CPU" (P06). Duplicate names get a number.
+    const auto devices = RaytracingWorker::listDevices();
+    const DeviceId initialDevice = deviceIdFromSetting(initialGpu.toStdString(), devices);
+    deviceIds.push_back(DeviceId::automatic());
     gpuBox.addItem("Automatic", 1);
     int gpuSelection = 1;
-    int gpuItemId = 2;
-    for (const auto& name : RaytracingWorker::listComputeDevices())
+    juce::StringArray usedNames;
+    for (const auto& device : devices)
     {
-        gpuBox.addItem(juce::String(name), gpuItemId);
-        if (initialGpu == juce::String(name))
-            gpuSelection = gpuItemId;
-        ++gpuItemId;
+        auto name = juce::String::fromUTF8(device.name.c_str());
+        for (int copy = 2; usedNames.contains(name); ++copy)
+            name = juce::String::fromUTF8(device.name.c_str()) + " (" + juce::String(copy) + ")";
+        usedNames.add(name);
+        deviceIds.push_back(device.id);
+        const int itemId = static_cast<int>(deviceIds.size());
+        gpuBox.addItem(name, itemId);
+        if (device.id == initialDevice)
+            gpuSelection = itemId;
     }
     gpuBox.setSelectedId(gpuSelection, juce::dontSendNotification);
     gpuBox.setExplicitFocusOrder(21);
     gpuBox.onChange = [this]
     {
-        if (onGpuSelected)
-            onGpuSelected(gpuBox.getSelectedId() == 1 ? juce::String() : gpuBox.getText());
+        const int index = gpuBox.getSelectedId() - 1;
+        if (onGpuSelected && index >= 0 && index < static_cast<int>(deviceIds.size()))
+            onGpuSelected(juce::String(deviceIds[static_cast<size_t>(index)].str()));
+        updateDeviceStatus();
     };
+    updateDeviceStatus();
+    startTimerHz(2);
 
     initObjectPanel(sourcePanel,
                     apvts,
@@ -729,6 +744,34 @@ void BottomControlBar::resized()
         layoutPaChannel(paListenerRight, paArea.reduced(2, 0));
     }
     layoutObjectPanel(listenerPanel, listenerArea);
+}
+
+void BottomControlBar::timerCallback()
+{
+    updateDeviceStatus();
+}
+
+// Shows the CPU fallback and the active device. Interim until P11 (status display); the editor
+// does not pass a status source yet, so the processor is read directly.
+void BottomControlBar::updateDeviceStatus()
+{
+    const auto* owner = dynamic_cast<const NoWaveAudioProcessor*>(&processor);
+    const bool fallback = owner != nullptr && owner->isDeviceFallbackActive();
+    const auto active = owner != nullptr ? owner->getActiveDeviceName() : juce::String();
+    const auto status = juce::String(fallback ? "1" : "0") + active;
+    if (status == shownDeviceStatus)
+        return;
+    shownDeviceStatus = status;
+    gpuLabel.setText(fallback ? "Device (CPU fallback)" : "Device", juce::dontSendNotification);
+    auto tooltip = juce::String("Device used for the physical sound simulation: a graphics card or "
+                                "the CPU. Automatic picks the fastest available GPU and uses the "
+                                "CPU without one.");
+    if (active.isNotEmpty())
+        tooltip << "\nActive: " << active;
+    if (fallback)
+        tooltip << "\nThe selected GPU is not usable; the CPU computes instead.";
+    gpuBox.setTooltip(tooltip);
+    gpuLabel.setTooltip(tooltip);
 }
 
 void BottomControlBar::updateInputMenuAvailability()

@@ -6,6 +6,7 @@ nowave_add_test(nowave_tests_plugin
     CUSTOM_MAIN
     SOURCES
         main.cpp
+        PluginDeviceTest.cpp
         PluginRoomTest.cpp
         PluginSmokeTest.cpp
     LIBS
@@ -13,3 +14,11 @@ nowave_add_test(nowave_tests_plugin
 )
 target_include_directories(nowave_tests_plugin PRIVATE "$<TARGET_PROPERTY:NoWave,INCLUDE_DIRECTORIES>")
 target_compile_definitions(nowave_tests_plugin PRIVATE "$<TARGET_PROPERTY:NoWave,COMPILE_DEFINITIONS>")
+
+# The plugin with the real Vulkan loader but no drivers (P06): the hidden Catch2 test [.no-vulkan]
+# must reach Ready on the CPU; it fails if started without the variable.
+set(_nowave_plugin_no_vulkan_test "Plugin without Vulkan drivers computes the room on the CPU")
+add_test(NAME "plugin/devices: ${_nowave_plugin_no_vulkan_test} (VK_LOADER_DRIVERS_DISABLE=*)"
+         COMMAND nowave_tests_plugin "${_nowave_plugin_no_vulkan_test}")
+set_tests_properties("plugin/devices: ${_nowave_plugin_no_vulkan_test} (VK_LOADER_DRIVERS_DISABLE=*)"
+                     PROPERTIES ENVIRONMENT "VK_LOADER_DRIVERS_DISABLE=*" LABELS "plugin;devices")

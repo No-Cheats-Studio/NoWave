@@ -51,10 +51,19 @@ public:
     nowave::IRUpdateQueue& getIRQueue() noexcept { return reverbEngine.getIRQueue(); }
     std::shared_ptr<const std::vector<nowave::RaySegment>> getRayPathsSnapshot() const;
 
-    /** Empty name = automatic GPU choice. Persisted in the plugin state. */
-    void setPreferredGpu(const juce::String& deviceName);
+    /**
+     * Raytracing device ("auto", "cpu" or "gpu:<uuid>", see nowave::DeviceId). Persisted in the
+     * plugin state as the id string; a device name stored before P06 is mapped by name.
+     */
+    void setDevice(const nowave::DeviceId& device);
+    nowave::DeviceId getDevice() const;
+    /** String form of setDevice/getDevice for the editor: an id string, a legacy name or "". */
+    void setPreferredGpu(const juce::String& deviceId);
     juce::String getPreferredGpu() const;
-    juce::String getActiveGpuName() const;
+    /** Device the worker currently traces on; empty while none is active. */
+    juce::String getActiveDeviceName() const;
+    /** True while the CPU replaces a GPU that is missing or failed (wanted device is not "cpu"). */
+    bool isDeviceFallbackActive() const noexcept;
     nowave::SimulationStatus getSimulationStatus() const noexcept;
 
     void setRoomMesh(std::shared_ptr<const nowave::RoomMesh> mesh,

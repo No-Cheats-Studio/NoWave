@@ -1,6 +1,9 @@
-// Scenes and helpers shared by the raytracer tests (nowave_tests_sim).
+// Scenes and helpers shared by the raytracer tests (nowave_tests_sim), for the GPU raytracer and
+// its CPU port.
 #pragma once
 
+#include "sim/CpuRaytracer.h"
+#include "sim/RaytraceBackend.h"
 #include "sim/RaytraceParameters.h"
 #include "sim/VulkanRaytracer.h"
 
@@ -8,6 +11,7 @@
 #include <nowave/scene/RoomMesh.h>
 #include <nowave/sim/EmitterLayout.h>
 
+#include "support/Schroeder.h"
 #include "support/Shoebox.h"
 
 #include <catch2/catch_test_macros.hpp>
@@ -15,6 +19,10 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstddef>
+#include <memory>
+#include <span>
+#include <vector>
 
 namespace nowave::test
 {
@@ -92,11 +100,45 @@ inline void prepareRaytracer(VulkanRaytracer& raytracer, const RoomMesh& mesh)
     REQUIRE(sceneSet);
 }
 
-inline EnergyResponse traceOrFail(VulkanRaytracer& raytracer, const TraceRequest& request,
-                                  std::vector<RayTap>* rawTaps = nullptr)
+/** Backend of a test that runs on both raytracers (the CPU port mirrors the shader, P06). */
+enum class Backend
+{
+    Gpu,
+    Cpu
+};
+
+/** Thread count of the CPU raytracer in tests: fixed, so results do not depend on the machine. */
+inline constexpr int kTestCpuThreads = 3;
+
+/** Creates the raytracer with the scene; SKIPs a GPU test without a Vulkan device. */
+inline std::unique_ptr<RaytraceBackend> prepareBackend(Backend backend, const RoomMesh& mesh,
+                                                       int cpuThreads = kTestCpuThreads)
+{
+    std::unique_ptr<RaytraceBackend> raytracer;
+    if (backend == Backend::Cpu)
+    {
+        raytracer = std::make_unique<CpuRaytracer>(cpuThreads);
+    }
+    else
+    {
+        auto gpu = std::make_unique<VulkanRaytracer>();
+        if (!gpu->initialize())
+            SKIP("no Vulkan GPU available (" << gpu->getLastError() << ")");
+        raytracer = std::move(gpu);
+    }
+    std::printf("%s: %s\n", backend == Backend::Cpu ? "CPU" : "GPU", raytracer->info().name.c_str());
+    const bool sceneSet = raytracer->setScene(mesh);
+    INFO("setScene: " << raytracer->getLastError());
+    REQUIRE(sceneSet);
+    return raytracer;
+}
+
+inline EnergyResponse traceOrFail(RaytraceBackend& raytracer, const TraceRequest& request,
+                                  std::vector<RayTap>* rawTaps = nullptr,
+                                  std::vector<RaySegment>* rayPaths = nullptr)
 {
     EnergyResponse response;
-    const bool traced = raytracer.trace(request, response, nullptr, rawTaps);
+    const bool traced = raytracer.trace(request, response, rayPaths, rawTaps);
     INFO("trace: " << raytracer.getLastError());
     REQUIRE(traced);
     return response;
@@ -113,4 +155,27 @@ inline double bandEnergy(const EnergyResponse& response, int source, int receive
 }
 
 inline double toDb(double ratio) { return 10.0 * std::log10(ratio); }
+
+/**
+ * T60 of one path and band from the Schroeder decay (-5 to -25 dB) of the histogram with the
+ * direct sound added in its bin. 0 if the direct sound is not visible or outside the histogram.
+ */
+inline double bandRt60(const EnergyResponse& response, int source, int receiver, int band)
+{
+    const DirectPath& direct = response.directAt(source, receiver);
+    const auto directBin = static_cast<std::size_t>(direct.delaySeconds / response.binSeconds);
+    if (!direct.visible || directBin >= static_cast<std::size_t>(response.numBins))
+        return 0.0;
+    // Amplitude-like sequence whose squares are the bin energies (Schroeder squares them).
+    std::vector<float> amplitude(static_cast<std::size_t>(response.numBins));
+    const float* histogram = response.histogram(source, receiver, band);
+    for (int bin = 0; bin < response.numBins; ++bin)
+    {
+        double energy = histogram[bin];
+        if (static_cast<std::size_t>(bin) == directBin)
+            energy += direct.energy;
+        amplitude[static_cast<std::size_t>(bin)] = static_cast<float>(std::sqrt(energy));
+    }
+    return measureRt60(std::span<const float>(amplitude), 1.0 / response.binSeconds, -5.0, -25.0);
+}
 } // namespace nowave::test

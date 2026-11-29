@@ -2,6 +2,7 @@
 
 #include "sim/ChunkPlan.h"
 #include "sim/GpuLayout.h"
+#include "sim/RaytraceBackend.h"
 #include "sim/RaytraceParameters.h"
 #include "sim/VulkanContext.h"
 
@@ -19,34 +20,32 @@ namespace nowave
  * GPU raytracer (Vulkan compute, shaders/raytracer.comp). trace() splits the rays into chunks
  * whose taps always fit into the tap buffer (ChunkPlan), dispatches them one after another and
  * sums the taps on the CPU into an EnergyResponse with six octave bands for up to
- * kMaxSources x kMaxReceivers paths.
+ * kMaxSources x kMaxReceivers paths. Vulkan is loaded at runtime (volk, see VulkanContext).
  */
-class VulkanRaytracer
+class VulkanRaytracer final : public RaytraceBackend
 {
 public:
     VulkanRaytracer() = default;
-    ~VulkanRaytracer();
+    ~VulkanRaytracer() override;
 
     VulkanRaytracer(const VulkanRaytracer&) = delete;
     VulkanRaytracer& operator=(const VulkanRaytracer&) = delete;
 
-    bool initialize(const std::string& preferredDevice = {});
+    /** wanted: "auto" = best GPU, "gpu:<uuid>" = that GPU (see VulkanContext::initialize). */
+    bool initialize(const DeviceId& wanted = DeviceId::automatic());
     const std::string& getDeviceName() const noexcept { return context.getDeviceName(); }
     bool isAvailable() const noexcept { return context.isValid() && pipeline != VK_NULL_HANDLE; }
-    bool setScene(const RoomMesh& mesh);
+    bool setScene(const RoomMesh& mesh) override;
 
     /**
-     * Traces the request. output is resized to the request (sources, receivers, bins) and filled:
-     * energy = reflected sound per band and bin (the direct sound is not in the histogram),
-     * direct = line-of-sight paths (energy and exact delay; delay d / c also for blocked paths).
-     * rayPaths (optional) receives the recorded segments if request.recordRayPaths is set.
-     * rawTaps (optional, diagnostics and tests) receives every tap in dispatch order.
-     * Returns false with getLastError() on invalid input, Vulkan errors, a tap overflow or an
-     * invalid tap; output is then left empty.
+     * See RaytraceBackend::trace. rawTaps are in dispatch order (chunk by chunk, within a chunk in
+     * the order the GPU wrote them). Additionally fails on a tap overflow.
      */
     bool trace(const TraceRequest& request, EnergyResponse& output,
                std::vector<RaySegment>* rayPaths = nullptr,
-               std::vector<RayTap>* rawTaps = nullptr);
+               std::vector<RayTap>* rawTaps = nullptr) override;
+
+    DeviceInfo info() const override { return context.getDeviceInfo(); }
 
     /** Capacity of the tap buffer per dispatch, in taps (default kDefaultTapCapacity). */
     bool setTapCapacity(int taps);
@@ -61,7 +60,7 @@ public:
     /** Chunk plan of the last successful planning step (diagnostics). */
     const ChunkPlan& getLastChunkPlan() const noexcept { return lastChunkPlan; }
 
-    const std::string& getLastError() const noexcept { return lastError; }
+    const std::string& getLastError() const noexcept override { return lastError; }
 
 private:
     struct Buffer
@@ -77,6 +76,7 @@ private:
     void destroyBuffer(Buffer& buffer) noexcept;
     void updateDescriptors();
     bool validate(const TraceRequest& request);
+    const VolkDeviceTable& vk() const noexcept { return context.vkd(); }
     bool dispatch(uint32_t workCount);
     bool collectTaps(EnergyResponse& output, std::vector<double>& energy,
                      std::vector<RayTap>* rawTaps);

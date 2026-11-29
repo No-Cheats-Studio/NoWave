@@ -7,7 +7,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <glm/geometric.hpp>
 
 namespace nowave
 {
@@ -15,67 +14,13 @@ namespace
 {
 constexpr uint32_t kDescriptorCount = 8;
 constexpr uint32_t kWorkgroupSize = 64; // local_size_x of raytracer.comp
-constexpr int kMaxTraceRays = 1 << 20;  // rays per source accepted by trace()
-constexpr int kMaxTraceBounces = 1024;
-constexpr int kMaxTraceBins = 10'000'000;
-
-void setVector(float (&destination)[4], const glm::vec3& value) noexcept
-{
-    destination[0] = value.x;
-    destination[1] = value.y;
-    destination[2] = value.z;
-    destination[3] = 0.0f;
-}
-
-bool isFinite(const glm::vec3& value) noexcept
-{
-    return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
-}
-
-glm::vec3 axisOf(const Emitter& emitter) noexcept
-{
-    const float length = glm::length(emitter.direction);
-    return length > 1.0e-6f ? emitter.direction / length : glm::vec3(0.0f, 0.0f, -1.0f);
-}
-
-RaytraceParameters makeParameters(const TraceRequest& request, int numBins, int tapCapacity)
-{
-    RaytraceParameters parameters {};
-    const auto& sources = request.emitters.sources;
-    const auto& receivers = request.emitters.receivers;
-    for (size_t i = 0; i < sources.size(); ++i)
-    {
-        setVector(parameters.sourcePositions[i], sources[i].position);
-        setVector(parameters.sourceDirections[i], axisOf(sources[i]));
-        parameters.sourcePatterns[i] = static_cast<int32_t>(sources[i].pattern);
-    }
-    for (size_t i = 0; i < receivers.size(); ++i)
-    {
-        setVector(parameters.receiverPositions[i], receivers[i].position);
-        setVector(parameters.receiverDirections[i], axisOf(receivers[i]));
-        parameters.receiverPatterns[i] = static_cast<int32_t>(receivers[i].pattern);
-    }
-    parameters.configuration[0] = static_cast<int32_t>(sources.size());
-    parameters.configuration[1] = static_cast<int32_t>(receivers.size());
-    parameters.configuration[2] = request.raysPerSource;
-    parameters.configuration[3] = request.maxBounces;
-    parameters.work[0] = 0;
-    parameters.work[1] = 0;
-    parameters.work[2] = tapCapacity;
-    parameters.work[3] = numBins;
-    parameters.physics[0] = request.receiverRadius;
-    parameters.physics[1] = request.speedOfSound;
-    parameters.physics[2] = static_cast<float>(request.binSeconds);
-    parameters.physics[3] = request.recordRayPaths ? 1.0f : 0.0f;
-    return parameters;
-}
 } // namespace
 
 VulkanRaytracer::~VulkanRaytracer()
 {
     if (context.getDevice() != VK_NULL_HANDLE)
     {
-        vkDeviceWaitIdle(context.getDevice());
+        vk().vkDeviceWaitIdle(context.getDevice());
         destroyBuffer(rayPathCounterBuffer);
         destroyBuffer(rayPathBuffer);
         destroyBuffer(counterBuffer);
@@ -85,22 +30,22 @@ VulkanRaytracer::~VulkanRaytracer()
         destroyBuffer(triangleBuffer);
         destroyBuffer(nodeBuffer);
         if (pipeline != VK_NULL_HANDLE)
-            vkDestroyPipeline(context.getDevice(), pipeline, nullptr);
+            vk().vkDestroyPipeline(context.getDevice(), pipeline, nullptr);
         if (pipelineLayout != VK_NULL_HANDLE)
-            vkDestroyPipelineLayout(context.getDevice(), pipelineLayout, nullptr);
+            vk().vkDestroyPipelineLayout(context.getDevice(), pipelineLayout, nullptr);
         if (descriptorPool != VK_NULL_HANDLE)
-            vkDestroyDescriptorPool(context.getDevice(), descriptorPool, nullptr);
+            vk().vkDestroyDescriptorPool(context.getDevice(), descriptorPool, nullptr);
         if (descriptorSetLayout != VK_NULL_HANDLE)
-            vkDestroyDescriptorSetLayout(context.getDevice(), descriptorSetLayout, nullptr);
+            vk().vkDestroyDescriptorSetLayout(context.getDevice(), descriptorSetLayout, nullptr);
     }
 }
 
-bool VulkanRaytracer::initialize(const std::string& preferredDevice)
+bool VulkanRaytracer::initialize(const DeviceId& wanted)
 {
     if (isAvailable())
         return true;
 
-    if (!context.initialize(preferredDevice))
+    if (!context.initialize(wanted))
     {
         lastError = context.getLastError();
         return false;
@@ -138,7 +83,7 @@ bool VulkanRaytracer::setTapCapacity(int taps)
     if (!createBuffer(static_cast<VkDeviceSize>(taps) * sizeof(RayTap),
                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, replacement))
         return false;
-    vkDeviceWaitIdle(context.getDevice());
+    vk().vkDeviceWaitIdle(context.getDevice());
     destroyBuffer(tapBuffer);
     tapBuffer = replacement;
     tapCapacity = taps;
@@ -163,7 +108,7 @@ bool VulkanRaytracer::createPipeline()
     };
     setLayoutInfo.bindingCount = kDescriptorCount;
     setLayoutInfo.pBindings = bindings;
-    if (vkCreateDescriptorSetLayout(context.getDevice(), &setLayoutInfo, nullptr,
+    if (vk().vkCreateDescriptorSetLayout(context.getDevice(), &setLayoutInfo, nullptr,
                                     &descriptorSetLayout) != VK_SUCCESS)
     {
         lastError = "Failed to create Vulkan descriptor set layout.";
@@ -173,7 +118,7 @@ bool VulkanRaytracer::createPipeline()
     VkPipelineLayoutCreateInfo layoutInfo { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     layoutInfo.setLayoutCount = 1;
     layoutInfo.pSetLayouts = &descriptorSetLayout;
-    if (vkCreatePipelineLayout(context.getDevice(), &layoutInfo, nullptr,
+    if (vk().vkCreatePipelineLayout(context.getDevice(), &layoutInfo, nullptr,
                                &pipelineLayout) != VK_SUCCESS)
     {
         lastError = "Failed to create Vulkan compute pipeline layout.";
@@ -184,7 +129,7 @@ bool VulkanRaytracer::createPipeline()
     shaderInfo.codeSize = shaders::kRaytracerSPVSizeBytes;
     shaderInfo.pCode = reinterpret_cast<const uint32_t*>(shaders::kRaytracerSPV);
     VkShaderModule shaderModule = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(context.getDevice(), &shaderInfo, nullptr, &shaderModule) != VK_SUCCESS)
+    if (vk().vkCreateShaderModule(context.getDevice(), &shaderInfo, nullptr, &shaderModule) != VK_SUCCESS)
     {
         lastError = "Failed to create Vulkan raytracing shader module.";
         return false;
@@ -200,9 +145,9 @@ bool VulkanRaytracer::createPipeline()
     VkComputePipelineCreateInfo pipelineInfo { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     pipelineInfo.stage = stageInfo;
     pipelineInfo.layout = pipelineLayout;
-    const VkResult pipelineResult = vkCreateComputePipelines(
+    const VkResult pipelineResult = vk().vkCreateComputePipelines(
         context.getDevice(), VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline);
-    vkDestroyShaderModule(context.getDevice(), shaderModule, nullptr);
+    vk().vkDestroyShaderModule(context.getDevice(), shaderModule, nullptr);
     if (pipelineResult != VK_SUCCESS)
     {
         lastError = "Failed to create Vulkan raytracing compute pipeline.";
@@ -216,7 +161,7 @@ bool VulkanRaytracer::createPipeline()
     poolInfo.maxSets = 1;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
-    if (vkCreateDescriptorPool(context.getDevice(), &poolInfo, nullptr,
+    if (vk().vkCreateDescriptorPool(context.getDevice(), &poolInfo, nullptr,
                                &descriptorPool) != VK_SUCCESS)
     {
         lastError = "Failed to create Vulkan descriptor pool.";
@@ -227,7 +172,7 @@ bool VulkanRaytracer::createPipeline()
     allocInfo.descriptorPool = descriptorPool;
     allocInfo.descriptorSetCount = 1;
     allocInfo.pSetLayouts = &descriptorSetLayout;
-    if (vkAllocateDescriptorSets(context.getDevice(), &allocInfo, &descriptorSet) != VK_SUCCESS)
+    if (vk().vkAllocateDescriptorSets(context.getDevice(), &allocInfo, &descriptorSet) != VK_SUCCESS)
     {
         lastError = "Failed to allocate Vulkan descriptor set.";
         return false;
@@ -243,14 +188,14 @@ bool VulkanRaytracer::createBuffer(VkDeviceSize size,
     bufferInfo.size = size;
     bufferInfo.usage = usage;
     bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(context.getDevice(), &bufferInfo, nullptr, &buffer.handle) != VK_SUCCESS)
+    if (vk().vkCreateBuffer(context.getDevice(), &bufferInfo, nullptr, &buffer.handle) != VK_SUCCESS)
     {
         lastError = "Failed to create Vulkan storage buffer.";
         return false;
     }
 
     VkMemoryRequirements requirements {};
-    vkGetBufferMemoryRequirements(context.getDevice(), buffer.handle, &requirements);
+    vk().vkGetBufferMemoryRequirements(context.getDevice(), buffer.handle, &requirements);
     const uint32_t memoryType = context.findMemoryType(
         requirements.memoryTypeBits,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -264,13 +209,13 @@ bool VulkanRaytracer::createBuffer(VkDeviceSize size,
     VkMemoryAllocateInfo allocInfo { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     allocInfo.allocationSize = requirements.size;
     allocInfo.memoryTypeIndex = memoryType;
-    if (vkAllocateMemory(context.getDevice(), &allocInfo, nullptr, &buffer.memory) != VK_SUCCESS)
+    if (vk().vkAllocateMemory(context.getDevice(), &allocInfo, nullptr, &buffer.memory) != VK_SUCCESS)
     {
         lastError = "Failed to allocate Vulkan buffer memory.";
         destroyBuffer(buffer);
         return false;
     }
-    if (vkBindBufferMemory(context.getDevice(), buffer.handle, buffer.memory, 0) != VK_SUCCESS)
+    if (vk().vkBindBufferMemory(context.getDevice(), buffer.handle, buffer.memory, 0) != VK_SUCCESS)
     {
         lastError = "Failed to bind Vulkan buffer memory.";
         destroyBuffer(buffer);
@@ -292,13 +237,13 @@ bool VulkanRaytracer::writeBuffer(const Buffer& buffer,
     }
 
     void* mapped = nullptr;
-    if (vkMapMemory(context.getDevice(), buffer.memory, 0, size, 0, &mapped) != VK_SUCCESS)
+    if (vk().vkMapMemory(context.getDevice(), buffer.memory, 0, size, 0, &mapped) != VK_SUCCESS)
     {
         lastError = "Failed to map Vulkan buffer memory for upload.";
         return false;
     }
     std::memcpy(mapped, data, static_cast<size_t>(size));
-    vkUnmapMemory(context.getDevice(), buffer.memory);
+    vk().vkUnmapMemory(context.getDevice(), buffer.memory);
     return true;
 }
 
@@ -307,9 +252,9 @@ void VulkanRaytracer::destroyBuffer(Buffer& buffer) noexcept
     if (context.getDevice() != VK_NULL_HANDLE)
     {
         if (buffer.handle != VK_NULL_HANDLE)
-            vkDestroyBuffer(context.getDevice(), buffer.handle, nullptr);
+            vk().vkDestroyBuffer(context.getDevice(), buffer.handle, nullptr);
         if (buffer.memory != VK_NULL_HANDLE)
-            vkFreeMemory(context.getDevice(), buffer.memory, nullptr);
+            vk().vkFreeMemory(context.getDevice(), buffer.memory, nullptr);
     }
     buffer = {};
 }
@@ -334,7 +279,7 @@ void VulkanRaytracer::updateDescriptors()
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[i].pBufferInfo = &bufferInfos[i];
     }
-    vkUpdateDescriptorSets(context.getDevice(), kDescriptorCount, writes, 0, nullptr);
+    vk().vkUpdateDescriptorSets(context.getDevice(), kDescriptorCount, writes, 0, nullptr);
 }
 
 bool VulkanRaytracer::setScene(const RoomMesh& mesh)
@@ -347,7 +292,7 @@ bool VulkanRaytracer::setScene(const RoomMesh& mesh)
     }
 
     VkPhysicalDeviceProperties properties {};
-    vkGetPhysicalDeviceProperties(context.getPhysDevice(), &properties);
+    context.vki().vkGetPhysicalDeviceProperties(context.getPhysDevice(), &properties);
     const VkDeviceSize maxRange = properties.limits.maxStorageBufferRange;
     const VkDeviceSize nodeBytes = static_cast<VkDeviceSize>(build.nodes.size()) * sizeof(GPUBVHNode);
     const VkDeviceSize triangleBytes =
@@ -381,7 +326,7 @@ bool VulkanRaytracer::setScene(const RoomMesh& mesh)
         return false;
     }
 
-    vkDeviceWaitIdle(context.getDevice());
+    vk().vkDeviceWaitIdle(context.getDevice());
     destroyBuffer(nodeBuffer);
     destroyBuffer(triangleBuffer);
     destroyBuffer(materialBuffer);
@@ -394,46 +339,12 @@ bool VulkanRaytracer::setScene(const RoomMesh& mesh)
 
 bool VulkanRaytracer::validate(const TraceRequest& request)
 {
-    const auto& sources = request.emitters.sources;
-    const auto& receivers = request.emitters.receivers;
-    const int bins = binCount(request);
     if (!isAvailable() || nodeBuffer.handle == VK_NULL_HANDLE)
     {
         lastError = "Raytracer is not initialized with a valid scene.";
         return false;
     }
-    if (sources.empty() || sources.size() > static_cast<size_t>(kMaxSources) ||
-        receivers.empty() || receivers.size() > static_cast<size_t>(kMaxReceivers))
-    {
-        lastError = "Trace needs 1.." + std::to_string(kMaxSources) + " sources and 1.."
-                    + std::to_string(kMaxReceivers) + " receivers (got "
-                    + std::to_string(sources.size()) + " x " + std::to_string(receivers.size())
-                    + ").";
-        return false;
-    }
-    if (request.raysPerSource < 1 || request.raysPerSource > kMaxTraceRays ||
-        request.maxBounces < 0 || request.maxBounces > kMaxTraceBounces)
-    {
-        lastError = "Invalid ray settings (" + std::to_string(request.raysPerSource) + " rays, "
-                    + std::to_string(request.maxBounces) + " bounces).";
-        return false;
-    }
-    if (bins <= 0 || bins > kMaxTraceBins || !(request.receiverRadius > 0.0f) ||
-        !(request.speedOfSound > 0.0f))
-    {
-        lastError = "Invalid histogram or physics settings.";
-        return false;
-    }
-    for (const auto* list : { &sources, &receivers })
-        for (const auto& emitter : *list)
-            if (!isFinite(emitter.position) || !isFinite(emitter.direction) ||
-                static_cast<int>(emitter.pattern) < 0 ||
-                emitter.pattern > MicrophonePattern::FigureEight)
-            {
-                lastError = "Emitter with an invalid position, direction or pattern.";
-                return false;
-            }
-    return true;
+    return validateTraceRequest(request, lastError);
 }
 
 bool VulkanRaytracer::dispatch(uint32_t workCount)
@@ -443,7 +354,7 @@ bool VulkanRaytracer::dispatch(uint32_t workCount)
     allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     allocInfo.commandBufferCount = 1;
     VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(context.getDevice(), &allocInfo, &commandBuffer) != VK_SUCCESS)
+    if (vk().vkAllocateCommandBuffers(context.getDevice(), &allocInfo, &commandBuffer) != VK_SUCCESS)
     {
         lastError = "Failed to allocate Vulkan command buffer.";
         return false;
@@ -451,24 +362,24 @@ bool VulkanRaytracer::dispatch(uint32_t workCount)
 
     VkCommandBufferBeginInfo beginInfo { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    bool success = vkBeginCommandBuffer(commandBuffer, &beginInfo) == VK_SUCCESS;
+    bool success = vk().vkBeginCommandBuffer(commandBuffer, &beginInfo) == VK_SUCCESS;
     if (success)
     {
-        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+        vk().vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vk().vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
-        vkCmdDispatch(commandBuffer, (workCount + kWorkgroupSize - 1) / kWorkgroupSize, 1, 1);
-        success = vkEndCommandBuffer(commandBuffer) == VK_SUCCESS;
+        vk().vkCmdDispatch(commandBuffer, (workCount + kWorkgroupSize - 1) / kWorkgroupSize, 1, 1);
+        success = vk().vkEndCommandBuffer(commandBuffer) == VK_SUCCESS;
     }
     if (success)
     {
         VkSubmitInfo submitInfo { VK_STRUCTURE_TYPE_SUBMIT_INFO };
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &commandBuffer;
-        success = vkQueueSubmit(context.getComputeQueue(), 1, &submitInfo, VK_NULL_HANDLE) == VK_SUCCESS &&
-                  vkQueueWaitIdle(context.getComputeQueue()) == VK_SUCCESS;
+        success = vk().vkQueueSubmit(context.getComputeQueue(), 1, &submitInfo, VK_NULL_HANDLE) == VK_SUCCESS &&
+                  vk().vkQueueWaitIdle(context.getComputeQueue()) == VK_SUCCESS;
     }
-    vkFreeCommandBuffers(context.getDevice(), context.getCommandPool(), 1, &commandBuffer);
+    vk().vkFreeCommandBuffers(context.getDevice(), context.getCommandPool(), 1, &commandBuffer);
     if (!success)
         lastError = "Vulkan raytracing command submission failed.";
     return success;
@@ -481,14 +392,14 @@ bool VulkanRaytracer::collectTaps(EnergyResponse& output, std::vector<double>& e
                                   std::vector<RayTap>* rawTaps)
 {
     uint32_t* counter = nullptr;
-    if (vkMapMemory(context.getDevice(), counterBuffer.memory, 0, sizeof(uint32_t), 0,
+    if (vk().vkMapMemory(context.getDevice(), counterBuffer.memory, 0, sizeof(uint32_t), 0,
                     reinterpret_cast<void**>(&counter)) != VK_SUCCESS)
     {
         lastError = "Failed to map Vulkan tap counter.";
         return false;
     }
     const uint32_t count = *counter;
-    vkUnmapMemory(context.getDevice(), counterBuffer.memory);
+    vk().vkUnmapMemory(context.getDevice(), counterBuffer.memory);
     if (count > static_cast<uint32_t>(tapCapacity))
     {
         lastError = "Tap buffer overflow: a chunk produced " + std::to_string(count)
@@ -500,72 +411,44 @@ bool VulkanRaytracer::collectTaps(EnergyResponse& output, std::vector<double>& e
 
     RayTap* taps = nullptr;
     const VkDeviceSize tapBytes = static_cast<VkDeviceSize>(count) * sizeof(RayTap);
-    if (vkMapMemory(context.getDevice(), tapBuffer.memory, 0, tapBytes, 0,
+    if (vk().vkMapMemory(context.getDevice(), tapBuffer.memory, 0, tapBytes, 0,
                     reinterpret_cast<void**>(&taps)) != VK_SUCCESS)
     {
         lastError = "Failed to map Vulkan ray tap buffer.";
         return false;
     }
 
-    bool valid = true;
-    for (uint32_t i = 0; i < count && valid; ++i)
-    {
-        const RayTap& tap = taps[i];
-        valid = tap.source >= 0 && tap.source < output.numSources && tap.receiver >= 0 &&
-                tap.receiver < output.numReceivers && tap.kind >= 0 &&
-                tap.kind <= static_cast<int32_t>(RayTapKind::Diffuse) &&
-                std::isfinite(tap.timeSeconds);
-        for (int band = 0; band < kBandCount && valid; ++band)
-            valid = std::isfinite(tap.energy[band]) && tap.energy[band] >= 0.0f;
-        if (!valid)
-            break;
-
-        if (tap.kind == static_cast<int32_t>(RayTapKind::Direct))
-        {
-            DirectPath& direct = output.directAt(tap.source, tap.receiver);
-            direct.visible = true;
-            direct.energy = tap.energy[0];
-            direct.delaySeconds = tap.timeSeconds;
-            continue;
-        }
-        valid = tap.bin >= 0 && tap.bin < output.numBins;
-        if (!valid)
-            break;
-        for (int band = 0; band < kBandCount; ++band)
-            energy[output.energyIndex(tap.source, tap.receiver, band, tap.bin)] += tap.energy[band];
-    }
+    const bool valid = accumulateTaps(taps, count, output, energy, lastError);
     if (valid && rawTaps != nullptr)
         rawTaps->insert(rawTaps->end(), taps, taps + count);
-    vkUnmapMemory(context.getDevice(), tapBuffer.memory);
-    if (!valid)
-        lastError = "The raytracer produced an invalid tap (index, time or energy out of range).";
+    vk().vkUnmapMemory(context.getDevice(), tapBuffer.memory);
     return valid;
 }
 
 bool VulkanRaytracer::collectRayPaths(std::vector<RaySegment>& rayPaths)
 {
     uint32_t* counter = nullptr;
-    if (vkMapMemory(context.getDevice(), rayPathCounterBuffer.memory, 0, sizeof(uint32_t), 0,
+    if (vk().vkMapMemory(context.getDevice(), rayPathCounterBuffer.memory, 0, sizeof(uint32_t), 0,
                     reinterpret_cast<void**>(&counter)) != VK_SUCCESS)
     {
         lastError = "Failed to map Vulkan ray path counter.";
         return false;
     }
     const uint32_t count = std::min(*counter, static_cast<uint32_t>(kMaxRaySegments));
-    vkUnmapMemory(context.getDevice(), rayPathCounterBuffer.memory);
+    vk().vkUnmapMemory(context.getDevice(), rayPathCounterBuffer.memory);
     if (count == 0)
         return true;
 
     RaySegment* paths = nullptr;
     const VkDeviceSize bytes = static_cast<VkDeviceSize>(count) * sizeof(RaySegment);
-    if (vkMapMemory(context.getDevice(), rayPathBuffer.memory, 0, bytes, 0,
+    if (vk().vkMapMemory(context.getDevice(), rayPathBuffer.memory, 0, bytes, 0,
                     reinterpret_cast<void**>(&paths)) != VK_SUCCESS)
     {
         lastError = "Failed to map Vulkan ray path buffer.";
         return false;
     }
     rayPaths.assign(paths, paths + count);
-    vkUnmapMemory(context.getDevice(), rayPathBuffer.memory);
+    vk().vkUnmapMemory(context.getDevice(), rayPathBuffer.memory);
     return true;
 }
 
@@ -586,7 +469,7 @@ bool VulkanRaytracer::trace(const TraceRequest& request, EnergyResponse& output,
     const std::int64_t totalWork = static_cast<std::int64_t>(request.raysPerSource) * numSources;
 
     VkPhysicalDeviceProperties properties {};
-    vkGetPhysicalDeviceProperties(context.getPhysDevice(), &properties);
+    context.vki().vkGetPhysicalDeviceProperties(context.getPhysDevice(), &properties);
     const std::int64_t maxRaysPerDispatch =
         static_cast<std::int64_t>(properties.limits.maxComputeWorkGroupCount[0]) * kWorkgroupSize;
     ChunkPlan plan;
@@ -602,21 +485,10 @@ bool VulkanRaytracer::trace(const TraceRequest& request, EnergyResponse& output,
     lastChunkPlan = plan;
 
     EnergyResponse result;
-    result.binSeconds = request.binSeconds;
-    result.rays = request.raysPerSource;
-    result.bounces = request.maxBounces;
-    result.resize(numSources, numReceivers, numBins);
-    for (int source = 0; source < numSources; ++source)
-        for (int receiver = 0; receiver < numReceivers; ++receiver)
-        {
-            const float distance =
-                glm::distance(request.emitters.sources[static_cast<size_t>(source)].position,
-                              request.emitters.receivers[static_cast<size_t>(receiver)].position);
-            result.directAt(source, receiver).delaySeconds = distance / request.speedOfSound;
-        }
+    prepareEnergyResponse(request, numBins, result);
     std::vector<double> energy(result.energy.size(), 0.0);
 
-    RaytraceParameters parameters = makeParameters(request, numBins, tapCapacity);
+    RaytraceParameters parameters = makeRaytraceParameters(request, numBins, tapCapacity);
     const uint32_t zero = 0;
     if (!writeBuffer(rayPathCounterBuffer, &zero, sizeof(zero)))
         return false;

@@ -13,6 +13,7 @@ TEST_CASE("Plugin processes 200 blocks of stereo noise with finite output", "[pl
     constexpr int kBlocks = 200;
 
     NoWaveAudioProcessor processor;
+    processor.setDevice(nowave::DeviceId::cpu()); // plugin tests force the CPU (phase-1 A13, P06)
     processor.setRateAndBufferSizeDetails(kSampleRate, kBlockSize);
     processor.prepareToPlay(kSampleRate, kBlockSize);
     REQUIRE(processor.getTotalNumInputChannels() == 2);

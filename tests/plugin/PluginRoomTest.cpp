@@ -1,5 +1,6 @@
-// The plugin with a room, end to end: the raytracing worker (core) traces on the GPU, hands the IR
-// to the plugin's IR sink (IRUpdateQueue) and the audio path convolves with it. Skips without GPU.
+// The plugin with a room, end to end: the raytracing worker (core) traces on the CPU (plugin tests
+// force "cpu" from P06 on) or on the GPU, hands the IR to the plugin's IR sink (IRUpdateQueue) and
+// the audio path convolves with it. The GPU variant skips without a GPU.
 
 #include "PluginProcessor.h"
 
@@ -46,13 +47,11 @@ double tailRatioAfterImpulse(NoWaveAudioProcessor& processor)
 }
 } // namespace
 
-TEST_CASE("Plugin with a room preset convolves with the GPU impulse response", "[plugin][gpu]")
+static void checkRoomConvolution(const nowave::DeviceId& device)
 {
     using namespace std::chrono_literals;
-    if (nowave::RaytracingWorker::listComputeDevices().empty())
-        SKIP("no Vulkan GPU available");
-
     NoWaveAudioProcessor processor;
+    processor.setDevice(device);
     processor.setRoomMesh(nowave::RoomPresets::createMesh(nowave::RoomPresetId::Studio),
                           "preset", "studio");
     processor.setRateAndBufferSizeDetails(kSampleRate, kBlockSize);
@@ -64,8 +63,9 @@ TEST_CASE("Plugin with a room preset convolves with the GPU impulse response", "
            processor.getSimulationStatus() != nowave::SimulationStatus::Failed &&
            std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(10ms);
-    INFO("GPU: " << processor.getActiveGpuName());
+    INFO("device: " << processor.getActiveDeviceName());
     REQUIRE(processor.getSimulationStatus() == nowave::SimulationStatus::Ready);
+    CHECK_FALSE(processor.isDeviceFallbackActive());
 
     // The audio thread takes the IR over on the next block; JUCE loads the convolution kernels on
     // a background thread and then crossfades. Feed silence until the reverb tail appears.
@@ -87,4 +87,17 @@ TEST_CASE("Plugin with a room preset convolves with the GPU impulse response", "
     // Dry only (no IR) the tail is silent; with the room's IR it carries reverb energy.
     INFO("tail energy / impulse energy = " << ratio);
     REQUIRE(ratio >= 1.0e-4);
+}
+
+TEST_CASE("Plugin with a room preset convolves with the CPU impulse response", "[plugin]")
+{
+    checkRoomConvolution(nowave::DeviceId::cpu());
+}
+
+TEST_CASE("Plugin with a room preset convolves with the GPU impulse response", "[plugin][gpu]")
+{
+    const auto devices = nowave::RaytracingWorker::listDevices();
+    if (devices.empty() || !devices.front().id.isGpu())
+        SKIP("no Vulkan GPU available");
+    checkRoomConvolution(devices.front().id);
 }

@@ -16,10 +16,12 @@ target_include_directories(nowave_headers
 target_compile_features(nowave_headers INTERFACE cxx_std_20)
 
 # Private module headers ("scene/...", "sim/..."): only for module sources and white-box tests,
-# never for the plugin, the C API or the plugin adapter. The sim headers include <vulkan/vulkan.h>.
+# never for the plugin, the C API or the plugin adapter. The sim headers include <volk.h>: Vulkan
+# is loaded at runtime (volk), so only the Vulkan headers are used and nothing links vulkan-1.
 add_library(nowave_core_internal INTERFACE)
 target_include_directories(nowave_core_internal INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(nowave_core_internal INTERFACE Vulkan::Vulkan)
+target_compile_definitions(nowave_core_internal INTERFACE VK_NO_PROTOTYPES)
+target_link_libraries(nowave_core_internal INTERFACE Vulkan::Headers volk::volk)
 
 add_library(nowave_core INTERFACE)
 add_library(NoWave::core ALIAS nowave_core)

@@ -2,19 +2,26 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <nowave/sim/Devices.h>
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace nowave
 {
-class BottomControlBar final : public juce::Component
+class BottomControlBar final : public juce::Component,
+                               private juce::Timer
 {
 public:
+    /**
+     * initialGpu: stored device id ("auto", "cpu", "gpu:<uuid>") or a legacy device name.
+     * onGpuSelected receives the id string of the chosen device.
+     */
     explicit BottomControlBar(juce::AudioProcessorValueTreeState& apvts,
                               std::function<void()> onLayoutChanged,
                               juce::String initialGpu,
                               std::function<void(const juce::String&)> onGpuSelected);
-    ~BottomControlBar() override = default;
+    ~BottomControlBar() override { stopTimer(); }
 
     void paint(juce::Graphics& g) override;
     void resized() override;
@@ -65,6 +72,8 @@ private:
                          int focusBase);
 
     void layoutObjectPanel(ObjectPanel& panel, juce::Rectangle<int> bounds);
+    void timerCallback() override;
+    void updateDeviceStatus();
     void updateInputMenuAvailability();
     void updatePaPanelsAvailability();
 
@@ -126,7 +135,10 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> soundViewArrivalAtt;
     juce::Label gpuLabel;
     juce::ComboBox gpuBox;
+    std::vector<DeviceId> deviceIds; // per gpuBox item, index = item id - 1 ("Automatic" first)
     std::function<void(const juce::String&)> onGpuSelected;
+    juce::AudioProcessor& processor;
+    juce::String shownDeviceStatus;
     juce::Slider rayDensitySlider, rayBouncesSlider;
     juce::Label rayDensityLabel, rayBouncesLabel;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> outputTypeAtt;

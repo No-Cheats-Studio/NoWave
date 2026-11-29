@@ -157,29 +157,54 @@ void NoWaveAudioProcessor::setStateInformation(const void* data, int sizeInBytes
         if (xml->hasTagName(apvts.state.getType()))
         {
             apvts.replaceState(juce::ValueTree::fromXml(*xml));
-            if (raytracingWorker != nullptr)
-                raytracingWorker->setPreferredGpu(getPreferredGpu().toStdString());
+            // Stores the id again, so a legacy device name becomes a DeviceId.
+            setDevice(getDevice());
             restoreRoomFromState();
         }
     }
 }
 
-void NoWaveAudioProcessor::setPreferredGpu(const juce::String& deviceName)
+void NoWaveAudioProcessor::setDevice(const nowave::DeviceId& device)
 {
-    apvts.state.setProperty(nowave::StateProps::gpuDevice, deviceName, nullptr);
+    apvts.state.setProperty(nowave::StateProps::gpuDevice, juce::String(device.str()), nullptr);
     if (raytracingWorker != nullptr)
-        raytracingWorker->setPreferredGpu(deviceName.toStdString());
+        raytracingWorker->setDevice(device);
+}
+
+nowave::DeviceId NoWaveAudioProcessor::getDevice() const
+{
+    const auto stored = apvts.state.getProperty(nowave::StateProps::gpuDevice).toString().toStdString();
+    if (stored.empty() || nowave::DeviceId::parse(stored))
+        return nowave::deviceIdFromSetting(stored, {});
+    // Legacy state (before P06) stored the GPU name: mapped by name, otherwise automatic.
+    return nowave::deviceIdFromSetting(stored, nowave::RaytracingWorker::listDevices());
+}
+
+void NoWaveAudioProcessor::setPreferredGpu(const juce::String& deviceId)
+{
+    const auto text = deviceId.toStdString();
+    if (text.empty() || nowave::DeviceId::parse(text))
+        setDevice(nowave::deviceIdFromSetting(text, {}));
+    else
+        setDevice(nowave::deviceIdFromSetting(text, nowave::RaytracingWorker::listDevices()));
 }
 
 juce::String NoWaveAudioProcessor::getPreferredGpu() const
 {
-    return apvts.state.getProperty(nowave::StateProps::gpuDevice).toString();
+    return juce::String(getDevice().str());
 }
 
-juce::String NoWaveAudioProcessor::getActiveGpuName() const
+juce::String NoWaveAudioProcessor::getActiveDeviceName() const
 {
-    return raytracingWorker != nullptr ? juce::String(raytracingWorker->getActiveGpuName())
-                                       : juce::String();
+    if (raytracingWorker == nullptr)
+        return {};
+    const auto active = raytracingWorker->getActiveDevice();
+    return active ? juce::String::fromUTF8(active->name.c_str()) : juce::String();
+}
+
+bool NoWaveAudioProcessor::isDeviceFallbackActive() const noexcept
+{
+    return raytracingWorker != nullptr && raytracingWorker->isFallbackActive();
 }
 
 nowave::SimulationStatus NoWaveAudioProcessor::getSimulationStatus() const noexcept

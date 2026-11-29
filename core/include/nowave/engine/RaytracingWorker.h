@@ -4,6 +4,7 @@
 #include <nowave/ImpulseResponseSet.h>
 #include <nowave/engine/SimulationSetup.h>
 #include <nowave/scene/RoomMesh.h>
+#include <nowave/sim/Devices.h>
 #include <nowave/sim/RaySegment.h>
 #include <nowave/types.h>
 
@@ -21,15 +22,21 @@
 
 namespace nowave
 {
-class VulkanRaytracer;
+class RaytraceBackend;
 
 /**
  * Runs in a dedicated background thread. Polls the simulation setup and the room every 40 ms and
- * triggers a GPU raytrace pass whenever they change significantly (1 cm, 1 degree, or any change
+ * triggers a raytrace pass whenever they change significantly (1 cm, 1 degree, or any change
  * of type, pattern, ray setting or room). Each pass: emitter layout from the plugin types,
  * raytrace into a six-band EnergyResponse, IR length (-60 dB, at most kMaxIrSeconds and
  * kIrMemoryBudgetBytes), synthesis of one broadband IR per path and normalisation per receiver
  * (decision E1). The resulting ImpulseResponseSet goes to the IR sink.
+ *
+ * Device: setDevice() chooses "auto" (default), "cpu" or a GPU ("gpu:<uuid>", see listDevices());
+ * a change takes effect on the next pass. A wanted GPU that is not present is replaced by the
+ * automatic choice. Without a usable GPU, or if the GPU fails while tracing (the pass is then
+ * repeated once), the worker falls back to the CPU raytracer (logged; isFallbackActive()).
+ * stop() cancels a running CPU trace between blocks.
  *
  * All callbacks (setup provider, IR sink, mesh provider, log) are called on the worker thread.
  * The worker is independent of any plugin framework; the plugin connects it to its parameters
@@ -66,19 +73,28 @@ public:
     void start(double sampleRate);
     void stop();
 
-    /** Names of all Vulkan devices with a compute queue. */
-    static std::vector<std::string> listComputeDevices();
+    /** All compute devices (GPUs, then the CPU), see nowave::listDevices(). */
+    static std::vector<DeviceInfo> listDevices();
 
-    /** Empty = automatic. Takes effect immediately by re-initialising the GPU context. */
-    void setPreferredGpu(const std::string& deviceName);
-    std::string getActiveGpuName() const;
+    /** Wanted device ("auto" by default). Takes effect on the next pass (re-initialises it). */
+    void setDevice(const DeviceId& device);
+    DeviceId getDevice() const;
 
-    bool isVulkanAvailable() const noexcept;
+    /** CPU raytracer threads: 0 = default (half of the cores in the affinity mask, decision E5). */
+    void setCpuThreads(int threads);
+
+    /** Device of the last initialisation (nullopt before the first pass or without a device). */
+    std::optional<DeviceInfo> getActiveDevice() const;
+    /** True if the CPU runs although another device was wanted (GPU missing or failed). */
+    bool isFallbackActive() const noexcept;
+
     SimulationStatus getStatus() const noexcept;
     std::shared_ptr<const std::vector<RaySegment>> getRayPathsSnapshot() const;
 
 private:
     void threadFunc();
+    void selectBackend();
+    bool fallBackToCpu(const std::string& reason);
     void publishRayPaths(std::vector<RaySegment> paths);
     bool simulate(const SimulationSetup& setup, ImpulseResponseSet& irs,
                   std::vector<RaySegment>& rayPaths);
@@ -92,21 +108,23 @@ private:
 
     std::thread       thread;
     std::atomic<bool> running { false };
-    std::atomic<bool> vulkanAvailable { false };
+    std::atomic<bool> cancelTrace { false }; // set by stop(): aborts a running CPU trace
+    std::atomic<bool> fallbackActive { false };
     std::atomic<SimulationStatus> status { SimulationStatus::NoDevice };
 
     // Worker-thread state: last simulated inputs (change detection).
     std::optional<SimulationSetup>  lastSetup;
     std::shared_ptr<const RoomMesh> lastMesh;
 
-    mutable std::mutex gpuMutex;
-    std::string preferredGpu;
-    std::string activeGpu;
-    std::atomic<int> gpuGeneration { 0 };
+    mutable std::mutex deviceMutex;
+    DeviceId wantedDevice;
+    int cpuThreads { 0 };
+    std::optional<DeviceInfo> activeDevice;
+    std::atomic<int> deviceGeneration { 0 };
 
     mutable std::mutex rayPathsMutex;
     std::shared_ptr<const std::vector<RaySegment>> rayPathsSnapshot;
 
-    std::unique_ptr<VulkanRaytracer> raytracer;
+    std::unique_ptr<RaytraceBackend> backend;
 };
 } // namespace nowave

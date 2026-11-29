@@ -1,6 +1,7 @@
-// Energy estimators of the GPU raytracer (phase-1 plan 3.5): direct sound for 8 x 8 paths,
-// specular and diffuse estimators against closed-form references, independence of the ray count
-// (cause U2 of the level differences) and of the chunk size. Without a Vulkan GPU the tests skip.
+// Energy estimators of the GPU raytracer and its CPU port (phase-1 plan 3.5): direct sound for
+// 8 x 8 paths, specular and diffuse estimators against closed-form references, independence of the
+// ray count (cause U2 of the level differences) and of the chunk size (GPU). Without a Vulkan GPU
+// the GPU tests skip.
 
 #include "SimTestScenes.h"
 
@@ -72,10 +73,10 @@ std::array<double, kBandCount> amplitudeSumEnergy(const std::vector<RayTap>& tap
 }
 } // namespace
 
-TEST_CASE("Direct sound of 8 x 8 paths is exact: e = (s R)^2 / d^2", "[sim][gpu]")
+static void checkDirectSound(Backend backend)
 {
-    VulkanRaytracer raytracer;
-    prepareRaytracer(raytracer, makeShoeboxMesh({ 10.0f, 6.0f, 8.0f }, uniformMaterial(0.2f, 0.3f)));
+    const auto raytracer =
+        prepareBackend(backend, makeShoeboxMesh({ 10.0f, 6.0f, 8.0f }, uniformMaterial(0.2f, 0.3f)));
 
     constexpr std::array<MicrophonePattern, 4> patterns { MicrophonePattern::Omnidirectional,
                                                           MicrophonePattern::Cardioid,
@@ -101,7 +102,7 @@ TEST_CASE("Direct sound of 8 x 8 paths is exact: e = (s R)^2 / d^2", "[sim][gpu]
     request.maxBounces = 0; // direct sound only: no reflection estimators
     request.maxSeconds = 0.1;
 
-    const EnergyResponse response = traceOrFail(raytracer, request);
+    const EnergyResponse response = traceOrFail(*raytracer, request);
     REQUIRE(response.numSources == 8);
     REQUIRE(response.numReceivers == 8);
 
@@ -137,11 +138,20 @@ TEST_CASE("Direct sound of 8 x 8 paths is exact: e = (s R)^2 / d^2", "[sim][gpu]
     CHECK(checked == 64);
 }
 
-TEST_CASE("Specular estimator: first reflection of a mirror plane has energy 1 / d_image^2",
-          "[sim][gpu]")
+TEST_CASE("Direct sound of 8 x 8 paths is exact: e = (s R)^2 / d^2", "[sim][gpu]")
 {
-    VulkanRaytracer raytracer;
-    prepareRaytracer(raytracer, makeFloorMesh(500.0f, uniformMaterial(0.0f, 0.0f)));
+    checkDirectSound(Backend::Gpu);
+}
+
+TEST_CASE("CPU: Direct sound of 8 x 8 paths is exact: e = (s R)^2 / d^2", "[sim][cpu]")
+{
+    checkDirectSound(Backend::Cpu);
+}
+
+static void checkMirrorPlane(Backend backend)
+{
+    const auto raytracer =
+        prepareBackend(backend, makeFloorMesh(500.0f, uniformMaterial(0.0f, 0.0f)));
 
     // Source and receiver 0.3 m above the floor, 0.8 m apart: image distance exactly 1.0 m.
     TraceRequest request;
@@ -151,7 +161,7 @@ TEST_CASE("Specular estimator: first reflection of a mirror plane has energy 1 /
     request.maxBounces = 1;
     request.maxSeconds = 0.05;
 
-    const EnergyResponse response = traceOrFail(raytracer, request);
+    const EnergyResponse response = traceOrFail(*raytracer, request);
     const double imageDistance = 1.0;
     const double expected = 1.0 / (imageDistance * imageDistance);
     for (int band = 0; band < kBandCount; ++band)
@@ -165,10 +175,20 @@ TEST_CASE("Specular estimator: first reflection of a mirror plane has energy 1 /
     CHECK(std::abs(response.directAt(0, 0).energy - 1.5625f) <= 1.0e-4f * 1.5625f);
 }
 
-TEST_CASE("Diffuse estimator: Lambert plane matches numerical quadrature", "[sim][gpu]")
+TEST_CASE("Specular estimator: first reflection of a mirror plane has energy 1 / d_image^2", "[sim][gpu]")
 {
-    VulkanRaytracer raytracer;
-    prepareRaytracer(raytracer, makeFloorMesh(500.0f, uniformMaterial(0.0f, 1.0f)));
+    checkMirrorPlane(Backend::Gpu);
+}
+
+TEST_CASE("CPU: Specular estimator: first reflection of a mirror plane has energy 1 / d_image^2", "[sim][cpu]")
+{
+    checkMirrorPlane(Backend::Cpu);
+}
+
+static void checkLambertPlane(Backend backend)
+{
+    const auto raytracer =
+        prepareBackend(backend, makeFloorMesh(500.0f, uniformMaterial(0.0f, 1.0f)));
 
     const glm::dvec3 source { 0.0, 1.0, 0.0 };
     const glm::dvec3 receiver { 1.5, 0.5, 0.0 };
@@ -199,7 +219,7 @@ TEST_CASE("Diffuse estimator: Lambert plane matches numerical quadrature", "[sim
     }
     expected *= step * step;
 
-    const EnergyResponse response = traceOrFail(raytracer, request);
+    const EnergyResponse response = traceOrFail(*raytracer, request);
     for (int band = 0; band < kBandCount; ++band)
     {
         const double energy = bandEnergy(response, 0, 0, band);
@@ -209,18 +229,27 @@ TEST_CASE("Diffuse estimator: Lambert plane matches numerical quadrature", "[sim
     }
 }
 
-TEST_CASE("Band energy is independent of the ray count (cause U2), amplitude sums are not",
-          "[sim][gpu]")
+TEST_CASE("Diffuse estimator: Lambert plane matches numerical quadrature", "[sim][gpu]")
 {
-    VulkanRaytracer raytracer;
-    prepareRaytracer(raytracer, makeShoeboxMesh(kBox, makeMaterial(kBoxAbsorption, 0.3f)));
+    checkLambertPlane(Backend::Gpu);
+}
+
+TEST_CASE("CPU: Diffuse estimator: Lambert plane matches numerical quadrature", "[sim][cpu]")
+{
+    checkLambertPlane(Backend::Cpu);
+}
+
+static void checkRayCountIndependence(Backend backend)
+{
+    const auto raytracer =
+        prepareBackend(backend, makeShoeboxMesh(kBox, makeMaterial(kBoxAbsorption, 0.3f)));
 
     std::map<int, EnergyResponse> responses;
     std::map<int, std::array<double, kBandCount>> amplitudeSums;
     for (const int rays : { 1024, 4096, 8192 })
     {
         std::vector<RayTap> taps;
-        responses[rays] = traceOrFail(raytracer, boxRequest(rays), &taps);
+        responses[rays] = traceOrFail(*raytracer, boxRequest(rays), &taps);
         amplitudeSums[rays] = amplitudeSumEnergy(taps);
     }
 
@@ -242,6 +271,16 @@ TEST_CASE("Band energy is independent of the ray count (cause U2), amplitude sum
         // this test can tell a biased estimator from an unbiased one.
         CHECK(std::abs(toDb(old1024 / old8192)) > 3.0);
     }
+}
+
+TEST_CASE("Band energy is independent of the ray count (cause U2), amplitude sums are not", "[sim][gpu]")
+{
+    checkRayCountIndependence(Backend::Gpu);
+}
+
+TEST_CASE("CPU: Band energy is independent of the ray count (cause U2), amplitude sums are not", "[sim][cpu]")
+{
+    checkRayCountIndependence(Backend::Cpu);
 }
 
 TEST_CASE("Chunk size does not change the energies", "[sim][gpu][chunk]")

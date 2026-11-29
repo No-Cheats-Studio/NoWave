@@ -1,8 +1,8 @@
 #include <nowave/engine/RaytracingWorker.h>
 
+#include "sim/CpuRaytracer.h"
+#include "sim/RaytraceBackend.h"
 #include "sim/RaytraceParameters.h"
-#include "sim/VulkanContext.h"
-#include "sim/VulkanRaytracer.h"
 
 #include <nowave/sim/EmitterLayout.h>
 #include <nowave/synthesis/IrLength.h>
@@ -100,10 +100,10 @@ void RaytracingWorker::start(double rate)
     sampleRate = rate > 0.0 ? rate : 44100.0;
     lastMesh.reset();
     lastSetup.reset();
-    gpuGeneration.fetch_add(1, std::memory_order_acq_rel);
+    deviceGeneration.fetch_add(1, std::memory_order_acq_rel);
     publishRayPaths({});
-    vulkanAvailable.store(false, std::memory_order_release);
     status.store(SimulationStatus::NoDevice, std::memory_order_release);
+    cancelTrace.store(false, std::memory_order_release);
     running.store(true, std::memory_order_release);
     thread = std::thread(&RaytracingWorker::threadFunc, this);
 }
@@ -111,13 +111,14 @@ void RaytracingWorker::start(double rate)
 void RaytracingWorker::stop()
 {
     running.store(false, std::memory_order_release);
+    cancelTrace.store(true, std::memory_order_release);
     if (thread.joinable())
         thread.join();
 }
 
-std::vector<std::string> RaytracingWorker::listComputeDevices()
+std::vector<DeviceInfo> RaytracingWorker::listDevices()
 {
-    return VulkanContext::listComputeDevices();
+    return nowave::listDevices();
 }
 
 SimulationStatus RaytracingWorker::getStatus() const noexcept
@@ -125,26 +126,43 @@ SimulationStatus RaytracingWorker::getStatus() const noexcept
     return status.load(std::memory_order_acquire);
 }
 
-void RaytracingWorker::setPreferredGpu(const std::string& deviceName)
+void RaytracingWorker::setDevice(const DeviceId& device)
 {
     {
-        const std::lock_guard<std::mutex> lock(gpuMutex);
-        if (preferredGpu == deviceName)
+        const std::lock_guard<std::mutex> lock(deviceMutex);
+        if (wantedDevice == device)
             return;
-        preferredGpu = deviceName;
+        wantedDevice = device;
     }
-    gpuGeneration.fetch_add(1, std::memory_order_acq_rel);
+    deviceGeneration.fetch_add(1, std::memory_order_acq_rel);
 }
 
-std::string RaytracingWorker::getActiveGpuName() const
+DeviceId RaytracingWorker::getDevice() const
 {
-    const std::lock_guard<std::mutex> lock(gpuMutex);
-    return activeGpu;
+    const std::lock_guard<std::mutex> lock(deviceMutex);
+    return wantedDevice;
 }
 
-bool RaytracingWorker::isVulkanAvailable() const noexcept
+void RaytracingWorker::setCpuThreads(int threads)
 {
-    return vulkanAvailable.load(std::memory_order_acquire);
+    {
+        const std::lock_guard<std::mutex> lock(deviceMutex);
+        if (cpuThreads == threads)
+            return;
+        cpuThreads = threads;
+    }
+    deviceGeneration.fetch_add(1, std::memory_order_acq_rel);
+}
+
+std::optional<DeviceInfo> RaytracingWorker::getActiveDevice() const
+{
+    const std::lock_guard<std::mutex> lock(deviceMutex);
+    return activeDevice;
+}
+
+bool RaytracingWorker::isFallbackActive() const noexcept
+{
+    return fallbackActive.load(std::memory_order_acquire);
 }
 
 std::shared_ptr<const std::vector<RaySegment>>
@@ -174,9 +192,11 @@ bool RaytracingWorker::simulate(const SimulationSetup& setup, ImpulseResponseSet
 {
     const TraceRequest request = makeTraceRequest(setup);
     EnergyResponse energy;
-    if (!raytracer->trace(request, energy, &rayPaths))
+    if (!backend->trace(request, energy, &rayPaths))
     {
-        logMessage(LogLevel::Error, "NoWave: GPU raytrace failed. " + raytracer->getLastError());
+        if (running.load(std::memory_order_acquire))
+            logMessage(LogLevel::Error, "NoWave: Raytrace on " + backend->info().name + " failed. "
+                                            + backend->getLastError());
         return false;
     }
 
@@ -197,66 +217,130 @@ bool RaytracingWorker::simulate(const SimulationSetup& setup, ImpulseResponseSet
     return true;
 }
 
+// Worker thread: (re)creates the backend for the wanted device. A GPU that is missing or cannot
+// be initialised is replaced by the CPU raytracer (fallback, logged and visible in the status).
+void RaytracingWorker::selectBackend()
+{
+    DeviceId wanted;
+    int threads = 0;
+    {
+        const std::lock_guard<std::mutex> lock(deviceMutex);
+        wanted = wantedDevice;
+        threads = cpuThreads;
+    }
+
+    backend.reset();
+    std::string error;
+    if (!wanted.isCpu())
+    {
+        backend = createRaytraceBackend(wanted, threads, error);
+        // A stored GPU that is missing (project from another machine) uses the best GPU instead,
+        // like the name preference before P06.
+        if (backend == nullptr && wanted.isGpu())
+        {
+            logMessage(LogLevel::Warning, "NoWave: " + error + " Using the automatic device choice.");
+            backend = createRaytraceBackend(DeviceId::automatic(), threads, error);
+        }
+        if (backend == nullptr)
+            logMessage(LogLevel::Warning, "NoWave: GPU raytracing unavailable. " + error
+                                              + " Falling back to the CPU raytracer.");
+    }
+    if (backend == nullptr)
+    {
+        backend = createRaytraceBackend(DeviceId::cpu(), threads, error);
+        if (backend == nullptr)
+            logMessage(LogLevel::Error, "NoWave: CPU raytracer unavailable. " + error);
+    }
+
+    auto* cpu = dynamic_cast<CpuRaytracer*>(backend.get());
+    if (cpu != nullptr)
+        cpu->setCancelFlag(&cancelTrace);
+    const bool fallback = cpu != nullptr && !wanted.isCpu();
+    fallbackActive.store(fallback, std::memory_order_release);
+    {
+        const std::lock_guard<std::mutex> lock(deviceMutex);
+        activeDevice = backend != nullptr ? std::optional<DeviceInfo>(backend->info()) : std::nullopt;
+    }
+    if (cpu != nullptr)
+        logMessage(LogLevel::Info, "NoWave: Using the CPU raytracer (" + std::to_string(cpu->getThreadCount())
+                                       + " threads)" + (fallback ? " as fallback." : "."));
+    else if (backend != nullptr)
+        logMessage(LogLevel::Info, "NoWave: Using GPU " + backend->info().name);
+}
+
+// Worker thread: replaces a failed GPU backend by the CPU raytracer. False if already on the CPU.
+bool RaytracingWorker::fallBackToCpu(const std::string& reason)
+{
+    if (backend == nullptr || dynamic_cast<CpuRaytracer*>(backend.get()) != nullptr)
+        return false;
+    int threads = 0;
+    {
+        const std::lock_guard<std::mutex> lock(deviceMutex);
+        threads = cpuThreads;
+    }
+    logMessage(LogLevel::Warning, "NoWave: " + reason + " Falling back to the CPU raytracer.");
+    std::string error;
+    backend = createRaytraceBackend(DeviceId::cpu(), threads, error);
+    auto* cpu = dynamic_cast<CpuRaytracer*>(backend.get());
+    if (cpu == nullptr)
+    {
+        logMessage(LogLevel::Error, "NoWave: CPU raytracer unavailable. " + error);
+        backend.reset();
+        fallbackActive.store(false, std::memory_order_release);
+        const std::lock_guard<std::mutex> lock(deviceMutex);
+        activeDevice.reset();
+        return false;
+    }
+    cpu->setCancelFlag(&cancelTrace);
+    fallbackActive.store(true, std::memory_order_release);
+    const std::lock_guard<std::mutex> lock(deviceMutex);
+    activeDevice = backend->info();
+    return true;
+}
+
 void RaytracingWorker::threadFunc()
 {
-    bool gpuReady = false;
     int appliedGeneration = -1;
     bool hasPublishedIR = false;
     bool sceneReady = false;
     while (running.load(std::memory_order_acquire))
     {
-        const bool gpuChanged = appliedGeneration != gpuGeneration.load(std::memory_order_acquire);
-        if (gpuChanged)
+        const bool deviceChanged = appliedGeneration != deviceGeneration.load(std::memory_order_acquire);
+        if (deviceChanged)
         {
-            appliedGeneration = gpuGeneration.load(std::memory_order_acquire);
-            std::string wanted;
-            {
-                const std::lock_guard<std::mutex> lock(gpuMutex);
-                wanted = preferredGpu;
-            }
-            raytracer.reset();
-            raytracer = std::make_unique<VulkanRaytracer>();
-            gpuReady = raytracer->initialize(wanted);
+            appliedGeneration = deviceGeneration.load(std::memory_order_acquire);
+            selectBackend();
             sceneReady = false;
             lastMesh.reset();
-            vulkanAvailable.store(gpuReady, std::memory_order_release);
-            {
-                const std::lock_guard<std::mutex> lock(gpuMutex);
-                activeGpu = gpuReady ? raytracer->getDeviceName() : std::string();
-            }
-            if (gpuReady)
-                logMessage(LogLevel::Info, "NoWave: Using GPU " + raytracer->getDeviceName());
-            else
-            {
+            if (backend == nullptr)
                 status.store(SimulationStatus::NoDevice, std::memory_order_release);
-                logMessage(LogLevel::Warning,
-                           "NoWave: Vulkan raytracing unavailable; no impulse response will be produced. " +
-                               raytracer->getLastError());
-            }
         }
 
         const auto mesh = meshProvider ? meshProvider() : nullptr;
-        const bool meshChanged = mesh != lastMesh || (gpuChanged && mesh != nullptr);
+        const bool meshChanged = mesh != lastMesh || (deviceChanged && mesh != nullptr);
         // One snapshot per pass: change detection, trace and the recorded state use the same values.
         const SimulationSetup setup = sanitized(setupProvider ? setupProvider() : SimulationSetup {});
         const bool parametersChanged = !lastSetup || simulationSetupChanged(setup, *lastSetup);
-        if (meshChanged || parametersChanged || gpuChanged)
+        if (meshChanged || parametersChanged || deviceChanged)
         {
             publishRayPaths({});
             const bool meshValid = mesh != nullptr && mesh->isValid();
-            auto newStatus = !gpuReady ? SimulationStatus::NoDevice
-                                       : (meshValid ? SimulationStatus::Computing
-                                                    : SimulationStatus::NoRoom);
+            auto newStatus = backend == nullptr ? SimulationStatus::NoDevice
+                                                : (meshValid ? SimulationStatus::Computing
+                                                             : SimulationStatus::NoRoom);
             status.store(newStatus, std::memory_order_release);
 
             if (meshChanged)
             {
-                sceneReady = meshValid && gpuReady && raytracer->setScene(*mesh);
-                if (meshValid && gpuReady && !sceneReady)
+                sceneReady = meshValid && backend != nullptr && backend->setScene(*mesh);
+                if (meshValid && backend != nullptr && !sceneReady
+                    && fallBackToCpu("Failed to upload the room BVH to " + backend->info().name + ". "
+                                     + backend->getLastError()))
+                    sceneReady = backend->setScene(*mesh);
+                if (meshValid && backend != nullptr && !sceneReady)
                 {
                     newStatus = SimulationStatus::Failed;
-                    logMessage(LogLevel::Error,
-                               "NoWave: Failed to upload room BVH. " + raytracer->getLastError());
+                    logMessage(LogLevel::Error, "NoWave: Failed to build the room BVH. " + backend->getLastError());
                 }
             }
 
@@ -265,7 +349,19 @@ void RaytracingWorker::threadFunc()
             bool publish = false;
             if (newStatus == SimulationStatus::Computing && sceneReady)
             {
-                if (simulate(setup, irs, rayPaths))
+                bool simulated = simulate(setup, irs, rayPaths);
+                if (!running.load(std::memory_order_acquire))
+                    break; // stop() during the trace: publish nothing
+                // A failing GPU (device lost, out of memory) is replaced by the CPU for this pass.
+                if (!simulated && fallBackToCpu("Raytracing on the GPU failed."))
+                {
+                    rayPaths.clear();
+                    sceneReady = backend->setScene(*mesh);
+                    simulated = sceneReady && simulate(setup, irs, rayPaths);
+                    if (!running.load(std::memory_order_acquire))
+                        break;
+                }
+                if (simulated)
                 {
                     newStatus = SimulationStatus::Ready;
                 }
@@ -279,7 +375,7 @@ void RaytracingWorker::threadFunc()
             }
             else if (hasPublishedIR)
             {
-                // Without a GPU result an empty IR is published, so the signal stays dry.
+                // Without a result an empty IR is published, so the signal stays dry.
                 publish = true;
             }
 
@@ -301,8 +397,10 @@ void RaytracingWorker::threadFunc()
         std::this_thread::sleep_for(std::chrono::milliseconds(kDebounceMs));
     }
 
-    vulkanAvailable.store(false, std::memory_order_release);
     status.store(SimulationStatus::NoDevice, std::memory_order_release);
-    raytracer.reset();
+    fallbackActive.store(false, std::memory_order_release);
+    backend.reset();
+    const std::lock_guard<std::mutex> lock(deviceMutex);
+    activeDevice.reset();
 }
 } // namespace nowave
