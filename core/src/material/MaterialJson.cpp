@@ -657,10 +657,13 @@ void validatePlacement(const PlacementSpec& placement, std::string_view pointer,
             seen[static_cast<std::size_t>(wall)] = true;
     }
 
+    // Compared at the resolution of the canonical writer (0.0001 m): a band that only exists below
+    // it would be written as an empty band that no reader accepts (R3-H2).
     if (placement.rule == PlacementRule::Band && std::isfinite(placement.heightFromM) &&
-        std::isfinite(placement.heightToM) && !(placement.heightToM > placement.heightFromM))
+        std::isfinite(placement.heightToM) &&
+        !(canonicalNumber(placement.heightToM) > canonicalNumber(placement.heightFromM)))
         addError(diagnostics, "out_of_range", child(pointer, "heightToM"),
-                 "a band needs heightToM above heightFromM");
+                 "a band needs heightToM above heightFromM (at 0.0001 m resolution)");
 }
 
 // ------------------------------------------------------------------------------ materials

@@ -1,6 +1,7 @@
 // [material][jsonguard] (phase-2 P2-01, plan 3.3): the JSON guard checks size, UTF-8 and nesting
 // depth before nlohmann parses, rejects NaN/Infinity/overflow and duplicate keys, and its read
-// helpers report errors with JSON pointers instead of throwing.
+// helpers report errors with JSON pointers instead of throwing. Its parse time is linear in the
+// document size, also for many small containers (P2-11, R3-H1).
 // [material][embed]: the embedded material data (cmake/NoWaveEmbed.cmake) equals the files under
 // core/resources byte for byte.
 #include "material/JsonGuard.h"
@@ -11,6 +12,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -61,6 +63,96 @@ guard::Limits limits(std::size_t maxBytes, std::size_t maxDepth = guard::kDefaul
     result.maxBytes = maxBytes;
     result.maxDepth = maxDepth;
     return result;
+}
+
+// Generous upper bound for one parse of a document at the size limit (R3-H1: the callback parser
+// took about 17 s for 256 KiB of empty objects and hours for 4 MiB; the linear parse takes
+// milliseconds), so a slow or busy machine stays green while a quadratic parse fails.
+#ifdef NDEBUG
+constexpr double kParseSecondsLimit = 2.0;
+#else
+constexpr double kParseSecondsLimit = 20.0;
+#endif
+
+/** `open` + `item` + ("," + `item`)... + spaces + `close`, exactly `bytes` bytes. */
+std::string repeatedToSize(std::size_t bytes, std::string_view open, std::string_view item, std::string_view close)
+{
+    std::string text(open);
+    text += item;
+    while (text.size() + 1 + item.size() + close.size() <= bytes)
+    {
+        text += ',';
+        text += item;
+    }
+    text.append(bytes - text.size() - close.size(), ' ');
+    text += close;
+    return text;
+}
+
+/** "[{},{},...,{"a":1,"a":2}]" of at most `bytes` bytes; `index` receives the index of the last item. */
+std::string duplicateAfterManyObjects(std::size_t bytes, std::size_t& index)
+{
+    constexpr std::string_view kLast = R"({"a":1,"a":2})";
+    index = (bytes - 2 - kLast.size()) / 3;
+    std::string text = "[";
+    for (std::size_t i = 0; i < index; ++i)
+        text += "{},";
+    text += kLast;
+    text += ']';
+    return text;
+}
+
+/** Seconds of one guarded parse. */
+double secondsToParse(std::string_view text, const guard::Limits& limits, Result<nlohmann::json>& result)
+{
+    const auto start = std::chrono::steady_clock::now();
+    result = guard::parseGuarded(text, limits);
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+/** Parses the documents at `limits` and checks code, pointer and time of each. */
+void checkLinearParses(const guard::Limits& limits)
+{
+    struct TimedCase
+    {
+        const char* label;
+        std::string text;
+        const char* code; // "" = accepted
+        std::string pointer;
+    };
+    const std::size_t bytes = limits.maxBytes;
+    std::size_t duplicateIndex = 0;
+    std::string duplicate = duplicateAfterManyObjects(bytes, duplicateIndex);
+    std::string unclosed = repeatedToSize(bytes, "[", "{}", " ");
+    const std::vector<TimedCase> cases {
+        { "empty objects in an array", repeatedToSize(bytes, "[", "{}", "]"), "", "" },
+        { "empty arrays in an array", repeatedToSize(bytes, "[", "[]", "]"), "", "" },
+        { "empty objects under a key", repeatedToSize(bytes, R"({"zz":[)", "{}", "]}"), "", "" },
+        { "small objects in an array", repeatedToSize(bytes, "[", R"({"k":0})", "]"), "", "" },
+        { "a duplicate key after many objects", std::move(duplicate), "duplicate_key",
+          "/" + std::to_string(duplicateIndex) + "/a" },
+        { "a syntax error after many objects", std::move(unclosed), "parse_error", "" },
+    };
+    for (const TimedCase& timed : cases)
+    {
+        INFO(timed.label << " (" << timed.text.size() << " bytes)");
+        REQUIRE(timed.text.size() <= bytes);
+        Result<nlohmann::json> result;
+        const double seconds = secondsToParse(timed.text, limits, result);
+        INFO("seconds: " << seconds);
+        CHECK(seconds < kParseSecondsLimit);
+        if (std::string_view(timed.code).empty())
+        {
+            CHECK(timed.text.size() == bytes);
+            REQUIRE(result.ok());
+            CHECK(result.diagnostics.empty());
+        }
+        else
+        {
+            REQUIRE(failureCode(result) == timed.code);
+            CHECK(result.diagnostics.front().path == timed.pointer);
+        }
+    }
 }
 
 nlohmann::json parseOrFail(std::string_view text)
@@ -170,6 +262,11 @@ TEST_CASE("JsonGuard: duplicate keys fail with the JSON pointer of the duplicate
 
     // The same key in different objects is fine.
     CHECK(guard::parseGuarded(R"({"a":{"k":1},"b":{"k":2},"c":[{"k":1},{"k":2}]})", guard::Limits {}).ok());
+
+    // A syntax error after a duplicate wins (the parser stops at it), the document is not built.
+    CHECK(failureCode(guard::parseGuarded(R"({"a":1,"a":2)", guard::Limits {})) == "parse_error");
+    CHECK(failureCode(guard::parseGuarded(R"({"a":1,"a":2} x)", guard::Limits {})) == "parse_error");
+    CHECK(failureCode(guard::parseGuarded(R"({"a":[{"b":1,"b":2}],"c":NaN})", guard::Limits {})) == "parse_error");
 }
 
 TEST_CASE("JsonGuard: NaN, Infinity and numbers beyond double fail", "[material][jsonguard]")
@@ -224,6 +321,24 @@ TEST_CASE("JsonGuard: malformed documents fail without throwing", "[material][js
         CHECK_NOTHROW(result = guard::parseGuarded(text, guard::Limits {}));
         CHECK(failureCode(result) == "parse_error");
     }
+}
+
+TEST_CASE("JsonGuard: many small containers at the 256 KiB limit parse in linear time", "[material][jsonguard]")
+{
+    checkLinearParses(guard::Limits {});
+
+    // The documents are complete: every item is there.
+    const Result<nlohmann::json> objects =
+        guard::parseGuarded(repeatedToSize(kMaterialJsonMaxBytes, "[", "{}", "]"), guard::Limits {});
+    REQUIRE(objects.ok());
+    CHECK(objects.value->size() == (kMaterialJsonMaxBytes - 1) / 3);
+    CHECK(objects.value->back().is_object());
+}
+
+TEST_CASE("JsonGuard: many small containers at a 4 MiB limit (scene files) parse in linear time",
+          "[material][jsonguard]")
+{
+    checkLinearParses(limits(std::size_t { 4 } << 20));
 }
 
 TEST_CASE("JsonGuard: JSON pointers escape '~' and '/'", "[material][jsonguard]")

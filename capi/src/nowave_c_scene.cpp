@@ -49,7 +49,16 @@ static_assert(NW_BAND_COUNT == static_cast<int>(kBandCount));
 
 constexpr float kMaxPositionM = 1000.0f; // as in the scene format
 constexpr float kMaxYawDegrees = 360.0f;
-constexpr double kPercentTolerance = 1e-6; // as in the scene parser
+// Percent-sum rule as in the scene parser (material_format::kPercentSumTolerance): the shares are
+// summed at the writer's resolution (four decimals) and may exceed 100 by 0.001, so a mix that was
+// loaded can be set again and a mix that was set always loads again (R3-H2).
+constexpr double kPercentTolerance = 1e-3;
+
+double canonicalPercent(float percent) noexcept
+{
+    const double rounded = std::round(static_cast<double>(percent) * 10000.0) / 10000.0;
+    return rounded == 0.0 ? 0.0 : rounded;
+}
 
 bool validFlag(int32_t value) noexcept
 {
@@ -487,7 +496,7 @@ nw_result nw_scene_set_surface_mix(nw_scene* scene, int32_t surface, const nw_su
                 sawFill = true;
             }
             else
-                sum += static_cast<double>(in.percent);
+                sum += canonicalPercent(in.percent);
             MaterialShare share;
             share.materialId.assign(in.material_id, idLength);
             share.percent = in.fill == 1 ? 0.0f : in.percent;

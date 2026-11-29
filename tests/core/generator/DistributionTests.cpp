@@ -795,6 +795,34 @@ TEST_CASE("Distribution: invalid shares are errors with a JSON pointer", "[gener
     CHECK(hasDiagnostic(shell.diagnostics, S::Error, "percent_sum", "/room/floor"));
 }
 
+TEST_CASE("Distribution: the percent sum and bands are checked at the scene writer's resolution",
+          "[generator][distribution]")
+{
+    // R3-H2 (P2-11): the same rules as the scene parser, so a scene that reads also builds.
+    const Surfaces s = surfacesOf(kStudio);
+    using S = Diagnostic::Severity;
+
+    // 7 x 14.2858 = 100.0006 as written: within the 0.001 tolerance (the fill share gets 0 %).
+    std::vector<ResolvedShare> seven(7, share(kWallScatter, static_cast<double>(14.2858f), PlacementRule::Scatter));
+    seven.push_back(fillShare(kWallFill));
+    const Result<DistributionResult> sevenResult = distribute(s.wallGrid, seven, s.walls, 3.0, 1);
+    CHECK(sevenResult.ok());
+    if (sevenResult.ok())
+        CHECK(sevenResult.value->shares.back().targetPercent == 0.0);
+
+    // 16 x 6.2501 = 100.0016: above the tolerance.
+    const std::vector<ResolvedShare> sixteen(16, share(kWallScatter, static_cast<double>(6.2501f), PlacementRule::Scatter));
+    CHECK(hasDiagnostic(distribute(s.wallGrid, sixteen, s.walls, 3.0, 1).diagnostics, S::Error, "percent_sum",
+                        "/room/walls"));
+
+    // A band of 0.00003 m would be written as 0 .. 0; one step of 0.0001 m is a band.
+    const std::vector<ResolvedShare> thin { band(10.0, 0.0f, 0.00003f), fillShare(kWallFill) };
+    CHECK(hasDiagnostic(distribute(s.wallGrid, thin, s.walls, 3.0, 1).diagnostics, S::Error, "out_of_range",
+                        "/room/walls/0/placement/heightToM"));
+    const std::vector<ResolvedShare> step { band(10.0, 1.0f, 1.0001f), fillShare(kWallFill) };
+    CHECK(distribute(s.wallGrid, step, s.walls, 3.0, 1).ok());
+}
+
 TEST_CASE("Room shell: too many triangles are an error", "[generator][distribution]")
 {
     ShellInput input = shellInput(kStudio, 1);

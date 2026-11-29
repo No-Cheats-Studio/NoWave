@@ -4,6 +4,8 @@
 //   building), overrides (unknown id warns), determinism per seed, golden material-assignment
 //   hashes of three reference scenes (platform comparison in the CI, A3), furnishing off, ranges of
 //   the furniture triangles, mesh validity and the error paths of the builder.
+// - P2-11 (R3-H1, R3-H2): a 4 MiB file of small objects is decided in linear time; every mix the
+//   writer writes reads again byte for byte (percent sum and bands at the writer's resolution).
 #include <nowave/generator/GeneratorLimits.h>
 #include <nowave/generator/SceneBuilder.h>
 #include <nowave/generator/SceneJson.h>
@@ -12,11 +14,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -213,6 +217,68 @@ std::string replaced(std::string text, std::string_view from, std::string_view t
     const std::size_t at = text.find(from);
     REQUIRE(at != std::string::npos);
     text.replace(at, from.size(), to);
+    return text;
+}
+
+/** kExample with the wall shares replaced by scatter shares of plaster with these percent texts. */
+std::string withWallPercents(const std::vector<std::string>& percents)
+{
+    std::string shares = "[";
+    for (std::size_t i = 0; i < percents.size(); ++i)
+        shares += std::string(i ? ", " : "") + "{ \"material\": \"plaster\", \"percent\": " + percents[i] +
+                  ", \"placement\": { \"rule\": \"scatter\" } }";
+    shares += "]";
+    std::string text = kExample;
+    const std::size_t begin = text.find("\"walls\":   [");
+    const std::size_t end = text.find("\"floor\":");
+    REQUIRE(begin != std::string::npos);
+    REQUIRE(end != std::string::npos);
+    text.replace(begin, end - begin, "\"walls\": " + shares + ",\n    ");
+    return text;
+}
+
+/** write -> parse -> write: the parse succeeds and the second text equals the first. */
+SceneDocument roundTripOrFail(const SceneDocument& scene)
+{
+    const std::string text = writeSceneJson(scene);
+    const Result<SceneDocument> parsed = parseSceneJson(text);
+    INFO(text);
+    INFO(describe(parsed.diagnostics));
+    REQUIRE(parsed.ok());
+    CHECK(writeSceneJson(*parsed.value) == text);
+    return *parsed.value;
+}
+
+// Generous upper bound for one parse at the size limit (R3-H1: the callback parser needed hours for
+// 4 MiB of empty objects; the linear parse takes well under a second).
+#ifdef NDEBUG
+constexpr double kParseSecondsLimit = 2.0;
+#else
+constexpr double kParseSecondsLimit = 20.0;
+#endif
+
+Result<SceneDocument> timedParse(const std::string& text)
+{
+    const auto start = std::chrono::steady_clock::now();
+    Result<SceneDocument> result = parseSceneJson(text);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    INFO("seconds: " << seconds << ", bytes: " << text.size());
+    CHECK(seconds < kParseSecondsLimit);
+    return result;
+}
+
+/** `prefix` + `item` + ("," + `item`)... + spaces + `suffix`, exactly kSceneJsonMaxBytes bytes. */
+std::string fillToSceneLimit(const std::string& prefix, std::string_view item, const std::string& suffix)
+{
+    std::string text = prefix;
+    text += item;
+    while (text.size() + 1 + item.size() + suffix.size() <= kSceneJsonMaxBytes)
+    {
+        text += ',';
+        text += item;
+    }
+    text.append(kSceneJsonMaxBytes - text.size() - suffix.size(), ' ');
+    text += suffix;
     return text;
 }
 } // namespace
@@ -435,6 +501,151 @@ TEST_CASE("Scene JSON: limits on lists", "[generator][scene]")
     const Result<SceneDocument> tooManyZones = parseSceneJson(replaced(kExample, keep, zones));
     CHECK_FALSE(tooManyZones.ok());
     CHECK(hasDiagnostic(tooManyZones.diagnostics, "too_many", "/furnishing/keepClear"));
+}
+
+TEST_CASE("Scene JSON: a 4 MiB file of small objects is decided in linear time", "[generator][scene]")
+{
+    // Many empty objects under an unknown key: the scene is read, the key only warns.
+    const std::string example = kExample;
+    const std::size_t last = example.rfind('}');
+    REQUIRE(last != std::string::npos);
+    const std::string unknown = fillToSceneLimit(example.substr(0, last) + ",\n  \"zz\": [", "{}", "]\n}");
+    REQUIRE(unknown.size() == kSceneJsonMaxBytes);
+    const Result<SceneDocument> read = timedParse(unknown);
+    INFO(describe(read.diagnostics));
+    REQUIRE(read.ok());
+    CHECK(hasDiagnostic(read.diagnostics, "unknown_key", "/zz", Diagnostic::Severity::Warning));
+
+    // Overrides far beyond the list limit: rejected with the pointer of the list.
+    const std::size_t begin = example.find("\"overrides\": [");
+    const std::size_t end = example.find("\"added\"");
+    REQUIRE(begin != std::string::npos);
+    REQUIRE(end != std::string::npos);
+    const std::string overrides = fillToSceneLimit(example.substr(0, begin) + "\"overrides\": [",
+                                                   R"({"id":"x-1","removed":true})",
+                                                   "],\n                 " + example.substr(end));
+    REQUIRE(overrides.size() == kSceneJsonMaxBytes);
+    const Result<SceneDocument> tooMany = timedParse(overrides);
+    CHECK_FALSE(tooMany.ok());
+    CHECK(hasDiagnostic(tooMany.diagnostics, "too_many", "/furniture/overrides"));
+}
+
+TEST_CASE("Scene JSON: the percent sum is checked at the writer's resolution", "[generator][scene]")
+{
+    // R3-H2: the shares are summed as written (four decimals); 0.001 tolerance above 100.
+    struct SumCase
+    {
+        const char* what;
+        std::vector<std::string> percents;
+        bool accepted;
+    };
+    const SumCase cases[] = {
+        { "6 x 16.6667 = 100.0002", std::vector<std::string>(6, "16.6667"), true },
+        { "7 x 14.2858 = 100.0006", std::vector<std::string>(7, "14.2858"), true },
+        { "16 x 6.25 = 100", std::vector<std::string>(16, "6.25"), true },
+        { "16 x 6.2501 = 100.0016", std::vector<std::string>(16, "6.2501"), false },
+        { "50 + 50.0009", { "50", "50.0009" }, true },
+        { "50 + 50.0011", { "50", "50.0011" }, false },
+        { "100 + 0.0011", { "100", "0.0011" }, false },
+        { "100 + 0.00004 (written as 0.0)", { "100", "0.00004" }, true },
+    };
+    for (const SumCase& c : cases)
+    {
+        INFO(c.what);
+        const Result<SceneDocument> parsed = parseSceneJson(withWallPercents(c.percents));
+        INFO("got: " << describe(parsed.diagnostics));
+        if (!c.accepted)
+        {
+            CHECK_FALSE(parsed.ok());
+            CHECK(hasDiagnostic(parsed.diagnostics, "percent_sum", "/room/walls"));
+            continue;
+        }
+        REQUIRE(parsed.ok());
+        const SceneDocument back = roundTripOrFail(*parsed.value);
+        SceneDocument unfurnished = back;
+        unfurnished.furnishing.enabled = false;
+        buildOrFail(unfurnished); // the distribution applies the same rule
+    }
+}
+
+TEST_CASE("Scene JSON: every mix the writer writes reads again, byte for byte", "[generator][scene]")
+{
+    // R3-H2: equal splits 100 / n as float (6 or 15 shares used to fail with percent_sum after
+    // writing) and random mixes whose float shares add up to at most 100 (the rule of the C API
+    // setter before P2-11), with bands down to 0.0002 m and values with many decimals.
+    for (int n = 1; n <= static_cast<int>(kMaxSharesPerSurface); ++n)
+    {
+        INFO("equal split into " << n);
+        SceneDocument scene = referenceScene();
+        scene.furnishing.enabled = false;
+        scene.room.walls.clear();
+        for (int i = 0; i < n; ++i)
+            scene.room.walls.push_back(share("plaster", static_cast<float>(100.0 / n), rule(PlacementRule::Scatter)));
+        const SceneDocument back = roundTripOrFail(scene);
+        buildOrFail(back);
+    }
+
+    std::mt19937 random(20261129u);
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    std::size_t written = 0;
+    for (int round = 0; round < 3000; ++round)
+    {
+        SceneDocument scene = referenceScene();
+        const std::size_t count = 1 + random() % kMaxSharesPerSurface;
+        std::vector<double> weights(count);
+        double weightSum = 0.0;
+        for (double& weight : weights)
+        {
+            weight = unit(random) + 1e-6;
+            weightSum += weight;
+        }
+        const double total = round % 3 == 0 ? 100.0 : 100.0 * unit(random);
+        const std::size_t fillAt = random() % (count + 4); // >= count: no fill share
+        std::vector<MaterialShare> shares;
+        double floatSum = 0.0;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            if (i == fillAt)
+            {
+                shares.push_back(fillShare("brick_rough"));
+                continue;
+            }
+            const float percent = static_cast<float>(total * weights[i] / weightSum);
+            floatSum += static_cast<double>(percent);
+            PlacementSpec placement = rule(PlacementRule::Scatter);
+            if (random() % 3 == 0)
+            {
+                placement = rule(PlacementRule::Band);
+                placement.heightFromM = static_cast<float>(2.5 * unit(random));
+                placement.heightToM = placement.heightFromM + static_cast<float>(0.0002 + unit(random));
+            }
+            shares.push_back(share("plaster", percent, placement));
+        }
+        if (floatSum > static_cast<double>(kMaxSharePercent) + 1e-6)
+            continue; // the setter would have refused it
+        scene.room.walls = std::move(shares);
+        scene.room.width = 1.0f + static_cast<float>(99.0 * unit(random));
+        scene.room.floorPlan.rotationDegrees = static_cast<float>(720.0 * unit(random) - 360.0);
+        roundTripOrFail(scene);
+        ++written;
+    }
+    CHECK(written >= 2500);
+}
+
+TEST_CASE("Scene JSON: a band thinner than 0.0001 m is rejected when reading", "[generator][scene]")
+{
+    // R3-H2: 0 .. 0.00003 m would be written as 0 .. 0.0, which the reader rejects.
+    const std::string band = "\"heightFromM\": 0, \"heightToM\": 0.5";
+    const Result<SceneDocument> thin = parseSceneJson(replaced(kExample, band, "\"heightFromM\": 0, \"heightToM\": 0.00003"));
+    CHECK_FALSE(thin.ok());
+    CHECK(hasDiagnostic(thin.diagnostics, "out_of_range", "/room/walls/1/placement/heightToM"));
+
+    const Result<SceneDocument> step = parseSceneJson(replaced(kExample, band, "\"heightFromM\": 0, \"heightToM\": 0.00006"));
+    INFO(describe(step.diagnostics));
+    REQUIRE(step.ok());
+    const SceneDocument back = roundTripOrFail(*step.value);
+    REQUIRE(back.room.walls[1].placement.has_value());
+    CHECK(back.room.walls[1].placement->heightToM == 0.0001f);
 }
 
 // ------------------------------------------------------------------------------ materials

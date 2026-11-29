@@ -309,7 +309,8 @@ typedef struct nw_image
     uint32_t bits_per_channel;  /* 8 or 16 */
     uint32_t reserved;          /* must be 0 */
     const void* data;           /* row_stride_bytes * height readable bytes */
-    size_t row_stride_bytes;    /* >= width * channels * (bits_per_channel / 8); stride * height <= 1 GiB */
+    size_t row_stride_bytes;    /* >= width * channels * (bits_per_channel / 8), even for 16 bit;
+                                   stride * height <= 1 GiB */
 } nw_image;
 
 /* Input of nw_material_estimate_pbr(); initialise with nw_pbr_input_init(). */
@@ -685,7 +686,8 @@ NW_API nw_result nw_scene_get_room(const nw_scene* scene, nw_room_params* params
 NW_API nw_result nw_surface_share_init(nw_surface_share* share) NW_NOEXCEPT;
 /* Replaces the shares of one surface (NW_SURFACE_WALL, _FLOOR or _CEILING; walls count as one
  * surface): 0 .. NW_MAX_SURFACE_SHARES entries in distribution order, the sum of the percentages
- * at most 100, at most one fill. Ids are resolved at build time. A share carries no placement
+ * at most 100 (each rounded to four decimals as the JSON keeps it, 0.001 tolerance), at most one
+ * fill. Ids are resolved at build time. A share carries no placement
  * rule: the rule of its material applies (placement overrides of a loaded JSON are dropped). */
 NW_API nw_result nw_scene_set_surface_mix(nw_scene* scene, int32_t surface, const nw_surface_share* shares,
                                           int32_t count) NW_NOEXCEPT;

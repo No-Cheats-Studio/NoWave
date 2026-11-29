@@ -48,6 +48,16 @@ inline constexpr std::size_t kPlacementMaxWalls = 32; // wall indices 0..31, at 
 double canonicalNumber(double value) noexcept;
 
 /**
+ * Tolerance of the percent-sum rule of a surface mix (R3-H2): the shares, each rounded with
+ * canonicalNumber() (the resolution the writer keeps), may add up to 100 + kPercentSumTolerance.
+ * Rounding moves a share by at most 0.00005, so 16 shares move the sum by at most 0.0008: every mix
+ * whose exact sum is at most 100 passes, and the verdict only depends on the written values, so a
+ * written scene always reads again. Used by the scene parser and the distribution; the C API
+ * setter mirrors it.
+ */
+inline constexpr double kPercentSumTolerance = 1e-3;
+
+/**
  * Canonical text of a JSON value: members in insertion order, two-space indent, LF, a trailing
  * newline. Arrays whose items are all scalars stay on one line ("[0.1, 0.2]"), other arrays and
  * objects get one item per line; empty containers are "[]" and "{}". Numbers and strings are
@@ -99,7 +109,8 @@ std::optional<PlacementSpec> placementFromJson(const nlohmann::json& value, std:
 /** Canonical placement object: "rule", the parameters the rule uses (plan 3.6), "walls" if any. */
 nlohmann::ordered_json placementToJson(const PlacementSpec& placement);
 
-/** Range and cross-field checks of a placement (band: heightTo > heightFrom; walls unique). */
+/** Range and cross-field checks of a placement (band: heightTo > heightFrom after canonicalNumber(),
+ *  so a band the writer keeps also reads again; walls unique). */
 void validatePlacement(const PlacementSpec& placement, std::string_view pointer,
                        std::vector<Diagnostic>& diagnostics);
 

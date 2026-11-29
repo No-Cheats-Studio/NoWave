@@ -239,6 +239,16 @@ void checkValidClassDefaults(const MaterialClassDefaults& defaults)
     CHECK(placementDiagnostics.empty());
 }
 
+/** R3-M3: a diagnostic of the folder loader names neither the folder nor the file path (it may hold
+ *  the user name); every TempDir path contains "nowave_p2_02_". */
+void checkNoPath(const std::string& message, const fs::path& path)
+{
+    INFO(message);
+    CHECK(message.find("nowave_p2_02_") == std::string::npos);
+    const std::u8string leaf = path.filename().u8string();
+    CHECK(message.find(std::string(leaf.begin(), leaf.end())) == std::string::npos);
+}
+
 const LoadReport::Entry* findEntry(const LoadReport& report, const fs::path& fileName)
 {
     for (const LoadReport::Entry& entry : report.entries)
@@ -697,6 +707,9 @@ TEST_CASE("Material library: user folder with valid, broken, oversized, reserved
     CHECK(library.find("c_valid") != nullptr);
     CHECK(library.find("builtin_probe") == nullptr);
     CHECK(listNames(*directory) == before); // loading never writes
+    for (const LoadReport::Entry& entry : report.entries) // R3-M3: no path in any message
+        for (const Diagnostic& diagnostic : entry.diagnostics)
+            checkNoPath(diagnostic.message, dataDir);
 
     SECTION("loading the folder again: the materials already there win")
     {
@@ -734,6 +747,7 @@ TEST_CASE("Material library: missing folders and files instead of folders", "[ma
     REQUIRE(report.diagnostics.size() == 1u);
     CHECK(report.diagnostics.front().code == "directory_missing");
     CHECK(report.diagnostics.front().severity == Diagnostic::Severity::Warning);
+    checkNoPath(report.diagnostics.front().message, missing);
     CHECK_FALSE(fs::exists(missing)); // never created by loading
 
     writeFile(temp.root / "file.json", materialText("file"));
@@ -742,6 +756,7 @@ TEST_CASE("Material library: missing folders and files instead of folders", "[ma
     REQUIRE(notAFolder.diagnostics.size() == 1u);
     CHECK(notAFolder.diagnostics.front().code == "not_a_directory");
     CHECK(notAFolder.diagnostics.front().severity == Diagnostic::Severity::Error);
+    checkNoPath(notAFolder.diagnostics.front().message, temp.root / "file.json");
     CHECK(library.size() == 0u);
 }
 
@@ -814,6 +829,13 @@ TEST_CASE("Material library: the bounded reader", "[material][library]")
     CHECK(failureCode(user_directory::readRegularFile(temp.root / "exact.json", 99)) == "too_large");
     CHECK(failureCode(user_directory::readRegularFile(temp.root / "missing.json", 100)) == "io_error");
     CHECK(failureCode(user_directory::readRegularFile(temp.root, 100)) == "not_regular_file");
+    // R3-M3: the messages name no path (the folder loader prefixes the file name itself).
+    for (const fs::path& file : { temp.root / "exact.json", temp.root / "missing.json", temp.root })
+    {
+        const Result<std::string> failed = user_directory::readRegularFile(file, 99);
+        REQUIRE_FALSE(failed.ok());
+        checkNoPath(failed.diagnostics.front().message, file);
+    }
     writeFile(temp.root / "empty.json", "");
     read = user_directory::readRegularFile(temp.root / "empty.json", 100);
     REQUIRE(read.ok());

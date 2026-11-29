@@ -87,6 +87,9 @@ bool validateImage(const ImageView& image, std::string_view pointer, std::vector
     const uint64_t minStride = static_cast<uint64_t>(image.width) * bytesPerPixel;
     if (static_cast<uint64_t>(image.rowStrideBytes) < minStride)
         addError(diagnostics, pointer, "invalid_image", "The row stride is smaller than one row of pixels.");
+    else if (image.bitsPerChannel == 16 && image.rowStrideBytes % 2 != 0)
+        // Rows of 16-bit samples would start between two samples (R3-N7).
+        addError(diagnostics, pointer, "invalid_image", "A 16-bit image needs an even row stride.");
     else if (static_cast<uint64_t>(image.rowStrideBytes) > kPbrMaxImageBytes
              || static_cast<uint64_t>(image.rowStrideBytes) * image.height > kPbrMaxImageBytes)
         addError(diagnostics, pointer, "out_of_range", "The image is larger than 1 GiB.");

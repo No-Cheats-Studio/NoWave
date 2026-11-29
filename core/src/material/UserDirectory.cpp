@@ -216,15 +216,15 @@ Result<DirectoryListing> listDirectory(const fs::path& directory, std::size_t ma
     {
         result.value = DirectoryListing {};
         result.diagnostics.push_back(
-            Diagnostic::warning("directory_missing", "", pathText(directory) + " does not exist (nothing loaded)"));
+            Diagnostic::warning("directory_missing", "", "the folder does not exist (nothing loaded)"));
         return result;
     }
     if (error)
         return Result<DirectoryListing>::failure(
-            ioError("cannot inspect " + pathText(directory) + ": " + error.message()));
+            ioError("cannot inspect the folder: " + error.message()));
     if (status.type() != fs::file_type::directory)
         return Result<DirectoryListing>::failure(
-            Diagnostic::error("not_a_directory", "", pathText(directory) + " is not a folder"));
+            Diagnostic::error("not_a_directory", "", "the path is not a folder"));
 
     DirectoryListing listing;
     fs::directory_iterator it(directory, fs::directory_options::none, error);
@@ -245,7 +245,7 @@ Result<DirectoryListing> listDirectory(const fs::path& directory, std::size_t ma
     }
     if (error)
         return Result<DirectoryListing>::failure(
-            ioError("cannot list " + pathText(directory) + ": " + error.message()));
+            ioError("cannot list the folder: " + error.message()));
 
     std::sort(listing.entries.begin(), listing.entries.end(),
               [](const DirectoryEntry& a, const DirectoryEntry& b) { return a.path.filename() < b.path.filename(); });
@@ -276,15 +276,15 @@ bool hasJsonExtension(const fs::path& file)
 Result<std::string> readRegularFile(const fs::path& file, std::size_t maxBytes)
 {
     using TextResult = Result<std::string>;
-    const auto notRegular = [&file]
+    const auto notRegular = []
     {
         return TextResult::failure(
-            Diagnostic::error("not_regular_file", "", pathText(file) + " is not a regular file (links are not followed)"));
+            Diagnostic::error("not_regular_file", "", "not a regular file (links are not followed)"));
     };
-    const auto tooLarge = [&file, maxBytes]
+    const auto tooLarge = [maxBytes]
     {
         return TextResult::failure(Diagnostic::error(
-            "too_large", "", pathText(file) + " is larger than " + std::to_string(maxBytes) + " bytes"));
+            "too_large", "", "the file is larger than " + std::to_string(maxBytes) + " bytes"));
     };
 
     std::string content;
@@ -295,17 +295,17 @@ Result<std::string> readRegularFile(const fs::path& file, std::size_t maxBytes)
                               nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
                               nullptr));
     if (!handle.valid())
-        return TextResult::failure(ioError("cannot open " + pathText(file) + ": " + lastErrorText(GetLastError())));
+        return TextResult::failure(ioError("cannot open the file: " + lastErrorText(GetLastError())));
     FILE_ATTRIBUTE_TAG_INFO tagInfo {};
     if (GetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo, &tagInfo, sizeof(tagInfo)) == 0)
-        return TextResult::failure(ioError("cannot inspect " + pathText(file) + ": " + lastErrorText(GetLastError())));
+        return TextResult::failure(ioError("cannot inspect the file: " + lastErrorText(GetLastError())));
     // Any reparse point (symlink, junction, cloud placeholder) and any folder is refused.
     if ((tagInfo.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
         GetFileType(handle.get()) != FILE_TYPE_DISK)
         return notRegular();
     LARGE_INTEGER size {};
     if (GetFileSizeEx(handle.get(), &size) == 0)
-        return TextResult::failure(ioError("cannot inspect " + pathText(file) + ": " + lastErrorText(GetLastError())));
+        return TextResult::failure(ioError("cannot inspect the file: " + lastErrorText(GetLastError())));
     if (size.QuadPart < 0 || static_cast<unsigned long long>(size.QuadPart) > maxBytes)
         return tooLarge();
     content.reserve(static_cast<std::size_t>(size.QuadPart));
@@ -314,7 +314,7 @@ Result<std::string> readRegularFile(const fs::path& file, std::size_t maxBytes)
     {
         DWORD read = 0;
         if (ReadFile(handle.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) == 0)
-            return TextResult::failure(ioError("cannot read " + pathText(file) + ": " + lastErrorText(GetLastError())));
+            return TextResult::failure(ioError("cannot read the file: " + lastErrorText(GetLastError())));
         if (read == 0)
             break;
         if (content.size() + read > maxBytes)
@@ -329,11 +329,11 @@ Result<std::string> readRegularFile(const fs::path& file, std::size_t maxBytes)
         const int error = errno;
         if (error == ELOOP)
             return notRegular();
-        return TextResult::failure(ioError("cannot open " + pathText(file) + ": " + errnoText(error)));
+        return TextResult::failure(ioError("cannot open the file: " + errnoText(error)));
     }
     struct stat info {};
     if (::fstat(fd.get(), &info) != 0)
-        return TextResult::failure(ioError("cannot inspect " + pathText(file) + ": " + errnoText(errno)));
+        return TextResult::failure(ioError("cannot inspect the file: " + errnoText(errno)));
     if (!S_ISREG(info.st_mode))
         return notRegular();
     if (info.st_size < 0 || static_cast<unsigned long long>(info.st_size) > maxBytes)
@@ -347,7 +347,7 @@ Result<std::string> readRegularFile(const fs::path& file, std::size_t maxBytes)
         {
             if (errno == EINTR)
                 continue;
-            return TextResult::failure(ioError("cannot read " + pathText(file) + ": " + errnoText(errno)));
+            return TextResult::failure(ioError("cannot read the file: " + errnoText(errno)));
         }
         if (read == 0)
             break;

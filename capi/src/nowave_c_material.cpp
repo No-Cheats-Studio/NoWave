@@ -141,6 +141,28 @@ std::string utf8FromPath(const std::filesystem::path& path)
     return std::string(reinterpret_cast<const char*>(text.data()), text.size());
 }
 
+/** A file name for a message, never throwing for an unconvertible name (an unpaired UTF-16
+ *  surrogate is allowed in Windows file names, R3-M1): characters outside printable ASCII become
+ *  '?'. Mirrors user_directory::pathText of the core (private there, capi sees only public headers). */
+std::string fileNameText(const std::filesystem::path& name)
+{
+    try
+    {
+        return utf8FromPath(name);
+    }
+    catch (const std::bad_alloc&)
+    {
+        throw;
+    }
+    catch (const std::exception&)
+    {
+        std::string text;
+        for (const auto c : name.native())
+            text += (c >= 0x20 && c < 0x7F) ? static_cast<char>(c) : '?';
+        return text;
+    }
+}
+
 /** The diagnostic list of a folder load: the folder's own problems, then per file (sorted by file name)
  *  its reasons and warnings; the message gets the file name (not the full path) as prefix. */
 std::vector<Diagnostic> loadDiagnostics(const LoadReport& report)
@@ -150,7 +172,7 @@ std::vector<Diagnostic> loadDiagnostics(const LoadReport& report)
     {
         if (entry.outcome == LoadReport::Outcome::Ignored)
             continue;
-        const std::string name = utf8FromPath(entry.file.filename());
+        const std::string name = fileNameText(entry.file.filename());
         for (const Diagnostic& diagnostic : entry.diagnostics)
             list.push_back(Diagnostic { diagnostic.severity, diagnostic.code, diagnostic.path,
                                         name + ": " + diagnostic.message });

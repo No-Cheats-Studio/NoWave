@@ -56,7 +56,8 @@ struct DirectoryListing
 /**
  * Entries of `directory` (not recursive, link types from symlink_status). A missing folder gives
  * an empty listing with the warning "directory_missing"; a path that is not a folder fails with
- * "not_a_directory", other errors with "io_error".
+ * "not_a_directory", other errors with "io_error". The messages never contain the path (it may
+ * hold the user name; R3-M3).
  */
 Result<DirectoryListing> listDirectory(const std::filesystem::path& directory, std::size_t maxEntries);
 
@@ -65,7 +66,8 @@ bool hasJsonExtension(const std::filesystem::path& file);
 
 /**
  * Contents of `file` if it is a regular file (checked on the opened handle, links are not
- * followed) of at most `maxBytes` bytes. Errors: "not_regular_file", "too_large", "io_error".
+ * followed) of at most `maxBytes` bytes. Errors: "not_regular_file", "too_large", "io_error"; the
+ * messages never contain the path (the folder loader prefixes the file name itself; R3-M3).
  */
 Result<std::string> readRegularFile(const std::filesystem::path& file, std::size_t maxBytes);
 

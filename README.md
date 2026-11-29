@@ -227,14 +227,15 @@ come from Vorlaender, *Auralization* (2008), through the table of
 documented estimates. Every material lists its sources (`references`) and whether a value is
 literature, estimated or from the user (`provenance`).
 
-A material file (`nowave-material`, version 1), shortened:
+A material file (`nowave-material`, version 1), shortened (a file of your own needs its own id;
+the built-in ids such as `plaster` are reserved):
 
 ```json
 {
   "format": "nowave-material",
   "version": 1,
-  "id": "plaster",
-  "name": "Plaster",
+  "id": "my_plaster",
+  "name": "My plaster",
   "class": "plaster",
   "absorption": [0.02, 0.02, 0.03, 0.03, 0.04, 0.05],
   "scattering": 0.1,

@@ -777,6 +777,111 @@ TEST_CASE("nw_material_library_load_directory in a temporary folder", "[capi][ma
     CHECK_CODE(nw_material_library_find(third.library, "gamma", &index), NW_OK);
 }
 
+namespace
+{
+/** The messages of the diagnostic list of a library (the last folder load). */
+std::vector<std::string> diagnosticMessages(const nw_material_library* library)
+{
+    int32_t count = -1;
+    REQUIRE_OK(nw_material_library_diagnostic_count(library, &count));
+    std::vector<std::string> messages;
+    for (int32_t i = 0; i < count; ++i)
+    {
+        nw_diagnostic diagnostic {};
+        diagnostic.struct_size = sizeof(diagnostic);
+        REQUIRE_OK(nw_material_library_diagnostic_get(library, i, &diagnostic));
+        messages.emplace_back(diagnostic.message);
+    }
+    return messages;
+}
+} // namespace
+
+TEST_CASE("nw_material_library_load_directory: no message names the folder path (R3-M3)", "[capi][material]")
+{
+    TempDir temp(u8"paths");
+    // A unique token in every path; neither the last error nor the diagnostic list may contain it.
+    const std::string token = "p211token" + std::to_string(std::random_device {}());
+    const fs::path base = temp.root / token;
+    ScopedUserDataDir environment(base); // the default folder <base>/materials does not exist yet
+    LibraryHandle handle(false);
+    int32_t loaded = -1;
+    int32_t rejected = -1;
+    const auto checkNoPath = [&](const char* what)
+    {
+        INFO(what);
+        for (const std::string& message : diagnosticMessages(handle.library))
+        {
+            INFO(message);
+            CHECK(message.find(token) == std::string::npos);
+            CHECK(message.find("nowave_p2_08_") == std::string::npos);
+        }
+    };
+
+    // The default folder (NULL) is missing: NW_OK, nothing loaded, one warning.
+    REQUIRE_OK(nw_material_library_load_directory(handle.library, nullptr, &loaded, &rejected));
+    CHECK(loaded == 0);
+    CHECK(diagnosticMessages(handle.library).size() == 1);
+    checkNoPath("default folder missing");
+
+    // A folder of the caller is missing.
+    const std::string missing = utf8(base / "missing");
+    REQUIRE_OK(nw_material_library_load_directory(handle.library, missing.c_str(), &loaded, &rejected));
+    CHECK(diagnosticMessages(handle.library).size() == 1);
+    checkNoPath("caller folder missing");
+
+    // A file in place of the folder: NOT_FOUND.
+    fs::create_directories(base);
+    writeFile(base / "file.json", userDocument("file"));
+    const std::string aFile = utf8(base / "file.json");
+    CHECK_CODE(nw_material_library_load_directory(handle.library, aFile.c_str(), &loaded, &rejected), NW_ERROR_NOT_FOUND);
+    CHECK(diagnosticMessages(handle.library).size() == 1);
+    checkNoPath("file instead of a folder");
+    const std::string last = lastError(); // only meaningful right after the failed call
+    INFO("last error: " << last);
+    CHECK_FALSE(last.empty());
+    CHECK(last.find(token) == std::string::npos);
+    CHECK(last.find("nowave_p2_08_") == std::string::npos);
+
+    // A file above the size limit in the default folder: only its file name prefixes the text.
+    fs::create_directories(base / "materials");
+    writeFile(base / "materials" / "big.json", std::string(kMaterialJsonMaxBytes + 1, ' '));
+    REQUIRE_OK(nw_material_library_load_directory(handle.library, nullptr, &loaded, &rejected));
+    CHECK(rejected == 1);
+    const std::vector<std::string> messages = diagnosticMessages(handle.library);
+    REQUIRE(messages.size() == 1);
+    CHECK(messages.front().rfind("big.json: ", 0) == 0);
+    checkNoPath("file above the size limit");
+}
+
+#ifdef _WIN32
+TEST_CASE("nw_material_library_load_directory: a file name with an unpaired UTF-16 surrogate (R3-M1)",
+          "[capi][material]")
+{
+    // NTFS allows the name; it has no UTF-8 form. The load must still report its counts and list.
+    TempDir temp(u8"surrogate");
+    const fs::path folder = temp.root / "materials";
+    fs::create_directories(folder);
+    writeFile(folder / "ok.json", userDocument("ok"));
+    std::wstring badName = L"bad";
+    badName.push_back(static_cast<wchar_t>(0xD800));
+    badName += L".json";
+    writeFile(folder / fs::path(badName), "{ not json");
+    REQUIRE(fs::exists(folder / fs::path(badName)));
+
+    LibraryHandle handle(false);
+    int32_t loaded = -1;
+    int32_t rejected = -1;
+    REQUIRE_OK(nw_material_library_load_directory(handle.library, utf8(folder).c_str(), &loaded, &rejected));
+    CHECK(loaded == 1);
+    CHECK(rejected == 1);
+    CHECK(handle.count() == 1);
+    const std::vector<std::string> messages = diagnosticMessages(handle.library);
+    REQUIRE_FALSE(messages.empty());
+    CHECK(std::any_of(messages.begin(), messages.end(),
+                      [](const std::string& message) { return message.rfind("bad?.json: ", 0) == 0; }));
+}
+#endif
+
 TEST_CASE("nw_material_library_save and the default user folder", "[capi][material]")
 {
     TempDir temp(u8"save");

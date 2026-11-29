@@ -565,6 +565,84 @@ TEST_CASE("scene: room parameters with every limit", "[capi][scene]")
     CHECK_FAILS(nw_scene_get_room(scene, &unsized), NW_ERROR_INVALID_ARGUMENT);
 }
 
+TEST_CASE("scene: a mix that was set loads again, a loaded mix can be set again (R3-H2)", "[capi][scene]")
+{
+    // The setter and the parser sum the shares as written (four decimals, 0.001 tolerance).
+    // Equal splits 100 / n used to fail in load_json with percent_sum for n = 6 and 15.
+    for (int n = 1; n <= NW_MAX_SURFACE_SHARES; ++n)
+    {
+        INFO("equal split into " << n);
+        SceneHandle scene;
+        const std::vector<nw_surface_share> shares(static_cast<std::size_t>(n),
+                                                   share("plaster", static_cast<float>(100.0 / n)));
+        REQUIRE_OK(nw_scene_set_surface_mix(scene, NW_SURFACE_WALL, shares.data(), n));
+        REQUIRE_OK(nw_scene_build(scene, nullptr));
+        const std::string json = sceneJson(scene);
+        SceneHandle copy;
+        REQUIRE_OK(nw_scene_load_json(copy, json.data(), json.size()));
+        CHECK(sceneJson(copy) == json);
+    }
+
+    // Random mixes: whatever the setter accepts loads again, byte for byte.
+    std::mt19937 random(20261129u);
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    SceneHandle scene;
+    int accepted = 0;
+    for (int round = 0; round < 400; ++round)
+    {
+        const int count = 1 + static_cast<int>(random() % NW_MAX_SURFACE_SHARES);
+        std::vector<double> weights(static_cast<std::size_t>(count));
+        double weightSum = 0.0;
+        for (double& weight : weights)
+        {
+            weight = unit(random) + 1e-6;
+            weightSum += weight;
+        }
+        const double total = round % 2 == 0 ? 100.0 : 100.0 * unit(random);
+        std::vector<nw_surface_share> shares;
+        for (const double weight : weights)
+            shares.push_back(share("plaster", static_cast<float>(total * weight / weightSum)));
+        if (nw_scene_set_surface_mix(scene, NW_SURFACE_FLOOR, shares.data(), count) != NW_OK)
+            continue;
+        ++accepted;
+        const std::string json = sceneJson(scene);
+        SceneHandle copy;
+        REQUIRE_OK(nw_scene_load_json(copy, json.data(), json.size()));
+        CHECK(sceneJson(copy) == json);
+    }
+    CHECK(accepted >= 390);
+
+    // A loaded mix of 7 x 14.2858 (100.0006 as written) is read back and set again, and it builds.
+    SceneDocument document = parse(sceneJson(scene));
+    document.room.walls.clear();
+    for (int i = 0; i < 7; ++i)
+    {
+        MaterialShare item;
+        item.materialId = "plaster";
+        item.percent = 14.2858f;
+        document.room.walls.push_back(item);
+    }
+    const std::string sevenJson = writeSceneJson(document);
+    SceneHandle loaded;
+    REQUIRE_OK(nw_scene_load_json(loaded, sevenJson.data(), sevenJson.size()));
+    std::vector<nw_surface_share> read(7);
+    for (auto& item : read)
+        item.struct_size = sizeof(item);
+    int32_t count = -1;
+    REQUIRE_OK(nw_scene_get_surface_mix(loaded, NW_SURFACE_WALL, read.data(), 7, &count));
+    REQUIRE(count == 7);
+    REQUIRE_OK(nw_scene_set_surface_mix(loaded, NW_SURFACE_WALL, read.data(), count));
+    REQUIRE_OK(nw_scene_build(loaded, nullptr));
+
+    // The limit itself stays: 50 + 50.0009 is accepted, 50 + 50.0011 and 16 x 6.2501 are not.
+    nw_surface_share pair[2] = { share("plaster", 50.0f), share("plaster", 50.0009f) };
+    CHECK_CODE(nw_scene_set_surface_mix(loaded, NW_SURFACE_FLOOR, pair, 2), NW_OK);
+    pair[1].percent = 50.0011f;
+    CHECK_FAILS(nw_scene_set_surface_mix(loaded, NW_SURFACE_FLOOR, pair, 2), NW_ERROR_INVALID_ARGUMENT);
+    const std::vector<nw_surface_share> sixteen(16, share("plaster", 6.2501f));
+    CHECK_FAILS(nw_scene_set_surface_mix(loaded, NW_SURFACE_FLOOR, sixteen.data(), 16), NW_ERROR_INVALID_ARGUMENT);
+}
+
 TEST_CASE("scene: surface mix, 16 shares are the limit", "[capi][scene]")
 {
     SceneHandle scene;
@@ -1208,7 +1286,7 @@ TEST_CASE("material library: rejected files are retrievable through the diagnost
     REQUIRE_OK(nw_material_library_diagnostic_get(library, 0, &d));
     CHECK(d.severity == NW_DIAGNOSTIC_ERROR);
 
-    // a missing folder is an error of the call and its message is in the list
+    // a missing folder is not an error of the call: NW_OK and nothing loaded
     const std::string missing = utf8(folder.path / "missing_folder");
     int32_t kept = -1;
     REQUIRE_OK(nw_material_library_load_directory(library, missing.c_str(), &kept, nullptr)); // missing = nothing loaded

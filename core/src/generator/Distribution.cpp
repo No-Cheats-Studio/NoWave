@@ -23,6 +23,7 @@
 #include "generator/Distribution.h"
 
 #include "generator/PlacementRules.h"
+#include "material/MaterialFormat.h"
 
 #include <nowave/generator/GeneratorLimits.h>
 
@@ -91,8 +92,11 @@ void validateShare(const ResolvedShare& share, const std::string& path, bool onW
     {
         case PlacementRule::Band:
             field(finiteAtLeast(p.heightFromM, 0.0f), "heightFromM", "band start must be at least 0 m");
-            field(std::isfinite(p.heightToM) && p.heightToM > p.heightFromM, "heightToM",
-                  "band end must lie above the band start");
+            // At the resolution of the scene writer, as in the material and scene parsers (R3-H2).
+            field(std::isfinite(p.heightToM)
+                      && material_format::canonicalNumber(p.heightToM)
+                             > material_format::canonicalNumber(p.heightFromM),
+                  "heightToM", "band end must lie above the band start");
             break;
         case PlacementRule::Panels:
             field(finitePositive(p.panelWidthM), "panelWidthM", "panel width must be positive");
@@ -315,7 +319,8 @@ Result<DistributionResult> distribute(const SurfaceGrid& grid, std::span<const R
             "too_many_shares", surface, "at most " + std::to_string(kMaxSharesPerSurface) + " shares per surface"));
 
     std::vector<Diagnostic> errors;
-    double percentSum = 0.0;
+    double percentSum = 0.0;          // exact, for the target of the fill share
+    double canonicalPercentSum = 0.0; // at the writer's resolution, for the sum rule (R3-H2)
     std::ptrdiff_t fillShare = -1;
     for (std::size_t i = 0; i < shares.size(); ++i)
     {
@@ -329,9 +334,12 @@ Result<DistributionResult> distribute(const SurfaceGrid& grid, std::span<const R
                 fillShare = static_cast<std::ptrdiff_t>(i);
         }
         else if (std::isfinite(shares[i].percent))
+        {
             percentSum += shares[i].percent;
+            canonicalPercentSum += material_format::canonicalNumber(shares[i].percent);
+        }
     }
-    if (percentSum > kMaxSharePercent + 1e-9)
+    if (canonicalPercentSum > kMaxSharePercent + material_format::kPercentSumTolerance)
         errors.push_back(Diagnostic::error("percent_sum", surface,
                                            "the shares add up to " + number(percentSum) + " % (more than 100 %)"));
 

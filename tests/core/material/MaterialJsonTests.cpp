@@ -1,8 +1,12 @@
 // [material][json] (phase-2 P2-02, plan 3.3): material format JSON v1. Parsing (required fields,
 // class defaults, one negative case per rule, warnings for unknown keys), canonical writing
 // (golden bytes, round trip), the key tables of the enums, the id rule and toAcoustic().
+// P2-11 (R3-H1, R3-H2): a file at the size limit with many small containers is decided in linear
+// time; every valid material reads again after writing, byte for byte (bands at 0.0001 m).
 #include <nowave/material/MaterialJson.h>
 #include <nowave/material/MaterialLibrary.h>
+
+#include "material/MaterialFormat.h" // validateMaterial (white-box)
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -11,11 +15,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -608,6 +614,121 @@ TEST_CASE("Material format: guard errors (syntax, size, duplicates, overflow, UT
         CHECK(result.ok());
         CHECK(findCode(result.diagnostics, "unknown_key") != nullptr);
     }
+}
+
+TEST_CASE("Material format: 256 KiB of empty objects under an unknown key is decided in linear time",
+          "[material][json]")
+{
+    // R3-H1: the callback parser took about 17 s for this file. Generous limit, see JsonGuardTests.
+#ifdef NDEBUG
+    constexpr double kSecondsLimit = 2.0;
+#else
+    constexpr double kSecondsLimit = 20.0;
+#endif
+    std::string text = minimalDocument().dump();
+    text.insert(text.size() - 1, R"(,"zz":[{})");
+    const std::string tail = "]}";
+    text.resize(text.size() - 1); // without the closing brace
+    while (text.size() + 3 + tail.size() <= kMaterialJsonMaxBytes)
+        text += ",{}";
+    text.append(kMaterialJsonMaxBytes - text.size() - tail.size(), ' ');
+    text += tail;
+    REQUIRE(text.size() == kMaterialJsonMaxBytes);
+
+    const auto start = std::chrono::steady_clock::now();
+    const Result<MaterialDefinition> result = parseMaterialJson(text);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    INFO("seconds: " << seconds);
+    CHECK(seconds < kSecondsLimit);
+    REQUIRE(result.ok());
+    const Diagnostic* unknown = findCode(result.diagnostics, "unknown_key");
+    REQUIRE(unknown != nullptr);
+    CHECK(unknown->path == "/zz");
+}
+
+TEST_CASE("Material format: every valid material survives write, read and write byte for byte",
+          "[material][json]")
+{
+    // R3-H2: random materials with many decimals; bands down to the 0.0001 m resolution. Whatever
+    // validateMaterial() accepts, the writer writes, the reader loads and the second write equals
+    // the first.
+    std::mt19937 random(20261129u);
+    std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+    std::uniform_real_distribution<float> length(0.0f, 100.0f);
+    std::uniform_real_distribution<float> tile(kTextureTileSizeMinM, kTextureTileSizeMaxM);
+    std::uniform_real_distribution<float> nearResolution(0.0f, 0.0004f);
+    std::size_t accepted = 0;
+    std::size_t narrowBandsAccepted = 0;
+    std::size_t narrowBandsRejected = 0;
+    for (int round = 0; round < 4000; ++round)
+    {
+        MaterialDefinition material = fullMaterial();
+        for (float& value : material.absorption)
+            value = unit(random);
+        for (float& value : material.scattering)
+            value = unit(random);
+        material.texture->tileSizeM = tile(random);
+        PlacementSpec& placement = material.placement;
+        placement.rule = static_cast<PlacementRule>(random() % 8u);
+        placement.heightFromM = length(random) * 0.5f;
+        placement.heightToM = placement.heightFromM + (round % 2 == 0 ? nearResolution(random) : length(random) * 0.5f);
+        placement.panelWidthM = length(random) * 0.1f;
+        placement.panelHeightM = length(random) * 0.1f;
+        placement.spacingM = length(random) * 0.1f;
+        placement.sillM = length(random) * 0.05f;
+        placement.cornerMarginM = length(random) * 0.05f;
+        const bool narrowBand = placement.rule == PlacementRule::Band && round % 2 == 0;
+
+        if (!material_format::validateMaterial(material).empty())
+        {
+            narrowBandsRejected += narrowBand ? 1u : 0u;
+            continue;
+        }
+        ++accepted;
+        narrowBandsAccepted += narrowBand ? 1u : 0u;
+        const std::string written = writeMaterialJson(material);
+        INFO(written);
+        const Result<MaterialDefinition> parsed = parseMaterialJson(written);
+        REQUIRE(parsed.ok());
+        CHECK(writeMaterialJson(*parsed.value) == written);
+    }
+    CHECK(accepted >= 2000);
+    CHECK(narrowBandsAccepted >= 20);
+    CHECK(narrowBandsRejected >= 20);
+}
+
+TEST_CASE("Material format: a band thinner than 0.0001 m is rejected everywhere", "[material][json]")
+{
+    // R3-H2: 0 .. 0.00003 m would be written as 0.0 .. 0.0, which no reader accepts.
+    MaterialDefinition material = fullMaterial();
+    material.placement = PlacementSpec {};
+    material.placement.rule = PlacementRule::Band;
+    material.placement.heightFromM = 0.0f;
+    material.placement.heightToM = 0.00003f;
+    const std::vector<Diagnostic> errors = material_format::validateMaterial(material);
+    REQUIRE(errors.size() == 1);
+    CHECK(errors.front().code == "out_of_range");
+    CHECK(errors.front().path == "/placement/heightToM");
+
+    MaterialLibrary library;
+    const Result<std::size_t> added = library.add(material, false);
+    CHECK_FALSE(added.ok());
+    CHECK(findCode(added.diagnostics, "out_of_range") != nullptr);
+
+    nlohmann::json document = minimalDocument();
+    document["placement"] = { { "rule", "band" }, { "heightFromM", 1.00001 }, { "heightToM", 1.00004 } };
+    const Result<MaterialDefinition> parsed = parseMaterialJson(document.dump());
+    CHECK_FALSE(parsed.ok());
+    const Diagnostic* band = findCode(parsed.diagnostics, "out_of_range");
+    REQUIRE(band != nullptr);
+    CHECK(band->path == "/placement/heightToM");
+
+    // One step of the resolution is enough.
+    material.placement.heightToM = 0.0001f;
+    CHECK(material_format::validateMaterial(material).empty());
+    document["placement"]["heightToM"] = 1.0001;
+    document["placement"]["heightFromM"] = 1.0;
+    CHECK(parseMaterialJson(document.dump()).ok());
 }
 
 TEST_CASE("Material format: a newer version or another format is reported alone", "[material][json]")

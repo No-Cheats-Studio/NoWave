@@ -29,66 +29,94 @@ std::string inQuotes(std::string_view text)
     return result;
 }
 
-// Tracks the path through the document while nlohmann parses and remembers the first duplicate
-// key. nlohmann reports objects and arrays with start/end events and every scalar with one value
-// event (parse_event_t::value is not sent for containers).
-class DuplicateKeyDetector
+// Reads the document once without building it and remembers the first syntax error and the first
+// duplicate key (with its JSON pointer). Linear in the document size: the callback parser of
+// nlohmann searches the parent container after every closed object, which made documents with many
+// small objects quadratic (R3-H1). The document itself is then built by the plain parser.
+class DocumentScanner final : public nlohmann::json::json_sax_t
 {
 public:
-    bool onEvent(nlohmann::json::parse_event_t event, const nlohmann::json& parsed)
+    bool null() override { return elementDone(); }
+    bool boolean(bool) override { return elementDone(); }
+    bool number_integer(number_integer_t) override { return elementDone(); }
+    bool number_unsigned(number_unsigned_t) override { return elementDone(); }
+    bool number_float(number_float_t, const string_t&) override { return elementDone(); }
+    bool string(string_t&) override { return elementDone(); }
+    bool binary(binary_t&) override { return elementDone(); }
+    bool start_object(std::size_t) override { return open(true); }
+    bool key(string_t& key) override { return onKey(key); }
+    bool end_object() override { return close(); }
+    bool start_array(std::size_t) override { return open(false); }
+    bool end_array() override { return close(); }
+
+    bool parse_error(std::size_t, const std::string&, const nlohmann::json::exception& error) override
     {
-        using Event = nlohmann::json::parse_event_t;
-        switch (event)
-        {
-            case Event::object_start: frames_.push_back(Frame { true, {}, {}, 0 }); break;
-            case Event::array_start: frames_.push_back(Frame { false, {}, {}, 0 }); break;
-            case Event::object_end:
-            case Event::array_end:
-                if (!frames_.empty())
-                    frames_.pop_back();
-                elementDone();
-                break;
-            case Event::key: onKey(parsed); break;
-            case Event::value: elementDone(); break;
-        }
-        return true;
+        // Syntax errors, NaN/Infinity (not JSON) and numbers beyond the double range (406); the
+        // same exception the plain parser would throw.
+        parseError_ = error.what();
+        return false;
     }
 
+    const std::optional<std::string>& parseError() const noexcept { return parseError_; }
     const std::optional<std::string>& duplicate() const noexcept { return duplicate_; }
 
 private:
     struct Frame
     {
-        bool object;
+        bool object = false;
         std::set<std::string, std::less<>> keys; // object: keys seen so far
         std::string key;                          // object: current key
-        std::size_t index;                        // array: index of the current element
+        std::size_t index = 0;                    // array: index of the current element
     };
 
-    void elementDone() noexcept
+    // Frames are reused, so a document with many small containers does not allocate per container
+    // (the depth is limited by scanDepth before this runs).
+    bool open(bool object)
     {
-        if (!frames_.empty() && !frames_.back().object)
-            ++frames_.back().index;
+        if (depth_ == frames_.size())
+            frames_.emplace_back();
+        Frame& frame = frames_[depth_++];
+        frame.object = object;
+        frame.keys.clear();
+        frame.key.clear();
+        frame.index = 0;
+        return true;
     }
 
-    void onKey(const nlohmann::json& parsed)
+    bool close() noexcept
     {
-        if (frames_.empty() || !parsed.is_string())
-            return;
-        const std::string& key = parsed.get_ref<const std::string&>();
-        Frame& top = frames_.back();
+        if (depth_ > 0)
+            --depth_;
+        return elementDone();
+    }
+
+    bool elementDone() noexcept
+    {
+        if (depth_ > 0 && !frames_[depth_ - 1].object)
+            ++frames_[depth_ - 1].index;
+        return true;
+    }
+
+    bool onKey(const std::string& key)
+    {
+        if (depth_ == 0)
+            return true;
+        Frame& top = frames_[depth_ - 1];
         if (!top.keys.insert(key).second && !duplicate_)
         {
             std::string pointer;
-            for (std::size_t i = 0; i + 1 < frames_.size(); ++i)
+            for (std::size_t i = 0; i + 1 < depth_; ++i)
                 pointer = frames_[i].object ? pointerChild(pointer, frames_[i].key)
                                             : pointerChild(pointer, frames_[i].index);
             duplicate_ = pointerChild(pointer, key);
         }
         top.key = key;
+        return true;
     }
 
     std::vector<Frame> frames_;
+    std::size_t depth_ = 0;
+    std::optional<std::string> parseError_;
     std::optional<std::string> duplicate_;
 };
 } // namespace
@@ -211,25 +239,36 @@ Result<nlohmann::json> parseGuarded(std::string_view text, const Limits& limits)
             "too_deep", "",
             "arrays and objects are nested deeper than " + std::to_string(limits.maxDepth) + " levels"));
 
-    DuplicateKeyDetector detector;
-    nlohmann::json document;
+    // First pass: syntax and duplicate keys, linear and without building the document. A syntax
+    // error is reported before a duplicate, as the parser stops at the first syntax error.
+    DocumentScanner scanner;
     try
     {
-        document = nlohmann::json::parse(
-            body.data(), body.data() + body.size(),
-            [&detector](int, nlohmann::json::parse_event_t event, nlohmann::json& parsed)
-            { return detector.onEvent(event, parsed); },
-            /*allow_exceptions=*/true, /*ignore_comments=*/false);
+        nlohmann::json::sax_parse(body.data(), body.data() + body.size(), &scanner,
+                                  nlohmann::json::input_format_t::json, /*strict=*/true,
+                                  /*ignore_comments=*/false);
     }
     catch (const nlohmann::json::exception& error)
     {
-        // Syntax errors, NaN/Infinity (not JSON) and numbers beyond the double range (406).
         return GuardResult::failure(Diagnostic::error("parse_error", "", error.what()));
     }
-
-    if (detector.duplicate())
+    if (scanner.parseError())
+        return GuardResult::failure(Diagnostic::error("parse_error", "", *scanner.parseError()));
+    if (scanner.duplicate())
         return GuardResult::failure(Diagnostic::error(
-            "duplicate_key", *detector.duplicate(), "duplicate key in an object"));
+            "duplicate_key", *scanner.duplicate(), "duplicate key in an object"));
+
+    // Second pass: build the document with the plain parser (no callback, linear).
+    nlohmann::json document;
+    try
+    {
+        document = nlohmann::json::parse(body.data(), body.data() + body.size(), /*cb=*/nullptr,
+                                         /*allow_exceptions=*/true, /*ignore_comments=*/false);
+    }
+    catch (const nlohmann::json::exception& error)
+    {
+        return GuardResult::failure(Diagnostic::error("parse_error", "", error.what()));
+    }
 
     GuardResult result;
     result.value = std::move(document);

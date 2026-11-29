@@ -257,6 +257,18 @@ TEST_CASE("PBR estimate: invalid buffers and parameters are rejected", "[materia
     const SyntheticImage grey = makeImage(64, 1, 8);
     rejected(normalInput(grey), "/normal");
 
+    // R3-N7: 16-bit rows must start on a sample, an odd stride is rejected (height and normal).
+    SyntheticImage odd16 = makeImage(64, 1, 16);
+    std::vector<unsigned char> oddBytes(static_cast<std::size_t>(64) * 129, 0);
+    odd16.view.data = oddBytes.data();
+    odd16.view.rowStrideBytes = 129;
+    rejected(heightInput(odd16), "/height");
+    SyntheticImage oddNormal = makeImage(64, 3, 16);
+    std::vector<unsigned char> oddNormalBytes(static_cast<std::size_t>(64) * 385, 0);
+    oddNormal.view.data = oddNormalBytes.data();
+    oddNormal.view.rowStrideBytes = 385;
+    rejected(normalInput(oddNormal), "/normal");
+
     for (const float tile : { 0.0f, std::numeric_limits<float>::quiet_NaN(), 0.01f, 25.0f })
     {
         PbrInput input = heightInput(good);
@@ -282,6 +294,15 @@ TEST_CASE("PBR estimate: limits of the buffer check are accepted", "[material][p
     std::vector<unsigned char> bytes(static_cast<std::size_t>(64) * 100, 0);
     padded.view.data = bytes.data();
     padded.view.rowStrideBytes = 100;
+    CHECK(estimate(heightInput(padded)).ok());
+
+    // 16 bit with an even padded stride (R3-N7), and an odd stride for 8 bit stays fine.
+    SyntheticImage padded16 = makeImage(64, 1, 16);
+    std::vector<unsigned char> bytes16(static_cast<std::size_t>(64) * 130, 0);
+    padded16.view.data = bytes16.data();
+    padded16.view.rowStrideBytes = 130;
+    CHECK(estimate(heightInput(padded16)).ok());
+    padded.view.rowStrideBytes = 99;
     CHECK(estimate(heightInput(padded)).ok());
 }
 

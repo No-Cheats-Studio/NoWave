@@ -197,7 +197,7 @@ void readShares(const json& list, std::string_view pointer, std::vector<Material
                     mf::readFloat(*member, child(itemPointer, "percent"), 0.0f, kMaxSharePercent, diagnostics))
             {
                 share.percent = *percent;
-                percentSum += static_cast<double>(*percent);
+                percentSum += mf::canonicalNumber(static_cast<double>(*percent)); // as written
             }
             else
             {
@@ -239,7 +239,10 @@ void readShares(const json& list, std::string_view pointer, std::vector<Material
         if (ok)
             shares.push_back(std::move(share));
     }
-    if (percentSum > static_cast<double>(kMaxSharePercent) + 1e-6)
+    // The rule sees the shares at the writer's resolution, so the verdict survives a write and a
+    // read (R3-H2); see mf::kPercentSumTolerance.
+    static_assert(static_cast<double>(kMaxSharesPerSurface) * 0.00005 < mf::kPercentSumTolerance);
+    if (percentSum > static_cast<double>(kMaxSharePercent) + mf::kPercentSumTolerance)
         addError(diagnostics, "percent_sum", std::string(pointer),
                  "the shares add up to more than 100 percent");
 }
