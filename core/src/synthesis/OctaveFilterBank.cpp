@@ -112,27 +112,69 @@ void OctaveFilterBank::prepare(std::size_t fftSize)
     }
 }
 
+// Overlap-add with a short FFT (phase-1 P09, review R1-W2): blocks of V = N - T + 1 input samples
+// give N output samples each, so nothing wraps around. Two consecutive blocks share one complex
+// FFT (real and imaginary part): the taps are real, so the real part of the result is the first
+// block filtered and the imaginary part the second. The FFT size depends on the taps, not on the
+// signal length, so the work stays in the cache and the memory is a few MB even for 10 s at 192 kHz.
 void OctaveFilterBank::apply(int band, std::span<const float> x, std::span<float> y)
 {
     const std::size_t len = std::min(x.size(), y.size());
     if (len == 0)
         return;
+    const std::size_t taps = static_cast<std::size_t>(numTaps_);
+    const std::size_t want = taps - 1 + std::min(x.size(), 4 * taps);
     std::size_t size = 2;
-    while (size < x.size() + static_cast<std::size_t>(numTaps_))
+    while (size < want)
         size <<= 1;
     prepare(size);
 
-    work_.assign(size, Complex {});
-    for (std::size_t n = 0; n < x.size(); ++n)
-        work_[n] = x[n];
-    transform(work_, false);
-    const auto& spectrum = spectra_[static_cast<std::size_t>(band)];
-    for (std::size_t k = 0; k < size; ++k)
-        work_[k] *= spectrum[k];
-    transform(work_, true);
-
+    const std::size_t valid = size - taps + 1; // input samples per block
+    const std::size_t blocks = (x.size() + valid - 1) / valid;
     const std::size_t d = static_cast<std::size_t>(delay());
-    for (std::size_t n = 0; n < len; ++n)
-        y[n] = static_cast<float>(work_[n + d].real());
+    const auto& spectrum = spectra_[static_cast<std::size_t>(band)];
+    std::fill(y.begin(), y.begin() + static_cast<std::ptrdiff_t>(len), 0.0f);
+    work_.resize(size);
+
+    // Adds the N outputs of the block starting at input sample `first` (from re or im) to y.
+    const auto accumulate = [&](std::size_t first, bool imaginary)
+    {
+        // Output sample m = first + i of the full convolution is y[m - d].
+        const std::size_t iBegin = first >= d ? 0 : d - first;
+        const std::size_t end = first + size; // one past the last m of this block
+        const std::size_t iEnd = std::min(size, end > d + len ? size - (end - (d + len)) : size);
+        for (std::size_t i = iBegin; i < iEnd; ++i)
+        {
+            const double v = imaginary ? work_[i].imag() : work_[i].real();
+            float& out = y[first + i - d];
+            out = static_cast<float>(static_cast<double>(out) + v);
+        }
+    };
+
+    for (std::size_t j = 0; j < blocks; j += 2)
+    {
+        const std::size_t first0 = j * valid;
+        const std::size_t first1 = (j + 1) * valid;
+        std::fill(work_.begin(), work_.end(), Complex {});
+        const std::size_t count0 = std::min(valid, x.size() - first0);
+        for (std::size_t i = 0; i < count0; ++i)
+            work_[i].real(x[first0 + i]);
+        const bool second = j + 1 < blocks;
+        if (second)
+        {
+            const std::size_t count1 = std::min(valid, x.size() - first1);
+            for (std::size_t i = 0; i < count1; ++i)
+                work_[i].imag(x[first1 + i]);
+        }
+        transform(work_, false);
+        for (std::size_t k = 0; k < size; ++k)
+            work_[k] *= spectrum[k];
+        transform(work_, true);
+
+        if (first0 < d + len)
+            accumulate(first0, false);
+        if (second && first1 < d + len)
+            accumulate(first1, true);
+    }
 }
 } // namespace nowave

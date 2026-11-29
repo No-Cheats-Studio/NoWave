@@ -13,11 +13,15 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <limits>
 #include <numbers>
+#include <random>
+#include <thread>
 #include <vector>
 
 using namespace nowave;
@@ -114,6 +118,83 @@ TEST_CASE("Filter bank: bands sum to a Dirac and white noise stays flat", "[synt
     for (std::size_t n = 0; n < noise.size(); ++n)
         maxError = std::max(maxError, static_cast<double>(std::abs(sum[n] - noise[n])));
     CHECK(maxError < 1e-4);
+}
+
+TEST_CASE("Filter bank: the overlap-add filter equals the direct convolution", "[synthesis]")
+{
+    // Phase-1 P09 (review R1-W2): apply() filters in short FFT blocks; every signal length, also
+    // shorter than the filter and across block boundaries, must give the direct convolution.
+    OctaveFilterBank bank(kSampleRate);
+    const int taps = bank.numTaps();
+    const int d = bank.delay();
+    std::mt19937 random(5);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    for (const int length : { 1, 50, taps - 1, taps, 2 * taps + 3, 9 * taps + 17, 48000 })
+    {
+        std::vector<float> x(static_cast<std::size_t>(length));
+        for (float& v : x)
+            v = uniform(random);
+        for (const int band : { 0, 3, kBandCount - 1 })
+        {
+            std::vector<float> y(x.size(), 99.0f);
+            bank.apply(band, x, y);
+            const auto& h = bank.taps(band);
+            double worst = 0.0;
+            for (int n = 0; n < length; n += std::max(1, length / 997))
+            {
+                double expected = 0.0;
+                for (int k = 0; k < taps; ++k)
+                {
+                    const int i = n + d - k;
+                    if (i >= 0 && i < length)
+                        expected += h[static_cast<std::size_t>(k)] * x[static_cast<std::size_t>(i)];
+                }
+                worst = std::max(worst, std::abs(expected - y[static_cast<std::size_t>(n)]));
+            }
+            INFO("length " << length << ", band " << band << ": largest error " << worst);
+            CHECK(worst < 1e-5);
+        }
+    }
+}
+
+TEST_CASE("Synthesis can be cancelled; a set flag stops it within a fraction of a second",
+          "[synthesis]")
+{
+    // Phase-1 P09 (review R1-W2): stop() of the engine must not wait for a long synthesis.
+    auto er = exponentialDecay(2.0, 10000, 1.0e-3f, 8, 8); // 64 paths of 10 s
+    SynthesisSettings settings;
+    settings.sampleRate = kSampleRate;
+    settings.lengthSamples = 10 * 48000;
+    std::atomic<bool> cancel { true };
+    settings.cancel = &cancel;
+    CHECK(synthesizeIr(er, settings).empty());
+    CHECK(synthesizeBand(er, 0, 0, 0, settings).empty());
+
+    cancel = false;
+    std::thread canceller(
+        [&]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            cancel = true;
+        });
+    const auto start = std::chrono::steady_clock::now();
+    const auto cancelled = synthesizeIr(er, settings);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    canceller.join();
+    INFO("returned after " << seconds << " s");
+    CHECK(cancelled.empty());
+    CHECK(seconds < 1.0); // uncancelled this synthesis takes several seconds
+
+    // A flag that stays false changes nothing (bit-identical).
+    auto small = exponentialDecay(0.6, 300, 1.0e-3f, 2, 1);
+    small.directAt(1, 0) = { 0.004f, 0.3f, true };
+    SynthesisSettings plain;
+    plain.sampleRate = kSampleRate;
+    plain.lengthSamples = 300 * 48;
+    SynthesisSettings watched = plain;
+    std::atomic<bool> never { false };
+    watched.cancel = &never;
+    CHECK(synthesizeIr(small, plain).data == synthesizeIr(small, watched).data);
 }
 
 TEST_CASE("Synthesis follows the energy histogram per band", "[synthesis]")

@@ -1,0 +1,72 @@
+// Configuration, settings, status and callback types of nowave::Engine (phase-1 plan 3.3).
+#pragma once
+
+#include <nowave/ImpulseResponseSet.h>
+#include <nowave/sim/Devices.h>
+#include <nowave/synthesis/LevelNormalizer.h>
+#include <nowave/types.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+namespace nowave
+{
+/** Fixed configuration of an Engine. The Engine constructor rejects values out of range. */
+struct EngineConfig
+{
+    double sampleRate = 48000.0;       // kMinSampleRate .. kMaxSampleRate (prepare() changes it)
+    int maxBlockSize = 512;            // kMinBlockSize .. kMaxBlockSize (prepare() changes it)
+    int numSources = 1;                // audio inputs, 1 .. kMaxSources
+    int numReceivers = 1;              // audio outputs, 1 .. kMaxReceivers
+    double maxIrSeconds = kMaxIrSeconds; // longest impulse response, (0, kMaxIrSeconds]
+    /**
+     * Memory of the impulse responses (decision E2, review R1-W4): the IR length is chosen so that
+     * Engine::kIrCopies IR sets plus Engine::kMaxLiveKernelSets kernel sets (partition spectra,
+     * about twice the IR size) of numSources x numReceivers paths fit. Longer IRs are shortened
+     * and flagged (EngineStatus::irTruncated). The FFT delay lines of the convolver are not counted.
+     */
+    std::size_t memoryBudgetBytes = std::size_t(1) << 30;
+    NormalizationMode normalization = NormalizationMode::PerReceiver; // decision E1
+    DeviceId device = DeviceId::automatic(); // "auto" | "cpu" | "gpu:<uuid>"
+    int cpuThreads = 0;                      // CPU raytracer threads, 0 = default (decision E5)
+    LogCallback log;                         // called on the thread that logs, never in process()
+};
+
+/** Raytracing settings; out-of-range values are clamped. */
+struct SimulationSettings
+{
+    int rays = kDefaultRayCount;      // rays per source, kMinRayCount .. kMaxRayCount
+    int bounces = kDefaultRayBounces; // reflections per ray, 0 .. kMaxRayBounces
+    bool recordRayPaths = false;      // keep the ray segments for display (Engine::rayPaths())
+};
+
+/** Snapshot of the engine state (Engine::status()). */
+struct EngineStatus
+{
+    SimulationStatus status = SimulationStatus::Idle;
+    std::optional<DeviceInfo> activeDevice; // device of the last pass; nullopt before the first
+    bool fallbackActive = false;            // the CPU runs although another device was wanted
+    bool irTruncated = false;               // the current IR was shortened (length cap or budget)
+    std::uint64_t traces = 0;               // completed raytraces since construction
+    std::uint64_t syntheses = 0;            // completed IR syntheses since construction
+    int liveKernelSets = 0;                 // kernel sets alive (<= Engine::kMaxLiveKernelSets)
+};
+
+/** Result of the synchronous Engine::simulate(). */
+struct SimulationResult
+{
+    SimulationStatus status = SimulationStatus::Failed;
+    std::shared_ptr<const ImpulseResponseSet> impulseResponses; // set if status == Ready
+    bool irTruncated = false;
+    std::string error; // reason if status != Ready
+};
+
+/** Final status of every simulation pass. */
+using StatusCallback = std::function<void(const EngineStatus&)>;
+/** A new impulse-response set ([receiver][source], numReceivers x numSources of the config). */
+using IrReadyCallback = std::function<void(std::shared_ptr<const ImpulseResponseSet>)>;
+} // namespace nowave

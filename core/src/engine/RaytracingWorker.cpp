@@ -180,10 +180,37 @@ void RaytracingWorker::publishRayPaths(std::vector<RaySegment> paths)
     rayPathsSnapshot = std::move(snapshot);
 }
 
-void RaytracingWorker::logMessage(LogLevel level, const std::string& message) const
+void RaytracingWorker::logMessage(LogLevel level, const std::string& message) const noexcept
 {
-    if (log)
-        log(level, message);
+    try
+    {
+        if (log)
+            log(level, message);
+    }
+    catch (...)
+    {
+        // A throwing log callback must not end the worker thread (review R1-W1).
+    }
+}
+
+// Worker thread: a pass threw (std::bad_alloc, an exception from a callback). The host keeps
+// running: status Failed, an empty IR if one was published (dry signal), and the inputs of the
+// pass count as handled, so the same state is not retried every 40 ms (review R1-W1).
+void RaytracingWorker::recoverFromException(const char* what, bool& hasPublishedIR) noexcept
+{
+    logMessage(LogLevel::Error, std::string("NoWave: The simulation pass failed with an exception (")
+                                    + (what != nullptr ? what : "unknown") + ").");
+    status.store(SimulationStatus::Failed, std::memory_order_release);
+    try
+    {
+        publishRayPaths({});
+        if (hasPublishedIR && (!irSink || irSink(ImpulseResponseSet {})))
+            hasPublishedIR = false;
+    }
+    catch (...)
+    {
+        logMessage(LogLevel::Error, "NoWave: Publishing the empty impulse response failed as well.");
+    }
 }
 
 // One pass on the worker thread: trace, IR length (E2), synthesis, normalisation per receiver (E1).
@@ -303,95 +330,123 @@ void RaytracingWorker::threadFunc()
     int appliedGeneration = -1;
     bool hasPublishedIR = false;
     bool sceneReady = false;
+    bool reuploadScene = false; // after an exception the scene state is unknown
     while (running.load(std::memory_order_acquire))
     {
-        const bool deviceChanged = appliedGeneration != deviceGeneration.load(std::memory_order_acquire);
-        if (deviceChanged)
+        // Inputs of this pass, recorded as handled if the pass throws.
+        std::shared_ptr<const RoomMesh> passMesh;
+        std::optional<SimulationSetup> passSetup;
+        try
         {
-            appliedGeneration = deviceGeneration.load(std::memory_order_acquire);
-            selectBackend();
-            sceneReady = false;
-            lastMesh.reset();
-            if (backend == nullptr)
-                status.store(SimulationStatus::NoDevice, std::memory_order_release);
-        }
-
-        const auto mesh = meshProvider ? meshProvider() : nullptr;
-        const bool meshChanged = mesh != lastMesh || (deviceChanged && mesh != nullptr);
-        // One snapshot per pass: change detection, trace and the recorded state use the same values.
-        const SimulationSetup setup = sanitized(setupProvider ? setupProvider() : SimulationSetup {});
-        const bool parametersChanged = !lastSetup || simulationSetupChanged(setup, *lastSetup);
-        if (meshChanged || parametersChanged || deviceChanged)
-        {
-            publishRayPaths({});
-            const bool meshValid = mesh != nullptr && mesh->isValid();
-            auto newStatus = backend == nullptr ? SimulationStatus::NoDevice
-                                                : (meshValid ? SimulationStatus::Computing
-                                                             : SimulationStatus::NoRoom);
-            status.store(newStatus, std::memory_order_release);
-
-            if (meshChanged)
+            const bool deviceChanged = appliedGeneration != deviceGeneration.load(std::memory_order_acquire);
+            if (deviceChanged)
             {
-                sceneReady = meshValid && backend != nullptr && backend->setScene(*mesh);
-                if (meshValid && backend != nullptr && !sceneReady
-                    && fallBackToCpu("Failed to upload the room BVH to " + backend->info().name + ". "
-                                     + backend->getLastError()))
-                    sceneReady = backend->setScene(*mesh);
-                if (meshValid && backend != nullptr && !sceneReady)
-                {
-                    newStatus = SimulationStatus::Failed;
-                    logMessage(LogLevel::Error, "NoWave: Failed to build the room BVH. " + backend->getLastError());
-                }
+                appliedGeneration = deviceGeneration.load(std::memory_order_acquire);
+                selectBackend();
+                sceneReady = false;
+                lastMesh.reset();
+                if (backend == nullptr)
+                    status.store(SimulationStatus::NoDevice, std::memory_order_release);
             }
 
-            std::vector<RaySegment> rayPaths;
-            ImpulseResponseSet irs;
-            bool publish = false;
-            if (newStatus == SimulationStatus::Computing && sceneReady)
+            const auto mesh = meshProvider ? meshProvider() : nullptr;
+            passMesh = mesh;
+            const bool meshChanged = mesh != lastMesh || (deviceChanged && mesh != nullptr);
+            // One snapshot per pass: change detection, trace and the recorded state use the same values.
+            const SimulationSetup setup = sanitized(setupProvider ? setupProvider() : SimulationSetup {});
+            passSetup = setup;
+            const bool parametersChanged = !lastSetup || simulationSetupChanged(setup, *lastSetup);
+            if (meshChanged || parametersChanged || deviceChanged)
             {
-                bool simulated = simulate(setup, irs, rayPaths);
-                if (!running.load(std::memory_order_acquire))
-                    break; // stop() during the trace: publish nothing
-                // A failing GPU (device lost, out of memory) is replaced by the CPU for this pass.
-                if (!simulated && fallBackToCpu("Raytracing on the GPU failed."))
+                publishRayPaths({});
+                const bool meshValid = mesh != nullptr && mesh->isValid();
+                auto newStatus = backend == nullptr ? SimulationStatus::NoDevice
+                                                    : (meshValid ? SimulationStatus::Computing
+                                                                 : SimulationStatus::NoRoom);
+                status.store(newStatus, std::memory_order_release);
+
+                if (meshChanged || reuploadScene)
                 {
-                    rayPaths.clear();
-                    sceneReady = backend->setScene(*mesh);
-                    simulated = sceneReady && simulate(setup, irs, rayPaths);
+                    reuploadScene = false;
+                    sceneReady = meshValid && backend != nullptr && backend->setScene(*mesh);
+                    if (meshValid && backend != nullptr && !sceneReady
+                        && fallBackToCpu("Failed to upload the room BVH to " + backend->info().name + ". "
+                                         + backend->getLastError()))
+                        sceneReady = backend->setScene(*mesh);
+                    if (meshValid && backend != nullptr && !sceneReady)
+                    {
+                        newStatus = SimulationStatus::Failed;
+                        logMessage(LogLevel::Error, "NoWave: Failed to build the room BVH. " + backend->getLastError());
+                    }
+                }
+
+                std::vector<RaySegment> rayPaths;
+                ImpulseResponseSet irs;
+                bool publish = false;
+                if (newStatus == SimulationStatus::Computing && sceneReady)
+                {
+                    bool simulated = simulate(setup, irs, rayPaths);
                     if (!running.load(std::memory_order_acquire))
-                        break;
+                        break; // stop() during the trace: publish nothing
+                    // A failing GPU (device lost, out of memory) is replaced by the CPU for this pass.
+                    if (!simulated && fallBackToCpu("Raytracing on the GPU failed."))
+                    {
+                        rayPaths.clear();
+                        sceneReady = backend->setScene(*mesh);
+                        simulated = sceneReady && simulate(setup, irs, rayPaths);
+                        if (!running.load(std::memory_order_acquire))
+                            break;
+                    }
+                    if (simulated)
+                    {
+                        newStatus = SimulationStatus::Ready;
+                    }
+                    else
+                    {
+                        rayPaths.clear();
+                        irs = ImpulseResponseSet {};
+                        newStatus = SimulationStatus::Failed;
+                    }
+                    publish = true;
                 }
-                if (simulated)
+                else if (hasPublishedIR)
                 {
-                    newStatus = SimulationStatus::Ready;
+                    // Without a result an empty IR is published, so the signal stays dry.
+                    publish = true;
                 }
-                else
+
+                if (publish)
                 {
-                    rayPaths.clear();
-                    irs = ImpulseResponseSet {};
-                    newStatus = SimulationStatus::Failed;
+                    // The sink takes over the IR (the plugin prepares its convolution buffers there).
+                    const bool accepted = !irSink || irSink(irs);
+                    if (!accepted && newStatus == SimulationStatus::Ready)
+                        newStatus = SimulationStatus::Failed;
+                    hasPublishedIR = newStatus == SimulationStatus::Ready;
                 }
-                publish = true;
-            }
-            else if (hasPublishedIR)
-            {
-                // Without a result an empty IR is published, so the signal stays dry.
-                publish = true;
-            }
 
-            if (publish)
-            {
-                // The sink takes over the IR (the plugin prepares its convolution buffers there).
-                const bool accepted = !irSink || irSink(irs);
-                if (!accepted && newStatus == SimulationStatus::Ready)
-                    newStatus = SimulationStatus::Failed;
-                hasPublishedIR = newStatus == SimulationStatus::Ready;
+                status.store(newStatus, std::memory_order_release);
+                publishRayPaths(std::move(rayPaths));
+                lastMesh = mesh;
+                lastSetup = setup;
             }
-
-            status.store(newStatus, std::memory_order_release);
-            publishRayPaths(std::move(rayPaths));
-            lastMesh = mesh;
-            lastSetup = setup;
+        }
+        catch (const std::exception& exception)
+        {
+            recoverFromException(exception.what(), hasPublishedIR);
+            sceneReady = false;
+            reuploadScene = true;
+            lastMesh = passMesh;
+            if (passSetup)
+                lastSetup = passSetup;
+        }
+        catch (...)
+        {
+            recoverFromException(nullptr, hasPublishedIR);
+            sceneReady = false;
+            reuploadScene = true;
+            lastMesh = passMesh;
+            if (passSetup)
+                lastSetup = passSetup;
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(kDebounceMs));

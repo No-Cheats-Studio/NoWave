@@ -91,7 +91,12 @@ bool validLimits(const ConvolverLimits& l) noexcept
 
 // ---------------------------------------------------------------------------------- KernelSet
 KernelSet::KernelSet() { gLiveKernelSets.fetch_add(1, std::memory_order_relaxed); }
-KernelSet::~KernelSet() { gLiveKernelSets.fetch_sub(1, std::memory_order_relaxed); }
+KernelSet::~KernelSet()
+{
+    if (ownerLive_ != nullptr)
+        ownerLive_->fetch_sub(1, std::memory_order_acq_rel);
+    gLiveKernelSets.fetch_sub(1, std::memory_order_relaxed);
+}
 int KernelSet::liveCount() noexcept { return gLiveKernelSets.load(std::memory_order_relaxed); }
 void KernelSet::AlignedFree::operator()(float* p) const noexcept { pffft_aligned_free(p); }
 
@@ -108,6 +113,7 @@ struct Convolver::Impl
     std::vector<std::unique_ptr<FftStage>> stages;
 
     // ---- handover
+    std::shared_ptr<std::atomic<int>> live = std::make_shared<std::atomic<int>>(0);
     std::atomic<KernelSet*> pending { nullptr };
     RetireQueue<KernelSet, kRetireCapacity> retired;
 
@@ -393,6 +399,8 @@ std::unique_ptr<KernelSet> Convolver::makeKernels(const ImpulseResponseSet& irs)
     set->length_ = irs.length;
     set->sampleRate_ = irs.sampleRate;
     set->layoutKey_ = m.layoutKey;
+    set->ownerLive_ = m.live;
+    m.live->fetch_add(1, std::memory_order_acq_rel);
     set->headLength_ = plan.headLength;
     set->numFloats_ = paths * plan.floatsPerPath();
     set->data_.reset(static_cast<float*>(pffft_aligned_malloc(set->numFloats_ * sizeof(float))));
@@ -447,6 +455,16 @@ bool Convolver::submit(std::unique_ptr<KernelSet> kernels)
         return false;
     delete m.pending.exchange(kernels.release(), std::memory_order_acq_rel);
     return true;
+}
+
+int Convolver::liveKernelSets() const noexcept { return impl_->live->load(std::memory_order_acquire); }
+
+std::size_t Convolver::kernelSetBytes(int paths, int length)
+{
+    if (paths <= 0)
+        return 0;
+    return static_cast<std::size_t>(paths) * PartitionPlan::make(std::max(0, length)).floatsPerPath()
+           * sizeof(float);
 }
 
 int Convolver::collectRetired()

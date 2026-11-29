@@ -38,6 +38,10 @@ class RaytraceBackend;
  * repeated once), the worker falls back to the CPU raytracer (logged; isFallbackActive()).
  * stop() cancels a running CPU trace between blocks.
  *
+ * An exception during a pass (std::bad_alloc, a throwing callback) does not end the thread: the
+ * pass reports SimulationStatus::Failed, an empty IR is published if an IR was published before,
+ * and the next change of the setup or the room starts a new pass (review R1-W1).
+ *
  * All callbacks (setup provider, IR sink, mesh provider, log) are called on the worker thread.
  * The worker is independent of any plugin framework; the plugin connects it to its parameters
  * and its IR queue.
@@ -98,7 +102,8 @@ private:
     void publishRayPaths(std::vector<RaySegment> paths);
     bool simulate(const SimulationSetup& setup, ImpulseResponseSet& irs,
                   std::vector<RaySegment>& rayPaths);
-    void logMessage(LogLevel level, const std::string& message) const;
+    void logMessage(LogLevel level, const std::string& message) const noexcept;
+    void recoverFromException(const char* what, bool& hasPublishedIR) noexcept;
 
     SetupProvider setupProvider;
     IrSink        irSink;

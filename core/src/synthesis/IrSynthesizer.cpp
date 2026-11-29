@@ -75,8 +75,63 @@ std::vector<double> sampleVariance(const EnergyResponse& energy, int source, int
     return variance;
 }
 
+bool cancelled(const SynthesisSettings& settings) noexcept
+{
+    return settings.cancel != nullptr && settings.cancel->load(std::memory_order_relaxed);
+}
+
+/**
+ * y[n] *= g(n), with g interpolated between the block centres (block i has its centre at
+ * pos = i, pos(n) = (n + 0.5) / block - 0.5): geometrically if both neighbours are positive (an
+ * exponential decay stays exponential), linearly towards a zero gain (silent block), constant
+ * before the first and after the last centre. Within a segment the gain is a geometric (or
+ * arithmetic) sequence, so one pow per segment replaces two per sample (review R1-W2).
+ */
+void applyGains(std::vector<float>& y, const std::vector<double>& gain, std::size_t block)
+{
+    const std::size_t length = y.size();
+    const std::size_t numBlocks = gain.size();
+    // First sample with pos(n) >= i: n >= i * block + (block - 1) / 2, rounded up.
+    const auto segmentStart = [&](std::size_t i) { return std::min(length, i * block + block / 2); };
+    const auto scale = [&](std::size_t from, std::size_t to, double g)
+    {
+        for (std::size_t n = from; n < to; ++n)
+            y[n] = static_cast<float>(y[n] * g);
+    };
+
+    scale(0, segmentStart(0), gain[0]);
+    for (std::size_t i = 0; i + 1 < numBlocks; ++i)
+    {
+        const std::size_t from = segmentStart(i);
+        const std::size_t to = segmentStart(i + 1);
+        if (from >= to)
+            continue;
+        const double g0 = gain[i];
+        const double g1 = gain[i + 1];
+        const double invBlock = 1.0 / static_cast<double>(block);
+        const double t0 = (static_cast<double>(from) + 0.5) * invBlock - 0.5 - static_cast<double>(i);
+        if (g0 > 0.0 && g1 > 0.0)
+        {
+            const double ratio = g1 / g0;
+            const double step = std::pow(ratio, invBlock);
+            double g = g0 * std::pow(ratio, t0);
+            for (std::size_t n = from; n < to; ++n, g *= step)
+                y[n] = static_cast<float>(y[n] * g);
+        }
+        else
+        {
+            const double step = (g1 - g0) * invBlock;
+            double g = g0 + (g1 - g0) * t0;
+            for (std::size_t n = from; n < to; ++n, g += step)
+                y[n] = static_cast<float>(y[n] * g);
+        }
+    }
+    scale(segmentStart(numBlocks - 1), length, gain[numBlocks - 1]);
+}
+
 /** Rescales y so that its energy per block follows the target; gains are interpolated between block centres. */
-void fitEnergy(std::vector<float>& y, const std::vector<double>& target, int blockSamples)
+void fitEnergy(std::vector<float>& y, const std::vector<double>& target, int blockSamples,
+               const SynthesisSettings& settings)
 {
     const std::size_t length = y.size();
     const std::size_t block = static_cast<std::size_t>(std::max(blockSamples, 1));
@@ -85,39 +140,34 @@ void fitEnergy(std::vector<float>& y, const std::vector<double>& target, int blo
         return;
 
     std::vector<double> blockTarget(numBlocks, 0.0);
-    for (std::size_t n = 0; n < length; ++n)
-        blockTarget[n / block] += target[n];
+    for (std::size_t i = 0; i < numBlocks; ++i)
+    {
+        const std::size_t end = std::min(length, (i + 1) * block);
+        double sum = 0.0;
+        for (std::size_t n = i * block; n < end; ++n)
+            sum += target[n];
+        blockTarget[i] = sum;
+    }
 
     std::vector<double> gain(numBlocks);
     for (int iteration = 0; iteration < kFitIterations; ++iteration)
     {
-        std::vector<double> measured(numBlocks, 0.0);
-        for (std::size_t n = 0; n < length; ++n)
-            measured[n / block] += static_cast<double>(y[n]) * static_cast<double>(y[n]);
+        if (cancelled(settings))
+            return;
         for (std::size_t i = 0; i < numBlocks; ++i)
         {
+            const std::size_t end = std::min(length, (i + 1) * block);
+            double measured = 0.0;
+            for (std::size_t n = i * block; n < end; ++n)
+                measured += static_cast<double>(y[n]) * static_cast<double>(y[n]);
             if (!(blockTarget[i] > 0.0))
                 gain[i] = 0.0;
-            else if (!(measured[i] > 0.0))
+            else if (!(measured > 0.0))
                 gain[i] = 1.0;
             else
-                gain[i] = std::min(std::sqrt(blockTarget[i] / measured[i]), kMaxFitGain);
+                gain[i] = std::min(std::sqrt(blockTarget[i] / measured), kMaxFitGain);
         }
-        for (std::size_t n = 0; n < length; ++n)
-        {
-            // Gain nodes sit at the block centres.
-            const double pos = (static_cast<double>(n) + 0.5) / static_cast<double>(block) - 0.5;
-            const double clamped = std::clamp(pos, 0.0, static_cast<double>(numBlocks - 1));
-            const std::size_t i0 = static_cast<std::size_t>(clamped);
-            const std::size_t i1 = std::min(i0 + 1, numBlocks - 1);
-            const double t = clamped - static_cast<double>(i0);
-            // Geometric interpolation keeps an exponential decay exponential; a zero gain
-            // (silent block) falls back to a linear ramp.
-            const double g = gain[i0] > 0.0 && gain[i1] > 0.0
-                                 ? std::pow(gain[i0], 1.0 - t) * std::pow(gain[i1], t)
-                                 : gain[i0] * (1.0 - t) + gain[i1] * t;
-            y[n] = static_cast<float>(y[n] * g);
-        }
+        applyGains(y, gain, block);
     }
 }
 
@@ -141,7 +191,7 @@ std::vector<float> synthesizeBandWith(OctaveFilterBank& bank, const EnergyRespon
     bank.apply(band, x, y);
 
     const double blockSeconds = kFitBlockSeconds[static_cast<std::size_t>(band)];
-    fitEnergy(y, variance, static_cast<int>(std::lround(blockSeconds * settings.sampleRate)));
+    fitEnergy(y, variance, static_cast<int>(std::lround(blockSeconds * settings.sampleRate)), settings);
     return y;
 }
 } // namespace
@@ -150,7 +200,10 @@ std::vector<float> synthesizeBand(const EnergyResponse& energy, int source, int 
                                   const SynthesisSettings& settings)
 {
     OctaveFilterBank bank(settings.sampleRate);
-    return synthesizeBandWith(bank, energy, source, receiver, band, settings, resolveLength(energy, settings));
+    auto y = synthesizeBandWith(bank, energy, source, receiver, band, settings, resolveLength(energy, settings));
+    if (cancelled(settings))
+        y.clear();
+    return y;
 }
 
 ImpulseResponseSet synthesizeIr(const EnergyResponse& energy, const SynthesisSettings& settings)
@@ -172,6 +225,8 @@ ImpulseResponseSet synthesizeIr(const EnergyResponse& energy, const SynthesisSet
             float* out = irs.path(m, k);
             for (int band = 0; band < kBandCount; ++band)
             {
+                if (cancelled(settings))
+                    return ImpulseResponseSet {};
                 const auto y = synthesizeBandWith(bank, energy, k, m, band, settings, length);
                 for (int n = 0; n < length; ++n)
                     out[n] += y[static_cast<std::size_t>(n)];
@@ -186,6 +241,8 @@ ImpulseResponseSet synthesizeIr(const EnergyResponse& energy, const SynthesisSet
             }
         }
     }
+    if (cancelled(settings))
+        return ImpulseResponseSet {};
     return irs;
 }
 } // namespace nowave

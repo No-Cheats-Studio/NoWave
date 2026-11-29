@@ -9,7 +9,7 @@
 
 namespace nowave
 {
-/** Kind of a compute device; the automatic choice prefers the lower value. */
+/** Kind of a compute device; the device list is sorted by it (lower first). */
 enum class DeviceKind : int32_t
 {
     DiscreteGpu = 0,
@@ -20,7 +20,7 @@ enum class DeviceKind : int32_t
 
 /**
  * Stable identifier of a compute device, stored in plugin states:
- *   "auto"            automatic choice (best GPU, otherwise the CPU)
+ *   "auto"            automatic choice (best hardware GPU, otherwise the CPU raytracer)
  *   "cpu"             the CPU raytracer
  *   "gpu:<32 hex>"    a Vulkan GPU, by VkPhysicalDeviceIDProperties::deviceUUID
  * The default-constructed id is "auto".
@@ -77,7 +77,9 @@ std::vector<DeviceInfo> listDevices();
 
 /**
  * The device `wanted` stands for in `devices` (a list from listDevices()): "auto" = the first
- * entry, "cpu" = the CPU entry, "gpu:<uuid>" = that GPU. nullopt if the GPU is not in the list.
+ * discrete or integrated GPU, otherwise the CPU entry (a software Vulkan device is never chosen
+ * automatically, phase-1 P09); "cpu" = the CPU entry; "gpu:<uuid>" = that GPU, also a software
+ * one. nullopt if the GPU is not in the list or the list is empty.
  */
 std::optional<DeviceInfo> resolveDevice(const DeviceId& wanted, const std::vector<DeviceInfo>& devices);
 

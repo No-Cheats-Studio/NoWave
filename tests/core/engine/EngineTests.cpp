@@ -1,0 +1,897 @@
+// nowave::Engine (phase-1 P09): synchronous simulate() and the simulation thread, callbacks,
+// debounce, sample-rate change without a new trace, allocation-free process(), kernel handover
+// under stress, the memory budget with 8 x 8 paths, callbacks that stop or destroy the engine,
+// and on the GPU the device switch, the CPU fallback after a device loss mid-trace and the time
+// slices of the dispatches (review R1-W3). Also the exception safety of the raytracing worker
+// that the plugin uses until P11 (review R1-W1).
+
+#include "SimTestScenes.h"
+
+#include <nowave/convolution/Convolver.h>
+#include <nowave/engine/Engine.h>
+#include <nowave/engine/RaytracingWorker.h>
+#include <nowave/nowave.hpp>
+#include <nowave/scene/RoomPresets.h>
+
+#include "support/AllocationCounter.h"
+
+#include <catch2/catch_message.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace nowave;
+using namespace nowave::test;
+
+namespace
+{
+using Clock = std::chrono::steady_clock;
+
+bool waitFor(const std::function<bool()>& done, double seconds)
+{
+    const auto end = Clock::now() + std::chrono::duration<double>(seconds);
+    while (!done())
+    {
+        if (Clock::now() > end)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+}
+
+std::shared_ptr<const RoomMesh> studio()
+{
+    static const std::shared_ptr<const RoomMesh> mesh = RoomPresets::createMesh(RoomPresetId::Studio);
+    return mesh;
+}
+
+/** Collects log lines (any thread). */
+struct LogSink
+{
+    std::mutex mutex;
+    std::vector<std::string> lines;
+
+    LogCallback callback()
+    {
+        return [this](LogLevel, std::string_view message)
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            lines.emplace_back(message);
+        };
+    }
+    bool contains(const std::string& text)
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        return std::any_of(lines.begin(), lines.end(),
+                           [&](const std::string& line) { return line.find(text) != std::string::npos; });
+    }
+};
+
+EngineConfig cpuConfig(int sources, int receivers, LogSink* log = nullptr)
+{
+    EngineConfig config;
+    config.sampleRate = 48000.0;
+    config.maxBlockSize = 512;
+    config.numSources = sources;
+    config.numReceivers = receivers;
+    config.device = DeviceId::cpu();
+    config.cpuThreads = kTestCpuThreads;
+    if (log != nullptr)
+        config.log = log->callback();
+    return config;
+}
+
+SimulationSettings quickSettings()
+{
+    SimulationSettings settings;
+    settings.rays = 512;
+    settings.bounces = 8;
+    return settings;
+}
+
+/** The plugin's default 1 x 1 scene (vocal -> cardioid microphone) in the studio preset. */
+void setDefaultScene(Engine& engine)
+{
+    engine.setScene(studio());
+    const EmitterLayout layout = makeEmitterLayout(EmitterTypeSetup {});
+    REQUIRE(engine.setEmitters(layout.sources, layout.receivers));
+    engine.setSettings(quickSettings());
+}
+
+/** SpeakerBox -> Ears (2 x 2) with the source moved by dx metres. */
+void setStereoEmitters(Engine& engine, float dx = 0.0f)
+{
+    EmitterTypeSetup types;
+    types.outputType = OutputType::SpeakerBox;
+    types.inputType = InputType::Ears;
+    types.source.position.x += dx;
+    const EmitterLayout layout = makeEmitterLayout(types);
+    REQUIRE(engine.setEmitters(layout.sources, layout.receivers));
+}
+
+double pathEnergy(const ImpulseResponseSet& irs, int receiver, int source)
+{
+    double sum = 0.0;
+    const float* h = irs.path(receiver, source);
+    for (int n = 0; n < irs.length; ++n)
+        sum += static_cast<double>(h[n]) * h[n];
+    return sum;
+}
+
+/** Audio buffers for numSources inputs and numReceivers outputs. */
+struct AudioBuffers
+{
+    AudioBuffers(int sources, int receivers, int length)
+        : input(static_cast<std::size_t>(sources), std::vector<float>(static_cast<std::size_t>(length))),
+          output(static_cast<std::size_t>(receivers), std::vector<float>(static_cast<std::size_t>(length)))
+    {
+        for (auto& channel : input)
+            in.push_back(channel.data());
+        for (auto& channel : output)
+            out.push_back(channel.data());
+    }
+    void fillNoise(std::uint32_t seed)
+    {
+        std::mt19937 random(seed);
+        std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+        for (auto& channel : input)
+            for (float& v : channel)
+                v = uniform(random);
+    }
+    bool outputFinite() const
+    {
+        for (const auto& channel : output)
+            for (const float v : channel)
+                if (!std::isfinite(v))
+                    return false;
+        return true;
+    }
+    double outputEnergy() const
+    {
+        double sum = 0.0;
+        for (const auto& channel : output)
+            for (const float v : channel)
+                sum += static_cast<double>(v) * v;
+        return sum;
+    }
+
+    std::vector<std::vector<float>> input;
+    std::vector<std::vector<float>> output;
+    std::vector<const float*> in;
+    std::vector<float*> out;
+};
+
+std::optional<DeviceInfo> firstGpu()
+{
+    for (const auto& device : Engine::listDevices())
+        if (device.kind != DeviceKind::Cpu)
+            return device;
+    return std::nullopt;
+}
+} // namespace
+
+// ------------------------------------------------------------------------------- simulate()
+TEST_CASE("simulate() on the CPU in a room: Ready, one status and one IR callback", "[engine]")
+{
+    Engine engine(cpuConfig(2, 2));
+    CHECK(engine.status().status == SimulationStatus::Idle);
+    CHECK(engine.impulseResponses() == nullptr);
+    CHECK(engine.tailSeconds() == 0.0);
+    setDefaultScene(engine);
+
+    std::atomic<int> statusCalls { 0 };
+    std::atomic<int> irCalls { 0 };
+    SimulationStatus reported = SimulationStatus::Idle;
+    std::shared_ptr<const ImpulseResponseSet> delivered;
+    const auto caller = std::this_thread::get_id();
+    bool onCallerThread = true;
+    engine.setCallbacks(
+        [&](const EngineStatus& status)
+        {
+            ++statusCalls;
+            reported = status.status;
+            onCallerThread = onCallerThread && std::this_thread::get_id() == caller;
+        },
+        [&](std::shared_ptr<const ImpulseResponseSet> irs)
+        {
+            ++irCalls;
+            delivered = std::move(irs);
+            onCallerThread = onCallerThread && std::this_thread::get_id() == caller;
+        });
+
+    const SimulationResult result = engine.simulate();
+    INFO(result.error);
+    REQUIRE(result.status == SimulationStatus::Ready);
+    CHECK(statusCalls == 1);
+    CHECK(irCalls == 1);
+    CHECK(reported == SimulationStatus::Ready);
+    CHECK(onCallerThread);
+
+    REQUIRE(result.impulseResponses != nullptr);
+    CHECK(result.impulseResponses == delivered);
+    CHECK(result.impulseResponses == engine.impulseResponses());
+    const ImpulseResponseSet& irs = *result.impulseResponses;
+    CHECK(irs.numSources == 2); // padded to the configured channels
+    CHECK(irs.numReceivers == 2);
+    CHECK(irs.sampleRate == 48000.0);
+    CHECK(irs.length >= 4800); // at least 0.1 s (E2)
+    CHECK(std::abs(pathEnergy(irs, 0, 0) - 1.0) < 1e-3); // E1: receiver 0 has one source
+    CHECK(pathEnergy(irs, 0, 1) == 0.0);
+    CHECK(pathEnergy(irs, 1, 0) == 0.0);
+    CHECK(pathEnergy(irs, 1, 1) == 0.0);
+    CHECK(engine.tailSeconds() == irs.durationSeconds());
+
+    const EngineStatus status = engine.status();
+    CHECK(status.status == SimulationStatus::Ready);
+    CHECK(status.traces == 1);
+    CHECK(status.syntheses == 1);
+    REQUIRE(status.activeDevice.has_value());
+    CHECK(status.activeDevice->kind == DeviceKind::Cpu);
+    CHECK_FALSE(status.fallbackActive);
+    CHECK_FALSE(status.irTruncated);
+    CHECK(status.liveKernelSets == 1); // pending, not yet taken by process()
+
+    // The same scene gives the same IR (fixed seed).
+    const SimulationResult again = engine.simulate();
+    REQUIRE(again.status == SimulationStatus::Ready);
+    CHECK(again.impulseResponses->data == irs.data);
+    CHECK(engine.status().traces == 2);
+}
+
+TEST_CASE("simulate() reports missing input and refuses to run beside the thread", "[engine]")
+{
+    LogSink log;
+    Engine engine(cpuConfig(2, 2, &log));
+    std::atomic<int> statusCalls { 0 };
+    engine.setCallbacks([&](const EngineStatus&) { ++statusCalls; }, {});
+
+    SimulationResult result = engine.simulate();
+    CHECK(result.status == SimulationStatus::NoRoom);
+    CHECK_FALSE(result.error.empty());
+    CHECK(result.impulseResponses == nullptr);
+    CHECK(statusCalls == 1);
+
+    engine.setScene(studio());
+    result = engine.simulate();
+    CHECK(result.status == SimulationStatus::Failed); // no emitters yet
+    CHECK(result.error.find("setEmitters") != std::string::npos);
+
+    // Invalid emitters are rejected and leave the previous ones.
+    const EmitterLayout layout = makeEmitterLayout(EmitterTypeSetup {});
+    const std::vector<Emitter> three(3, layout.sources[0]);
+    CHECK_FALSE(engine.setEmitters(three, layout.receivers));
+    CHECK_FALSE(engine.setEmitters({}, layout.receivers));
+    Emitter broken = layout.sources[0];
+    broken.position.x = std::nanf("");
+    CHECK_FALSE(engine.setEmitters(std::vector<Emitter> { broken }, layout.receivers));
+    broken = layout.sources[0];
+    broken.pattern = static_cast<MicrophonePattern>(7);
+    CHECK_FALSE(engine.setEmitters(std::vector<Emitter> { broken }, layout.receivers));
+    REQUIRE(engine.setEmitters(layout.sources, layout.receivers));
+    engine.setSettings(quickSettings());
+
+    REQUIRE(engine.start());
+    result = engine.simulate();
+    CHECK(result.status == SimulationStatus::Failed);
+    CHECK(result.error.find("thread") != std::string::npos);
+    CHECK(engine.stop());
+    CHECK(engine.simulate().status == SimulationStatus::Ready);
+
+    // Out-of-range configurations are rejected by the constructor.
+    EngineConfig invalid = cpuConfig(2, 2);
+    invalid.numSources = 9;
+    CHECK_THROWS_AS(Engine(invalid), std::invalid_argument);
+    invalid = cpuConfig(2, 2);
+    invalid.sampleRate = 8000.0;
+    CHECK_THROWS_AS(Engine(invalid), std::invalid_argument);
+    CHECK_FALSE(engine.prepare(20000.0, 512));
+    CHECK_FALSE(engine.prepare(48000.0, 0));
+}
+
+// ------------------------------------------------------------------------------ thread, debounce
+TEST_CASE("Debounce: 10 rapid changes give at most 3 simulations", "[engine]")
+{
+    Engine engine(cpuConfig(2, 2));
+    engine.setScene(studio());
+    // Fast passes (a few ms): without the debounce every change would get its own pass.
+    SimulationSettings settings;
+    settings.rays = kMinRayCount;
+    settings.bounces = 2;
+    engine.setSettings(settings);
+    setStereoEmitters(engine);
+    std::atomic<int> statusCalls { 0 };
+    std::atomic<bool> onSimulationThread { true };
+    const auto caller = std::this_thread::get_id();
+    engine.setCallbacks(
+        [&](const EngineStatus&)
+        {
+            ++statusCalls;
+            if (std::this_thread::get_id() == caller)
+                onSimulationThread = false;
+        },
+        {});
+
+    REQUIRE(engine.start());
+    REQUIRE(waitFor([&] { return engine.status().status == SimulationStatus::Ready; }, 30.0));
+    CHECK(onSimulationThread);
+    const std::uint64_t first = engine.status().traces;
+    CHECK(first == 1);
+
+    for (int i = 1; i <= 10; ++i)
+    {
+        setStereoEmitters(engine, 0.05f * static_cast<float>(i));
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+    // Wait until the thread has been idle for a while.
+    std::uint64_t traces = first;
+    REQUIRE(waitFor(
+        [&]
+        {
+            const std::uint64_t now = engine.status().traces;
+            if (now != traces)
+            {
+                traces = now;
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            return engine.status().traces == now && engine.status().status == SimulationStatus::Ready;
+        },
+        30.0));
+    const std::uint64_t afterBurst = engine.status().traces - first;
+    INFO("simulations after 10 changes: " << afterBurst);
+    CHECK(afterBurst >= 1);
+    CHECK(afterBurst <= 3);
+
+    // Below the thresholds (2 mm, 0.5 degree) nothing is traced again.
+    {
+        EmitterTypeSetup types;
+        types.outputType = OutputType::SpeakerBox;
+        types.inputType = InputType::Ears;
+        types.source.position.x += 0.5f + 0.002f;
+        types.source.yawDegrees += 0.5f;
+        const EmitterLayout layout = makeEmitterLayout(types);
+        REQUIRE(engine.setEmitters(layout.sources, layout.receivers));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(engine.status().traces - first == afterBurst);
+    CHECK(engine.stop());
+}
+
+// --------------------------------------------------------------------------------- sample rate
+TEST_CASE("Sample rate 48 -> 96 kHz: new synthesis without a new trace, same tail", "[engine]")
+{
+    Engine engine(cpuConfig(2, 2));
+    engine.setScene(studio());
+    engine.setSettings(quickSettings());
+    setStereoEmitters(engine);
+    std::atomic<int> irCalls { 0 };
+    engine.setCallbacks({}, [&](std::shared_ptr<const ImpulseResponseSet>) { ++irCalls; });
+
+    REQUIRE(engine.simulate().status == SimulationStatus::Ready);
+    const double tail48 = engine.tailSeconds();
+    const int length48 = engine.impulseResponses()->length;
+    CHECK(engine.status().traces == 1);
+
+    // Only the block size: nothing is synthesised.
+    REQUIRE(engine.prepare(48000.0, 256));
+    CHECK(engine.status().syntheses == 1);
+    CHECK(engine.impulseResponses() != nullptr);
+
+    REQUIRE(engine.prepare(96000.0, 512));
+    EngineStatus status = engine.status();
+    CHECK(status.traces == 1);
+    CHECK(status.syntheses == 2);
+    CHECK(status.status == SimulationStatus::Ready);
+    CHECK(irCalls == 2);
+    const auto irs96 = engine.impulseResponses();
+    REQUIRE(irs96 != nullptr);
+    CHECK(irs96->sampleRate == 96000.0);
+    INFO("tail at 48 kHz " << tail48 << " s (" << length48 << " samples), at 96 kHz "
+                           << engine.tailSeconds() << " s (" << irs96->length << " samples)");
+    CHECK(std::abs(engine.tailSeconds() - tail48) <= 1.0 / 48000.0);
+    CHECK(std::abs(pathEnergy(*irs96, 0, 0) + pathEnergy(*irs96, 0, 1) - 1.0) < 1e-3);
+
+    // With the thread running the resynthesis happens there, again without a trace.
+    REQUIRE(engine.start());
+    REQUIRE(engine.prepare(44100.0, 512));
+    REQUIRE(waitFor([&] { return engine.status().syntheses == 3; }, 30.0));
+    REQUIRE(waitFor([&] { return engine.impulseResponses() != nullptr; }, 10.0));
+    CHECK(engine.impulseResponses()->sampleRate == 44100.0);
+    CHECK(engine.status().traces == 1);
+    CHECK(std::abs(engine.tailSeconds() - tail48) <= 1.0 / 44100.0);
+    CHECK(engine.stop());
+}
+
+// ---------------------------------------------------------------------------- audio thread
+TEST_CASE("process() is silent without an IR and allocation-free, also for blocks > maxBlockSize",
+          "[engine]")
+{
+    Engine engine(cpuConfig(2, 2));
+    AudioBuffers buffers(2, 2, 8192);
+    buffers.fillNoise(1);
+    for (auto& channel : buffers.output)
+        std::fill(channel.begin(), channel.end(), 1.0f);
+    engine.process(buffers.in.data(), buffers.out.data(), 3000);
+    CHECK(buffers.outputEnergy() == 0.0 + 2.0 * (8192 - 3000)); // only the 3000 samples were cleared
+
+    engine.setScene(studio());
+    engine.setSettings(quickSettings());
+    setStereoEmitters(engine);
+    REQUIRE(engine.simulate().status == SimulationStatus::Ready);
+
+    const int blocks[] = { 1, 64, 511, 512, 513, 3000, 8192, 100, 2048 };
+    std::size_t allocations = 0;
+    std::size_t deallocations = 0;
+    double energy = 0.0;
+    bool finite = true;
+    {
+        ScopedAllocationCounter counter;
+        // Pick-up, warm-up and fade-in of the first set, then steady state.
+        for (int round = 0; round < 20; ++round)
+            for (const int block : blocks)
+            {
+                engine.process(buffers.in.data(), buffers.out.data(), block);
+                finite = finite && std::isfinite(buffers.output[0][0]);
+            }
+        allocations = counter.allocations();
+        deallocations = counter.deallocations();
+    }
+    CHECK(allocations == 0);
+    CHECK(deallocations == 0);
+    CHECK(finite);
+
+    // A second IR crossfades in; still nothing allocated or freed on the audio thread.
+    setStereoEmitters(engine, 0.3f);
+    REQUIRE(engine.simulate().status == SimulationStatus::Ready);
+    {
+        ScopedAllocationCounter counter;
+        for (int round = 0; round < 20; ++round)
+            for (const int block : blocks)
+                engine.process(buffers.in.data(), buffers.out.data(), block);
+        engine.reset();
+        engine.process(buffers.in.data(), buffers.out.data(), 4096);
+        allocations = counter.allocations();
+        deallocations = counter.deallocations();
+    }
+    CHECK(allocations == 0);
+    CHECK(deallocations == 0);
+    energy = buffers.outputEnergy();
+    CHECK(energy > 0.0);
+    CHECK(buffers.outputFinite());
+}
+
+TEST_CASE("Meta-test: the allocation counter sees an allocation beside process()", "[engine]")
+{
+    // Counter-check of the test above: the same window detects a deliberate allocation.
+    Engine engine(cpuConfig(1, 1));
+    AudioBuffers buffers(1, 1, 512);
+    std::size_t allocations = 0;
+    {
+        ScopedAllocationCounter counter;
+        engine.process(buffers.in.data(), buffers.out.data(), 512);
+        auto* leak = new std::vector<float>(16);
+        delete leak;
+        allocations = counter.allocations();
+    }
+    CHECK(allocations >= 1);
+}
+
+TEST_CASE("Kernel handover under stress: moving emitters while the audio thread runs", "[engine]")
+{
+    Engine engine(cpuConfig(2, 2));
+    engine.setScene(studio());
+    SimulationSettings settings;
+    settings.rays = 256;
+    settings.bounces = 6;
+    engine.setSettings(settings);
+    setStereoEmitters(engine);
+    std::atomic<int> irCalls { 0 };
+    engine.setCallbacks({}, [&](std::shared_ptr<const ImpulseResponseSet>) { ++irCalls; });
+    REQUIRE(engine.start());
+
+    std::atomic<bool> audioRuns { true };
+    std::atomic<bool> audioPaused { false };
+    std::atomic<bool> finite { true };
+    std::atomic<int> maxLive { 0 };
+    std::atomic<std::int64_t> processed { 0 };
+    std::thread audioThread(
+        [&]
+        {
+            AudioBuffers buffers(2, 2, 1024);
+            buffers.fillNoise(7);
+            std::mt19937 random(11);
+            std::uniform_int_distribution<int> blockSize(1, 1024);
+            while (audioRuns.load())
+            {
+                if (audioPaused.load())
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    continue;
+                }
+                const int n = blockSize(random);
+                engine.process(buffers.in.data(), buffers.out.data(), n);
+                processed += n;
+                if (!std::isfinite(buffers.output[0][0]) || !std::isfinite(buffers.output[1][n - 1]))
+                    finite = false;
+            }
+        });
+
+    const auto watchLive = [&]
+    {
+        const int live = engine.status().liveKernelSets;
+        int seen = maxLive.load();
+        while (live > seen && !maxLive.compare_exchange_weak(seen, live))
+        {
+        }
+    };
+    // Phase 1: fast changes while the audio runs. Phase 2: the audio stalls (no set retires),
+    // the changes go on: the flow control must keep the number of kernel sets bounded.
+    for (int phase = 0; phase < 2; ++phase)
+    {
+        audioPaused = phase == 1;
+        const auto end = Clock::now() + std::chrono::milliseconds(1500);
+        for (int i = 0; Clock::now() < end; ++i)
+        {
+            setStereoEmitters(engine, 0.02f * static_cast<float>(i % 40));
+            for (int k = 0; k < 6; ++k)
+            {
+                watchLive();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+    }
+    audioPaused = false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // the audio thread catches up
+    watchLive();
+    CHECK(engine.stop());
+    audioRuns = false;
+    audioThread.join();
+
+    INFO("IRs " << irCalls.load() << ", traces " << engine.status().traces << ", most kernel sets alive "
+                << maxLive.load() << ", samples processed " << processed.load());
+    CHECK(irCalls.load() >= 4);
+    CHECK(finite);
+    CHECK(maxLive.load() <= Engine::kMaxLiveKernelSets);
+    CHECK(maxLive.load() >= 1);
+    // After the stop at most the playing set, an incoming one and a pending one remain.
+    CHECK(engine.status().liveKernelSets <= 3);
+}
+
+TEST_CASE("8 x 8 smoke test: the IR length respects the memory budget", "[engine]")
+{
+    EngineConfig config = cpuConfig(8, 8);
+    config.memoryBudgetBytes = std::size_t(16) << 20; // 16 MiB for 64 paths
+    Engine engine(config);
+    engine.setScene(studio());
+    SimulationSettings settings;
+    settings.rays = 256;
+    settings.bounces = kMaxRayBounces; // a tail longer than the budget allows (about 0.12 s)
+    engine.setSettings(settings);
+    std::vector<Emitter> sources;
+    std::vector<Emitter> receivers;
+    for (int i = 0; i < 8; ++i)
+    {
+        sources.push_back(emitter({ -2.0f + 0.1f * i, 1.2f + 0.1f * i, -1.5f + 0.4f * i }, { 1, 0, 0 },
+                                  MicrophonePattern::Cardioid));
+        receivers.push_back(emitter({ 2.0f - 0.1f * i, 1.5f, -1.5f + 0.4f * i }, { -1, 0, 0 },
+                                    MicrophonePattern::Omnidirectional));
+    }
+    REQUIRE(engine.setEmitters(sources, receivers));
+
+    const SimulationResult result = engine.simulate();
+    INFO(result.error);
+    REQUIRE(result.status == SimulationStatus::Ready);
+    const ImpulseResponseSet& irs = *result.impulseResponses;
+    CHECK(irs.numSources == 8);
+    CHECK(irs.numReceivers == 8);
+    CHECK(result.irTruncated);
+    CHECK(engine.status().irTruncated);
+    const std::size_t paths = 64;
+    const std::size_t budgetUse = Engine::kIrCopies * paths * static_cast<std::size_t>(irs.length) * sizeof(float)
+                                  + Engine::kMaxLiveKernelSets * Convolver::kernelSetBytes(64, irs.length);
+    INFO("IR length " << irs.length << " samples, budget use " << budgetUse << " of "
+                      << config.memoryBudgetBytes << " bytes");
+    CHECK(budgetUse <= config.memoryBudgetBytes);
+    // The budget is used: one partition more would not fit.
+    CHECK(Engine::kIrCopies * paths * static_cast<std::size_t>(irs.length + 64) * sizeof(float)
+              + Engine::kMaxLiveKernelSets * Convolver::kernelSetBytes(64, irs.length + 64)
+          > config.memoryBudgetBytes);
+    for (int r = 0; r < 8; ++r)
+    {
+        double energy = 0.0;
+        for (int s = 0; s < 8; ++s)
+            energy += pathEnergy(irs, r, s);
+        CHECK(std::abs(energy - 1.0) < 1e-3);
+    }
+
+    AudioBuffers buffers(8, 8, 512);
+    buffers.fillNoise(3);
+    double energy = 0.0;
+    for (int i = 0; i < 400; ++i)
+    {
+        engine.process(buffers.in.data(), buffers.out.data(), 512);
+        energy += buffers.outputEnergy();
+    }
+    CHECK(energy > 0.0);
+    CHECK(buffers.outputFinite());
+}
+
+// --------------------------------------------------------------------- callbacks and lifetime
+TEST_CASE("stop() and the destructor from a callback do not deadlock", "[engine]")
+{
+    SECTION("stop() from a callback on the simulation thread fails, stop() outside works")
+    {
+        LogSink log;
+        Engine engine(cpuConfig(2, 2, &log));
+        engine.setScene(studio());
+        engine.setSettings(quickSettings());
+        setStereoEmitters(engine);
+        std::atomic<int> stopResult { -1 };
+        engine.setCallbacks([&](const EngineStatus&) { stopResult = engine.stop() ? 1 : 0; }, {});
+        REQUIRE(engine.start());
+        REQUIRE(waitFor([&] { return stopResult.load() != -1; }, 30.0));
+        CHECK(stopResult == 0);
+        CHECK(log.contains("stop() was called from a callback"));
+        CHECK(engine.stop());
+    }
+    SECTION("the destructor from a callback on the simulation thread detaches the thread")
+    {
+        LogSink log;
+        auto engine = std::make_unique<Engine>(cpuConfig(2, 2, &log));
+        engine->setScene(studio());
+        engine->setSettings(quickSettings());
+        setStereoEmitters(*engine);
+        std::atomic<bool> destroyed { false };
+        std::atomic<int> callsAfter { 0 };
+        engine->setCallbacks(
+            [&](const EngineStatus&)
+            {
+                if (destroyed)
+                    ++callsAfter;
+            },
+            [&](std::shared_ptr<const ImpulseResponseSet>)
+            {
+                engine.reset();
+                destroyed = true;
+            });
+        REQUIRE(engine->start());
+        REQUIRE(waitFor([&] { return destroyed.load(); }, 30.0));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the thread ends
+        CHECK(callsAfter == 0);
+        CHECK(log.contains("destroyed from a callback"));
+    }
+    SECTION("the destructor from a callback of simulate()")
+    {
+        auto engine = std::make_unique<Engine>(cpuConfig(2, 2));
+        engine->setScene(studio());
+        engine->setSettings(quickSettings());
+        setStereoEmitters(*engine);
+        std::atomic<int> statusCalls { 0 };
+        engine->setCallbacks([&](const EngineStatus&) { ++statusCalls; },
+                             [&](std::shared_ptr<const ImpulseResponseSet>) { engine.reset(); });
+        Engine* raw = engine.get();
+        const SimulationResult result = raw->simulate();
+        CHECK(engine == nullptr);
+        CHECK(result.status == SimulationStatus::Ready);
+        CHECK(statusCalls == 0); // no callbacks after the destruction
+    }
+}
+
+TEST_CASE("prepare() with a new rate from a callback of simulate() synthesises again, no deadlock",
+          "[engine]")
+{
+    Engine engine(cpuConfig(2, 2));
+    engine.setScene(studio());
+    engine.setSettings(quickSettings());
+    setStereoEmitters(engine);
+    std::vector<double> rates;
+    engine.setCallbacks({},
+                        [&](std::shared_ptr<const ImpulseResponseSet> irs)
+                        {
+                            rates.push_back(irs->sampleRate);
+                            if (rates.size() == 1)
+                                CHECK(engine.prepare(96000.0, 512)); // re-entrant: simulate() runs
+                        });
+    const SimulationResult result = engine.simulate();
+    CHECK(result.status == SimulationStatus::Ready);
+    REQUIRE(rates.size() == 2);
+    CHECK(rates[0] == 48000.0);
+    CHECK(rates[1] == 96000.0);
+    REQUIRE(engine.impulseResponses() != nullptr);
+    CHECK(engine.impulseResponses()->sampleRate == 96000.0);
+    CHECK(engine.status().traces == 1);
+    CHECK(engine.status().syntheses == 2);
+}
+
+// ----------------------------------------------------------- raytracing worker (review R1-W1)
+TEST_CASE("The raytracing worker survives an exception in a pass (std::bad_alloc from the IR sink)",
+          "[engine]")
+{
+    std::mutex setupMutex;
+    SimulationSetup setup;
+    setup.rayCount = 256;
+    setup.rayBounces = 6;
+    std::atomic<bool> throwing { true };
+    std::atomic<int> accepted { 0 };
+    LogSink log;
+    const auto mesh = studio();
+    RaytracingWorker worker(
+        [&]
+        {
+            const std::lock_guard<std::mutex> lock(setupMutex);
+            return setup;
+        },
+        [&](const ImpulseResponseSet& irs)
+        {
+            if (throwing.load())
+                throw std::bad_alloc();
+            if (!irs.empty())
+                ++accepted;
+            return true;
+        },
+        [&] { return mesh; }, log.callback());
+    worker.setDevice(DeviceId::cpu());
+    worker.setCpuThreads(kTestCpuThreads);
+    worker.start(48000.0);
+
+    REQUIRE(waitFor([&] { return worker.getStatus() == SimulationStatus::Failed; }, 30.0));
+    CHECK(log.contains("exception"));
+    CHECK(accepted == 0);
+
+    // The thread is still alive: the next change gives an IR again.
+    throwing = false;
+    {
+        const std::lock_guard<std::mutex> lock(setupMutex);
+        setup.source.position.x += 0.1f;
+    }
+    REQUIRE(waitFor([&] { return worker.getStatus() == SimulationStatus::Ready; }, 30.0));
+    CHECK(accepted >= 1);
+    worker.stop();
+}
+
+// ------------------------------------------------------------------------------------- GPU
+TEST_CASE("Device switch CPU <-> GPU at runtime", "[engine][gpu]")
+{
+    const auto gpu = firstGpu();
+    if (!gpu)
+        SKIP("no Vulkan GPU available");
+    Engine engine(cpuConfig(2, 2));
+    engine.setScene(studio());
+    engine.setSettings(quickSettings());
+    setStereoEmitters(engine);
+    REQUIRE(engine.start());
+
+    const auto readyOn = [&](const DeviceId& device, std::uint64_t afterTraces)
+    {
+        return waitFor(
+            [&]
+            {
+                const EngineStatus status = engine.status();
+                return status.status == SimulationStatus::Ready && status.traces > afterTraces
+                       && status.activeDevice && status.activeDevice->id == device;
+            },
+            30.0);
+    };
+    CHECK(readyOn(DeviceId::cpu(), 0));
+    std::uint64_t traces = engine.status().traces;
+    CHECK(engine.setDevice(gpu->id));
+    INFO("GPU " << gpu->name);
+    CHECK(readyOn(gpu->id, traces));
+    CHECK_FALSE(engine.status().fallbackActive);
+    traces = engine.status().traces;
+    CHECK(engine.setDevice(DeviceId::cpu()));
+    CHECK(readyOn(DeviceId::cpu(), traces));
+    CHECK_FALSE(engine.status().fallbackActive);
+    CHECK(engine.stop());
+}
+
+TEST_CASE("A device loss in the middle of a GPU trace falls back to the CPU", "[engine][gpu]")
+{
+    const auto gpu = firstGpu();
+    if (!gpu)
+        SKIP("no Vulkan GPU available");
+    LogSink log;
+    EngineConfig config = cpuConfig(2, 2, &log);
+    config.device = gpu->id;
+    Engine engine(config);
+    engine.setScene(studio());
+    SimulationSettings settings;
+    settings.rays = 4096; // several time slices: the loss hits after the first dispatch
+    settings.bounces = 8;
+    engine.setSettings(settings);
+    setStereoEmitters(engine);
+
+    VulkanRaytracer::setSimulatedDeviceLossAfterChunks(1);
+    const SimulationResult result = engine.simulate();
+    VulkanRaytracer::setSimulatedDeviceLossAfterChunks(-1);
+    INFO(result.error);
+    CHECK(result.status == SimulationStatus::Ready);
+    const EngineStatus status = engine.status();
+    CHECK(status.fallbackActive);
+    REQUIRE(status.activeDevice.has_value());
+    CHECK(status.activeDevice->kind == DeviceKind::Cpu);
+    CHECK(log.contains("device lost"));
+    CHECK(log.contains("Falling back to the CPU"));
+    CHECK(status.traces == 1);
+
+    // Choosing the GPU again re-creates it.
+    REQUIRE(engine.setDevice(DeviceId::cpu()));
+    REQUIRE(engine.setDevice(gpu->id));
+    const SimulationResult again = engine.simulate();
+    CHECK(again.status == SimulationStatus::Ready);
+    REQUIRE(engine.status().activeDevice.has_value());
+    CHECK(engine.status().activeDevice->id == gpu->id);
+    CHECK_FALSE(engine.status().fallbackActive);
+}
+
+TEST_CASE("GPU dispatches run in short time slices; the result does not depend on the slicing",
+          "[engine][gpu]")
+{
+    const auto mesh = studio();
+    VulkanRaytracer raytracer;
+    prepareRaytracer(raytracer, *mesh);
+    if (raytracer.info().kind == DeviceKind::DiscreteGpu)
+        CHECK((raytracer.getSceneMemoryFlags() & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0);
+    CHECK_FALSE(raytracer.setDispatchTargetSeconds(0.0));
+    CHECK_FALSE(raytracer.setDispatchTargetSeconds(1.0));
+    CHECK(raytracer.getDispatchTargetSeconds() == VulkanRaytracer::kDefaultDispatchTargetSeconds);
+
+    EmitterTypeSetup types;
+    types.outputType = OutputType::SpeakerBox;
+    types.inputType = InputType::Ears;
+    TraceRequest request;
+    request.emitters = makeEmitterLayout(types);
+    request.raysPerSource = kMaxRayCount;
+    request.maxBounces = kMaxRayBounces;
+    request.maxSeconds = 2.0;
+
+    const EnergyResponse sliced = traceOrFail(raytracer, request);
+    const DispatchStats normal = raytracer.getLastDispatchStats();
+    INFO("default: " << normal.dispatches << " dispatches, longest " << normal.longestDispatchSeconds
+                     << " s, largest " << normal.largestDispatchRays << " rays");
+    // The first slice has 256 rays and each one grows at most 4x: 16384 rays need >= 4 dispatches
+    // (without slices the tap capacity alone would give 2).
+    CHECK(normal.dispatches >= 4);
+    CHECK(normal.largestDispatchRays <= raytracer.getLastChunkPlan().raysPerChunk);
+    CHECK(normal.longestDispatchSeconds < 1.0); // far below the Windows TDR of 2 s
+
+    REQUIRE(raytracer.setDispatchTargetSeconds(0.0005));
+    const EnergyResponse fine = traceOrFail(raytracer, request);
+    const DispatchStats many = raytracer.getLastDispatchStats();
+    INFO("0.5 ms target: " << many.dispatches << " dispatches, longest " << many.longestDispatchSeconds << " s");
+    CHECK(many.dispatches > normal.dispatches);
+
+    std::printf("Time slices on %s: default target %d dispatches (largest %lld rays, longest %.4f s, "
+                "total %.4f s); 0.5 ms target %d dispatches (longest %.4f s)\n",
+                raytracer.getDeviceName().c_str(), normal.dispatches,
+                static_cast<long long>(normal.largestDispatchRays), normal.longestDispatchSeconds,
+                normal.totalDispatchSeconds, many.dispatches, many.longestDispatchSeconds);
+
+    REQUIRE(sliced.energy.size() == fine.energy.size());
+    double maxRelative = 0.0;
+    for (std::size_t i = 0; i < sliced.energy.size(); ++i)
+    {
+        const double a = sliced.energy[i];
+        const double b = fine.energy[i];
+        if (a != b)
+            maxRelative = std::max(maxRelative, std::abs(a - b) / std::max(std::abs(a), std::abs(b)));
+    }
+    CHECK(maxRelative < 1e-5);
+    for (std::size_t i = 0; i < sliced.direct.size(); ++i)
+        CHECK(sliced.direct[i].energy == fine.direct[i].energy);
+}

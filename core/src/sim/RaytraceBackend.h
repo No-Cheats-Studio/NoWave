@@ -47,8 +47,9 @@ public:
 
 /**
  * Creates and initialises the backend for `device`: "cpu" = CpuRaytracer with cpuThreads threads
- * (0 = default, decision E5), "auto" = the best Vulkan GPU, "gpu:<uuid>" = that GPU. No
- * fallback here: returns nullptr with `error` if the device cannot be used.
+ * (0 = default, decision E5), "auto" = the best hardware Vulkan GPU (resolveDevice(); nullptr if
+ * there is only a software Vulkan device), "gpu:<uuid>" = that GPU. No fallback here: returns
+ * nullptr with `error` if the device cannot be used; the caller then uses the CPU.
  */
 std::unique_ptr<RaytraceBackend> createRaytraceBackend(const DeviceId& device, int cpuThreads,
                                                        std::string& error);

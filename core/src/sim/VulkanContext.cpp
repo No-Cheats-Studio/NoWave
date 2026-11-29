@@ -377,4 +377,13 @@ uint32_t VulkanContext::findMemoryType(uint32_t typeBits,
     }
     return UINT32_MAX;
 }
+
+VkMemoryPropertyFlags VulkanContext::memoryTypeFlags(uint32_t memoryType) const noexcept
+{
+    VkPhysicalDeviceMemoryProperties memoryProperties {};
+    instanceTable.vkGetPhysicalDeviceMemoryProperties(physDevice, &memoryProperties);
+    return memoryType < memoryProperties.memoryTypeCount
+               ? memoryProperties.memoryTypes[memoryType].propertyFlags
+               : 0;
+}
 } // namespace nowave

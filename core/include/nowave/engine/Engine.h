@@ -1,0 +1,120 @@
+// The NoWave engine: room simulation on its own thread and zero-latency convolution
+// (phase-1 plan 3.3 and 3.4).
+#pragma once
+
+#include <nowave/ImpulseResponseSet.h>
+#include <nowave/engine/EngineConfig.h>
+#include <nowave/scene/RoomMesh.h>
+#include <nowave/sim/Devices.h>
+#include <nowave/sim/EmitterLayout.h>
+#include <nowave/sim/RaySegment.h>
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace nowave
+{
+namespace engine
+{
+class AudioPath;
+class SimulationLoop;
+} // namespace engine
+
+/**
+ * Room -> raytrace (GPU or CPU) -> six-band energy -> IR synthesis -> IR length (E2) ->
+ * normalisation (E1) -> kernel handover -> zero-latency convolution of numSources inputs into
+ * numReceivers outputs.
+ *
+ * Two ways to simulate:
+ * - start(): a simulation thread watches the scene, the emitters, the settings and the device.
+ *   After a change it waits 40 ms for further changes (the latest state wins) and then traces if
+ *   something changed significantly (1 cm per axis, 1 degree, pattern, count, scene, settings or
+ *   device). stop() cancels a running CPU trace or synthesis.
+ * - simulate(): one pass on the calling thread; only while the thread is not running.
+ *
+ * Callbacks run on the simulation thread (with simulate() and prepare() without a running thread:
+ * on the calling thread), once per pass: the IR callback for a new IR, then the status callback
+ * with the final status. They may call any member; stop() and the destructor from a callback on
+ * the simulation thread do not deadlock: stop() fails, the destructor detaches the thread, which
+ * ends after the callback (both logged as errors).
+ *
+ * Emitters: up to numSources x numReceivers of the config. With fewer emitters the missing
+ * paths stay silent (sources beyond the count are ignored, receivers beyond it output silence).
+ *
+ * Threads: process() and reset() belong to the audio thread and never allocate, lock or wait.
+ * prepare() must not run concurrently with process() or reset() (host contract). All other
+ * members may be called from any non-real-time thread; start(), stop(), simulate() and prepare()
+ * from one control thread at a time.
+ */
+class Engine
+{
+public:
+    /** Kernel sets alive at the same time at most: playing, incoming, pending, being built. */
+    static constexpr int kMaxLiveKernelSets = 4;
+    /** IR sets counted in the memory budget: published, in synthesis, padded copy. */
+    static constexpr int kIrCopies = 3;
+    /** Base seed of the IR synthesis: the same scene gives the same IR (phase-1 A7). */
+    static constexpr std::uint32_t kSynthesisSeed = 0x4e6f5761u;
+
+    /** Throws std::invalid_argument if a value of the config is out of range. */
+    explicit Engine(EngineConfig config);
+    ~Engine();
+
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    /**
+     * Not real-time. A new sample rate re-prepares the convolver (silence until the next IR) and
+     * synthesises the IR again from the cached energy response, without a new trace. A new block
+     * size alone changes nothing audible. False (unchanged) for values out of range.
+     */
+    bool prepare(double sampleRate, int maxBlockSize);
+
+    void setScene(std::shared_ptr<const RoomMesh> scene);
+    /**
+     * 1..numSources sources and 1..numReceivers receivers with finite positions and directions
+     * and valid patterns; false (unchanged) otherwise.
+     */
+    bool setEmitters(std::span<const Emitter> sources, std::span<const Emitter> receivers);
+    void setSettings(const SimulationSettings& settings);
+    void setCallbacks(StatusCallback onStatus, IrReadyCallback onIrReady);
+
+    /** Starts the simulation thread (true if it runs). False during simulate(). */
+    bool start();
+    /** Stops and joins the simulation thread. False (and nothing happens) from its own callbacks. */
+    bool stop();
+    /** One pass on the calling thread. Fails (status Failed) while the thread is running. */
+    SimulationResult simulate();
+
+    /** The current IR set (nullptr without one), also available to the C API (Q14). */
+    std::shared_ptr<const ImpulseResponseSet> impulseResponses() const;
+    /** Ray segments of the last trace (SimulationSettings::recordRayPaths), never nullptr. */
+    std::shared_ptr<const std::vector<RaySegment>> rayPaths() const;
+    EngineStatus status() const noexcept;
+
+    /** All compute devices, best first (see nowave::listDevices()). Not for the audio thread. */
+    static std::vector<DeviceInfo> listDevices();
+    /**
+     * Wanted device for the following passes (the thread re-traces). True if it is available;
+     * a missing GPU is replaced by the automatic choice, and without a GPU the CPU is used.
+     */
+    bool setDevice(const DeviceId& device);
+
+    /** Length of the current IR in seconds (0 without one); the same at every sample rate. */
+    double tailSeconds() const noexcept;
+
+    /**
+     * Real-time: in[numSources] -> out[numReceivers], any numSamples >= 0 (blocks longer than
+     * maxBlockSize are split). Outputs are silent without an IR. Outputs may alias inputs.
+     */
+    void process(const float* const* in, float* const* out, int numSamples) noexcept;
+    /** Real-time: forgets the input history; a running crossfade finishes at once. */
+    void reset() noexcept;
+
+private:
+    std::shared_ptr<engine::AudioPath> audio;
+    std::shared_ptr<engine::SimulationLoop> loop;
+};
+} // namespace nowave

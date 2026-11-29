@@ -49,7 +49,14 @@ std::optional<DeviceInfo> resolveDevice(const DeviceId& wanted, const std::vecto
     if (devices.empty())
         return std::nullopt;
     if (wanted.isAutomatic())
-        return devices.front();
+    {
+        // A hardware GPU, otherwise NoWave's own CPU raytracer: a software Vulkan device
+        // (lavapipe, SwiftShader) is slower than the CPU raytracer and only used when chosen.
+        const auto gpu = std::find_if(devices.begin(), devices.end(), [](const DeviceInfo& device)
+                                      { return device.kind == DeviceKind::DiscreteGpu
+                                               || device.kind == DeviceKind::IntegratedGpu; });
+        return gpu != devices.end() ? *gpu : cpuDeviceInfo();
+    }
     const auto match = std::find_if(devices.begin(), devices.end(),
                                     [&](const DeviceInfo& device) { return device.id == wanted; });
     if (match != devices.end())

@@ -1,6 +1,7 @@
 // Prepared filter kernels of one impulse-response set for the zero-latency convolver.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -56,5 +57,6 @@ private:
     std::vector<std::size_t> stageData_; // float offset of each stage's spectra in data_
     std::unique_ptr<float[], AlignedFree> data_;
     std::size_t numFloats_ = 0;
+    std::shared_ptr<std::atomic<int>> ownerLive_; // live counter of the Convolver that made it
 };
 } // namespace nowave

@@ -67,6 +67,8 @@ public:
     const VolkDeviceTable& vkd() const noexcept { return deviceTable; }
 
     uint32_t findMemoryType(uint32_t typeBits, VkMemoryPropertyFlags props) const noexcept;
+    /** Property flags of a memory type of the physical device (0 for an invalid index). */
+    VkMemoryPropertyFlags memoryTypeFlags(uint32_t memoryType) const noexcept;
 
     const std::string& getLastError() const noexcept { return lastError; }
     const DeviceInfo& getDeviceInfo() const noexcept { return deviceInfo; }

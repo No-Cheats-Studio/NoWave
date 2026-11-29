@@ -4,6 +4,8 @@
 #include "raytracer_spv.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -14,13 +16,31 @@ namespace
 {
 constexpr uint32_t kDescriptorCount = 8;
 constexpr uint32_t kWorkgroupSize = 64; // local_size_x of raytracer.comp
+constexpr std::int64_t kFirstSliceRays = 256;
+
+// Test hook (setSimulatedDeviceLossAfterChunks): -1 = off.
+std::atomic<int> gSimulatedDeviceLossAfterChunks { -1 };
 } // namespace
+
+void VulkanRaytracer::setSimulatedDeviceLossAfterChunks(int dispatches) noexcept
+{
+    gSimulatedDeviceLossAfterChunks.store(dispatches < 0 ? -1 : dispatches, std::memory_order_release);
+}
+
+bool VulkanRaytracer::setDispatchTargetSeconds(double seconds) noexcept
+{
+    if (!(seconds > 0.0) || seconds > kMaxDispatchTargetSeconds)
+        return false;
+    dispatchTargetSeconds = seconds;
+    return true;
+}
 
 VulkanRaytracer::~VulkanRaytracer()
 {
     if (context.getDevice() != VK_NULL_HANDLE)
     {
         vk().vkDeviceWaitIdle(context.getDevice());
+        destroyBuffer(counterReadback);
         destroyBuffer(rayPathCounterBuffer);
         destroyBuffer(rayPathBuffer);
         destroyBuffer(counterBuffer);
@@ -51,16 +71,27 @@ bool VulkanRaytracer::initialize(const DeviceId& wanted)
         return false;
     }
 
+    // Memory placement (phase-1 P09; measured on the Studio 2 x 2 full-load trace, see
+    // ENTSCHEIDUNGEN.md P09): the CPU reads the taps and ray-path segments field by field, which
+    // from uncached (write-combined) host memory took 1.6 s for 480 000 taps while the dispatch
+    // itself took 2 ms. Buffers the CPU reads therefore use cached host memory. The counters (an
+    // atomicAdd per tap or segment) and the parameters (read by every invocation) live in
+    // device-local memory; the counters are cleared and copied to the readback buffer in the
+    // dispatch command buffer, the parameters are written there with vkCmdUpdateBuffer.
+    constexpr VkBufferUsageFlags kCounterUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                                                 | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                                                 | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (!createPipeline() ||
         !createBuffer(static_cast<VkDeviceSize>(tapCapacity) * sizeof(RayTap),
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, tapBuffer) ||
-        !createBuffer(sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, counterBuffer) ||
+                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, tapBuffer, Memory::HostCached) ||
+        !createBuffer(sizeof(uint32_t), kCounterUsage, counterBuffer, Memory::DeviceLocal) ||
         !createBuffer(static_cast<VkDeviceSize>(kMaxRaySegments) * sizeof(RaySegment),
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, rayPathBuffer) ||
-        !createBuffer(sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                      rayPathCounterBuffer) ||
+                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, rayPathBuffer, Memory::HostCached) ||
+        !createBuffer(sizeof(uint32_t), kCounterUsage, rayPathCounterBuffer, Memory::DeviceLocal) ||
         !createBuffer(sizeof(RaytraceParameters), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                      parametersBuffer))
+                      parametersBuffer, Memory::DeviceLocal) ||
+        !createBuffer(2 * sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT, counterReadback,
+                      Memory::HostCached))
         return false;
 
     return true;
@@ -81,7 +112,7 @@ bool VulkanRaytracer::setTapCapacity(int taps)
 
     Buffer replacement;
     if (!createBuffer(static_cast<VkDeviceSize>(taps) * sizeof(RayTap),
-                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, replacement))
+                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, replacement, Memory::HostCached))
         return false;
     vk().vkDeviceWaitIdle(context.getDevice());
     destroyBuffer(tapBuffer);
@@ -182,11 +213,16 @@ bool VulkanRaytracer::createPipeline()
 
 bool VulkanRaytracer::createBuffer(VkDeviceSize size,
                                    VkBufferUsageFlags usage,
-                                   Buffer& buffer)
+                                   Buffer& buffer,
+                                   Memory memory)
 {
+    constexpr VkMemoryPropertyFlags kHostVisible =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     VkBufferCreateInfo bufferInfo { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     bufferInfo.size = size;
     bufferInfo.usage = usage;
+    if (memory == Memory::DeviceLocal)
+        bufferInfo.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT; // filled through a staging buffer
     bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (vk().vkCreateBuffer(context.getDevice(), &bufferInfo, nullptr, &buffer.handle) != VK_SUCCESS)
     {
@@ -196,15 +232,22 @@ bool VulkanRaytracer::createBuffer(VkDeviceSize size,
 
     VkMemoryRequirements requirements {};
     vk().vkGetBufferMemoryRequirements(context.getDevice(), buffer.handle, &requirements);
-    const uint32_t memoryType = context.findMemoryType(
-        requirements.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    uint32_t memoryType = UINT32_MAX;
+    if (memory == Memory::DeviceLocal)
+        memoryType = context.findMemoryType(requirements.memoryTypeBits,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    else if (memory == Memory::HostCached)
+        memoryType = context.findMemoryType(requirements.memoryTypeBits,
+                                            kHostVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (memoryType == UINT32_MAX)
+        memoryType = context.findMemoryType(requirements.memoryTypeBits, kHostVisible);
     if (memoryType == UINT32_MAX)
     {
-        lastError = "No host-visible coherent Vulkan memory type is available.";
+        lastError = "No suitable Vulkan memory type is available.";
         destroyBuffer(buffer);
         return false;
     }
+    buffer.flags = context.memoryTypeFlags(memoryType);
 
     VkMemoryAllocateInfo allocInfo { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     allocInfo.allocationSize = requirements.size;
@@ -226,6 +269,50 @@ bool VulkanRaytracer::createBuffer(VkDeviceSize size,
     return true;
 }
 
+template <typename Record>
+bool VulkanRaytracer::submitAndWait(Record&& record, const char* what)
+{
+    VkCommandBufferAllocateInfo allocInfo { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    allocInfo.commandPool = context.getCommandPool();
+    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocInfo.commandBufferCount = 1;
+    VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+    if (vk().vkAllocateCommandBuffers(context.getDevice(), &allocInfo, &commandBuffer) != VK_SUCCESS)
+    {
+        lastError = std::string("Failed to allocate a Vulkan command buffer (") + what + ").";
+        return false;
+    }
+
+    VkCommandBufferBeginInfo beginInfo { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    bool success = vk().vkBeginCommandBuffer(commandBuffer, &beginInfo) == VK_SUCCESS;
+    if (success)
+    {
+        record(commandBuffer);
+        success = vk().vkEndCommandBuffer(commandBuffer) == VK_SUCCESS;
+    }
+    VkResult result = VK_SUCCESS;
+    if (success)
+    {
+        VkSubmitInfo submitInfo { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        submitInfo.commandBufferCount = 1;
+        submitInfo.pCommandBuffers = &commandBuffer;
+        result = vk().vkQueueSubmit(context.getComputeQueue(), 1, &submitInfo, VK_NULL_HANDLE);
+        if (result == VK_SUCCESS)
+            result = vk().vkQueueWaitIdle(context.getComputeQueue());
+        success = result == VK_SUCCESS;
+    }
+    vk().vkFreeCommandBuffers(context.getDevice(), context.getCommandPool(), 1, &commandBuffer);
+    if (!success)
+    {
+        lastError = std::string("Vulkan command submission failed (") + what
+                    + (result == VK_ERROR_DEVICE_LOST ? ", device lost)." : ").");
+        if (result == VK_ERROR_DEVICE_LOST)
+            deviceLost = true;
+    }
+    return success;
+}
+
 bool VulkanRaytracer::writeBuffer(const Buffer& buffer,
                                  const void* data,
                                  VkDeviceSize size)
@@ -235,16 +322,40 @@ bool VulkanRaytracer::writeBuffer(const Buffer& buffer,
         lastError = "Invalid Vulkan buffer upload size.";
         return false;
     }
+    if (size == 0)
+        return true;
 
-    void* mapped = nullptr;
-    if (vk().vkMapMemory(context.getDevice(), buffer.memory, 0, size, 0, &mapped) != VK_SUCCESS)
+    constexpr VkMemoryPropertyFlags kHostVisible =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if ((buffer.flags & kHostVisible) == kHostVisible)
     {
-        lastError = "Failed to map Vulkan buffer memory for upload.";
-        return false;
+        void* mapped = nullptr;
+        if (vk().vkMapMemory(context.getDevice(), buffer.memory, 0, size, 0, &mapped) != VK_SUCCESS)
+        {
+            lastError = "Failed to map Vulkan buffer memory for upload.";
+            return false;
+        }
+        std::memcpy(mapped, data, static_cast<size_t>(size));
+        vk().vkUnmapMemory(context.getDevice(), buffer.memory);
+        return true;
     }
-    std::memcpy(mapped, data, static_cast<size_t>(size));
-    vk().vkUnmapMemory(context.getDevice(), buffer.memory);
-    return true;
+
+    // Device-local memory: copy through a temporary host-visible staging buffer.
+    Buffer staging;
+    if (!createBuffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging, Memory::HostVisible))
+        return false;
+    bool success = writeBuffer(staging, data, size);
+    if (success)
+        success = submitAndWait(
+            [&](VkCommandBuffer commandBuffer)
+            {
+                VkBufferCopy region {};
+                region.size = size;
+                vk().vkCmdCopyBuffer(commandBuffer, staging.handle, buffer.handle, 1, &region);
+            },
+            "buffer upload");
+    destroyBuffer(staging);
+    return success;
 }
 
 void VulkanRaytracer::destroyBuffer(Buffer& buffer) noexcept
@@ -284,6 +395,11 @@ void VulkanRaytracer::updateDescriptors()
 
 bool VulkanRaytracer::setScene(const RoomMesh& mesh)
 {
+    if (deviceLost)
+    {
+        lastError = "Vulkan device lost (VK_ERROR_DEVICE_LOST); the raytracer must be recreated.";
+        return false;
+    }
     auto build = BVHBuilder::build(mesh);
     if (!build.success)
     {
@@ -305,10 +421,13 @@ bool VulkanRaytracer::setScene(const RoomMesh& mesh)
         return false;
     }
 
+    // The BVH, the triangles and the materials are read at every ray step: they live in
+    // device-local memory (uploaded once per scene through a staging buffer) instead of host
+    // memory that the GPU reads over PCIe (phase-1 P09, session decision after P06-14).
     Buffer newNodes, newTriangles, newMaterials;
-    if (!createBuffer(nodeBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, newNodes) ||
-        !createBuffer(triangleBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, newTriangles) ||
-        !createBuffer(materialBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, newMaterials))
+    if (!createBuffer(nodeBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, newNodes, Memory::DeviceLocal) ||
+        !createBuffer(triangleBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, newTriangles, Memory::DeviceLocal) ||
+        !createBuffer(materialBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, newMaterials, Memory::DeviceLocal))
     {
         destroyBuffer(newMaterials);
         destroyBuffer(newTriangles);
@@ -339,6 +458,11 @@ bool VulkanRaytracer::setScene(const RoomMesh& mesh)
 
 bool VulkanRaytracer::validate(const TraceRequest& request)
 {
+    if (deviceLost)
+    {
+        lastError = "Vulkan device lost (VK_ERROR_DEVICE_LOST); the raytracer must be recreated.";
+        return false;
+    }
     if (!isAvailable() || nodeBuffer.handle == VK_NULL_HANDLE)
     {
         lastError = "Raytracer is not initialized with a valid scene.";
@@ -347,42 +471,68 @@ bool VulkanRaytracer::validate(const TraceRequest& request)
     return validateTraceRequest(request, lastError);
 }
 
-bool VulkanRaytracer::dispatch(uint32_t workCount)
+// One chunk: clear the tap counter (and at the start of a trace the ray-path counter), write the
+// parameters, dispatch, then copy both counters to the readback buffer. Barriers order the
+// transfers against the shader and make the shader's writes to host-visible memory available to
+// the host after the wait.
+bool VulkanRaytracer::dispatch(uint32_t workCount, const RaytraceParameters& parameters,
+                               bool resetRayPaths)
 {
-    VkCommandBufferAllocateInfo allocInfo { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-    allocInfo.commandPool = context.getCommandPool();
-    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocInfo.commandBufferCount = 1;
-    VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
-    if (vk().vkAllocateCommandBuffers(context.getDevice(), &allocInfo, &commandBuffer) != VK_SUCCESS)
+    const auto barrier = [&](VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStage,
+                             VkAccessFlags srcAccess, VkPipelineStageFlags dstStage, VkAccessFlags dstAccess)
     {
-        lastError = "Failed to allocate Vulkan command buffer.";
+        VkMemoryBarrier memoryBarrier { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        memoryBarrier.srcAccessMask = srcAccess;
+        memoryBarrier.dstAccessMask = dstAccess;
+        vk().vkCmdPipelineBarrier(commandBuffer, srcStage, dstStage, 0, 1, &memoryBarrier, 0, nullptr,
+                                  0, nullptr);
+    };
+    const bool updatable = (parametersBuffer.flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0;
+    if (!updatable && !writeBuffer(parametersBuffer, &parameters, sizeof(parameters)))
+        return false;
+    return submitAndWait(
+        [&](VkCommandBuffer commandBuffer)
+        {
+            vk().vkCmdFillBuffer(commandBuffer, counterBuffer.handle, 0, sizeof(uint32_t), 0u);
+            if (resetRayPaths)
+                vk().vkCmdFillBuffer(commandBuffer, rayPathCounterBuffer.handle, 0, sizeof(uint32_t), 0u);
+            if (updatable)
+                vk().vkCmdUpdateBuffer(commandBuffer, parametersBuffer.handle, 0, sizeof(parameters),
+                                       &parameters);
+            barrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            vk().vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            vk().vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                         pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+            vk().vkCmdDispatch(commandBuffer, (workCount + kWorkgroupSize - 1) / kWorkgroupSize, 1, 1);
+            barrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+            const VkBufferCopy tapCount { 0, 0, sizeof(uint32_t) };
+            const VkBufferCopy pathCount { 0, sizeof(uint32_t), sizeof(uint32_t) };
+            vk().vkCmdCopyBuffer(commandBuffer, counterBuffer.handle, counterReadback.handle, 1, &tapCount);
+            vk().vkCmdCopyBuffer(commandBuffer, rayPathCounterBuffer.handle, counterReadback.handle, 1,
+                                 &pathCount);
+            barrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        },
+        "raytracing dispatch");
+}
+
+// Counter `index` (0 = taps, 1 = ray-path segments) of the last dispatch.
+bool VulkanRaytracer::readCounter(int index, uint32_t& value)
+{
+    uint32_t* counters = nullptr;
+    if (vk().vkMapMemory(context.getDevice(), counterReadback.memory, 0, 2 * sizeof(uint32_t), 0,
+                         reinterpret_cast<void**>(&counters)) != VK_SUCCESS)
+    {
+        lastError = "Failed to map the Vulkan counter readback buffer.";
         return false;
     }
-
-    VkCommandBufferBeginInfo beginInfo { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    bool success = vk().vkBeginCommandBuffer(commandBuffer, &beginInfo) == VK_SUCCESS;
-    if (success)
-    {
-        vk().vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-        vk().vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
-        vk().vkCmdDispatch(commandBuffer, (workCount + kWorkgroupSize - 1) / kWorkgroupSize, 1, 1);
-        success = vk().vkEndCommandBuffer(commandBuffer) == VK_SUCCESS;
-    }
-    if (success)
-    {
-        VkSubmitInfo submitInfo { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-        submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &commandBuffer;
-        success = vk().vkQueueSubmit(context.getComputeQueue(), 1, &submitInfo, VK_NULL_HANDLE) == VK_SUCCESS &&
-                  vk().vkQueueWaitIdle(context.getComputeQueue()) == VK_SUCCESS;
-    }
-    vk().vkFreeCommandBuffers(context.getDevice(), context.getCommandPool(), 1, &commandBuffer);
-    if (!success)
-        lastError = "Vulkan raytracing command submission failed.";
-    return success;
+    value = counters[index];
+    vk().vkUnmapMemory(context.getDevice(), counterReadback.memory);
+    return true;
 }
 
 // Sums the taps of one dispatch: the direct sound into output.direct, everything else into the
@@ -391,15 +541,9 @@ bool VulkanRaytracer::dispatch(uint32_t workCount)
 bool VulkanRaytracer::collectTaps(EnergyResponse& output, std::vector<double>& energy,
                                   std::vector<RayTap>* rawTaps)
 {
-    uint32_t* counter = nullptr;
-    if (vk().vkMapMemory(context.getDevice(), counterBuffer.memory, 0, sizeof(uint32_t), 0,
-                    reinterpret_cast<void**>(&counter)) != VK_SUCCESS)
-    {
-        lastError = "Failed to map Vulkan tap counter.";
+    uint32_t count = 0;
+    if (!readCounter(0, count))
         return false;
-    }
-    const uint32_t count = *counter;
-    vk().vkUnmapMemory(context.getDevice(), counterBuffer.memory);
     if (count > static_cast<uint32_t>(tapCapacity))
     {
         lastError = "Tap buffer overflow: a chunk produced " + std::to_string(count)
@@ -427,15 +571,10 @@ bool VulkanRaytracer::collectTaps(EnergyResponse& output, std::vector<double>& e
 
 bool VulkanRaytracer::collectRayPaths(std::vector<RaySegment>& rayPaths)
 {
-    uint32_t* counter = nullptr;
-    if (vk().vkMapMemory(context.getDevice(), rayPathCounterBuffer.memory, 0, sizeof(uint32_t), 0,
-                    reinterpret_cast<void**>(&counter)) != VK_SUCCESS)
-    {
-        lastError = "Failed to map Vulkan ray path counter.";
+    uint32_t written = 0;
+    if (!readCounter(1, written))
         return false;
-    }
-    const uint32_t count = std::min(*counter, static_cast<uint32_t>(kMaxRaySegments));
-    vk().vkUnmapMemory(context.getDevice(), rayPathCounterBuffer.memory);
+    const uint32_t count = std::min(written, static_cast<uint32_t>(kMaxRaySegments));
     if (count == 0)
         return true;
 
@@ -488,23 +627,60 @@ bool VulkanRaytracer::trace(const TraceRequest& request, EnergyResponse& output,
     prepareEnergyResponse(request, numBins, result);
     std::vector<double> energy(result.energy.size(), 0.0);
 
+    // Time slices (review R1-W3): every submission must end well below the Windows TDR (2 s), also
+    // on slow GPUs. The first dispatch is small; each further one is sized from the measured
+    // throughput to dispatchTargetSeconds, grows at most 4x per step and never exceeds the tap
+    // bound of the plan. The ray seeds depend on the global work index only, so the slicing does
+    // not change the result. The test hook setForcedRaysPerChunk() bypasses the slicing.
     RaytraceParameters parameters = makeRaytraceParameters(request, numBins, tapCapacity);
-    const uint32_t zero = 0;
-    if (!writeBuffer(rayPathCounterBuffer, &zero, sizeof(zero)))
-        return false;
-    for (std::int64_t chunk = 0; chunk < plan.chunkCount; ++chunk)
+    lastDispatchStats = {};
+    std::int64_t offset = 0;
+    std::int64_t nextCount = forcedRaysPerChunk > 0 ? plan.raysPerChunk
+                                                    : std::min(kFirstSliceRays, plan.raysPerChunk);
+    while (offset < totalWork)
     {
-        const std::int64_t offset = chunk * plan.raysPerChunk;
-        const std::int64_t count = std::min(plan.raysPerChunk, totalWork - offset);
+        const std::int64_t count = std::min(nextCount, totalWork - offset);
         parameters.work[0] = static_cast<int32_t>(offset);
         parameters.work[1] = static_cast<int32_t>(count);
-        if (!writeBuffer(counterBuffer, &zero, sizeof(zero)) ||
-            !writeBuffer(parametersBuffer, &parameters, sizeof(parameters)) ||
-            !dispatch(static_cast<uint32_t>(count)) || !collectTaps(result, energy, rawTaps))
+
+        bool success = true;
+        int lossAfter = gSimulatedDeviceLossAfterChunks.load(std::memory_order_acquire);
+        if (lossAfter >= 0 && lastDispatchStats.dispatches >= lossAfter
+            && gSimulatedDeviceLossAfterChunks.compare_exchange_strong(lossAfter, -1))
         {
+            deviceLost = true; // the test hook stands for VK_ERROR_DEVICE_LOST of this dispatch
+        }
+        if (deviceLost)
+        {
+            lastError = "Vulkan device lost (VK_ERROR_DEVICE_LOST) during the raytracing dispatch.";
+            success = false;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        success = success && dispatch(static_cast<uint32_t>(count), parameters, offset == 0);
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        success = success && collectTaps(result, energy, rawTaps);
+        if (!success)
+        {
+            if (lastError.find("device lost") != std::string::npos)
+                deviceLost = true;
             if (rawTaps != nullptr)
                 rawTaps->clear();
             return false;
+        }
+
+        ++lastDispatchStats.dispatches;
+        lastDispatchStats.largestDispatchRays = std::max(lastDispatchStats.largestDispatchRays, count);
+        lastDispatchStats.longestDispatchSeconds = std::max(lastDispatchStats.longestDispatchSeconds, seconds);
+        lastDispatchStats.totalDispatchSeconds += seconds;
+        offset += count;
+
+        if (forcedRaysPerChunk <= 0)
+        {
+            const double raysPerSecond = static_cast<double>(count) / std::max(seconds, 1.0e-6);
+            const auto byTime = static_cast<std::int64_t>(raysPerSecond * dispatchTargetSeconds);
+            const std::int64_t upper = std::min(4 * count, plan.raysPerChunk);
+            const std::int64_t lower = std::min<std::int64_t>(kWorkgroupSize, upper);
+            nextCount = std::clamp(byTime, lower, upper);
         }
     }
 

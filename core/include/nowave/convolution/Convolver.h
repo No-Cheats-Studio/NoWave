@@ -94,6 +94,16 @@ public:
     int collectRetired();
 
     /**
+     * Kernel sets made by this Convolver that are still alive, wherever they are: held by the
+     * caller, pending, playing, fading out, retired or held back by the audio thread. Lets the
+     * producer bound the memory (phase-1 P09, review R1-W4). Any thread.
+     */
+    int liveKernelSets() const noexcept;
+
+    /** Heap bytes of a KernelSet for `paths` paths of `length` samples (memory budgets). */
+    static std::size_t kernelSetBytes(int paths, int length);
+
+    /**
      * Real-time: in[numSources] -> out[numReceivers], any numSamples >= 0. An output channel may
      * alias an input channel (in-place processing).
      */

@@ -69,16 +69,34 @@ TEST_CASE("DeviceId parses auto, cpu and gpu:<32 hex digits>", "[sim][devices]")
     }
 }
 
-TEST_CASE("resolveDevice: auto takes the first device, ids match exactly", "[sim][devices]")
+TEST_CASE("resolveDevice: auto takes the best hardware GPU, ids match exactly", "[sim][devices]")
 {
     const auto devices = sampleList();
     CHECK(resolveDevice(DeviceId::automatic(), devices)->name == "Discrete GPU");
+    CHECK(resolveDevice(DeviceId::automatic(), { devices[1], devices[2] })->name == "Integrated GPU");
     CHECK(resolveDevice(*DeviceId::gpu(kUuidB), devices)->name == "Integrated GPU");
     CHECK(resolveDevice(DeviceId::cpu(), devices)->kind == DeviceKind::Cpu);
     CHECK_FALSE(resolveDevice(*DeviceId::gpu("00000000000000000000000000000000"), devices).has_value());
     CHECK_FALSE(resolveDevice(DeviceId::automatic(), {}).has_value());
     // The CPU is always available, even if the list lacks it.
     CHECK(resolveDevice(DeviceId::cpu(), { devices[0] })->kind == DeviceKind::Cpu);
+}
+
+TEST_CASE("resolveDevice: auto prefers the CPU raytracer over a software Vulkan device", "[sim][devices]")
+{
+    // Phase-1 P09: lavapipe or SwiftShader is slower than NoWave's own CPU raytracer.
+    const DeviceInfo software { *DeviceId::gpu(kUuidA), "llvmpipe", DeviceKind::SoftwareGpu };
+    const auto automatic = resolveDevice(DeviceId::automatic(), { software, cpuDeviceInfo() });
+    REQUIRE(automatic.has_value());
+    CHECK(automatic->kind == DeviceKind::Cpu);
+    // Also when the list lacks the CPU entry.
+    CHECK(resolveDevice(DeviceId::automatic(), { software })->kind == DeviceKind::Cpu);
+    // Chosen explicitly, the software device is used.
+    CHECK(resolveDevice(*DeviceId::gpu(kUuidA), { software, cpuDeviceInfo() })->name == "llvmpipe");
+    // A hardware GPU after the software one still wins.
+    const DeviceInfo hardware { *DeviceId::gpu(kUuidB), "Integrated GPU", DeviceKind::IntegratedGpu };
+    CHECK(resolveDevice(DeviceId::automatic(), { software, hardware, cpuDeviceInfo() })->name
+          == "Integrated GPU");
 }
 
 TEST_CASE("A stored setting maps to a DeviceId; legacy names map by name", "[sim][devices]")

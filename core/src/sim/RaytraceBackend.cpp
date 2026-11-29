@@ -3,6 +3,8 @@
 #include "sim/CpuRaytracer.h"
 #include "sim/VulkanRaytracer.h"
 
+#include <nowave/sim/Devices.h>
+
 #include <cmath>
 #include <glm/geometric.hpp>
 
@@ -42,8 +44,20 @@ std::unique_ptr<RaytraceBackend> createRaytraceBackend(const DeviceId& device, i
         if (device.isCpu())
             return std::make_unique<CpuRaytracer>(cpuThreads);
 
+        DeviceId gpuId = device;
+        if (device.isAutomatic())
+        {
+            const auto chosen = resolveDevice(device, listDevices());
+            if (!chosen.has_value() || chosen->kind == DeviceKind::Cpu)
+            {
+                error = "No hardware GPU with Vulkan compute support was found "
+                        "(software Vulkan devices are only used when chosen explicitly).";
+                return nullptr;
+            }
+            gpuId = chosen->id;
+        }
         auto gpu = std::make_unique<VulkanRaytracer>();
-        if (!gpu->initialize(device))
+        if (!gpu->initialize(gpuId))
         {
             error = gpu->getLastError();
             return nullptr;

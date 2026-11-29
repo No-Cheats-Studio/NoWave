@@ -4,6 +4,7 @@
 #include <nowave/EnergyResponse.h>
 #include <nowave/ImpulseResponseSet.h>
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -15,6 +16,12 @@ struct SynthesisSettings
     int lengthSamples = 0;       // samples per path; 0 = the full histogram duration
     std::uint32_t seed = 1;      // base seed; combined with source, receiver and band
     bool truncated = false;      // copied to ImpulseResponseSet::truncated
+    /**
+     * Optional cancellation (phase-1 P09): checked before every band of every path and between
+     * the energy-fit iterations. Once *cancel is true, synthesizeIr returns an empty set and
+     * synthesizeBand an empty vector; the caller discards the result. The flag must outlive the call.
+     */
+    const std::atomic<bool>* cancel = nullptr;
 };
 
 /**
@@ -23,6 +30,7 @@ struct SynthesisSettings
  * filtered with a linear-phase, delay-compensated filter bank and summed. The direct sound is
  * added unfiltered as a Dirac of amplitude sqrt(energy) at the nearest sample of its delay.
  * Same input and settings give bit-identical output. Allocates; not for the audio thread.
+ * Returns an empty set if settings.cancel is set during the call.
  */
 ImpulseResponseSet synthesizeIr(const EnergyResponse& energy, const SynthesisSettings& settings);
 

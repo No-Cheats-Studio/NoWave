@@ -1,1 +1,16 @@
-# nowave_tests_engine: placeholder until phase-1 P09.
+# nowave_tests_engine (phase-1 P09): the engine with its simulation thread and synchronous
+# simulate(), callbacks, sample-rate change without a new trace, allocation-free process(),
+# kernel handover under stress, the memory budget with 8 x 8 paths ([engine]), level neutrality
+# over the plugin's emitter types ([level]), device switch, time slices and device loss on the
+# GPU ([engine][gpu]) and the exception safety of the raytracing worker (review R1-W1).
+# White-box access to the GPU raytracer (time slices, device-loss hook): nowave_core_internal.
+
+nowave_add_test(nowave_tests_engine ALLOC_COUNTER
+    SOURCES
+        EngineTests.cpp
+        LevelNeutralityTests.cpp
+    LIBS
+        NoWave::core
+        nowave_core_internal
+)
+target_include_directories(nowave_tests_engine PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../sim")

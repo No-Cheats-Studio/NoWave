@@ -34,3 +34,7 @@ add_subdirectory(src/sim)
 add_subdirectory(src/engine)
 add_subdirectory(src/convolution)
 add_subdirectory(src/synthesis)
+
+# Aggregate complete since phase-1 P09: scene, sim, engine and synthesis link themselves in;
+# the convolution has no aggregate line of its own (P03), so it is added here.
+target_link_libraries(nowave_core INTERFACE nowave_convolution)

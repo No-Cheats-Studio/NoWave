@@ -1,0 +1,75 @@
+// Audio side of the engine: the zero-latency convolver and the kernel handover (phase-1 P09).
+// Private to nowave_engine.
+#pragma once
+
+#include <nowave/ImpulseResponseSet.h>
+#include <nowave/convolution/Convolver.h>
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+
+namespace nowave::engine
+{
+struct AudioLayout
+{
+    double sampleRate = 48000.0;
+    int maxBlockSize = 512;
+    int numSources = 1;
+    int numReceivers = 1;
+    double maxIrSeconds = kMaxIrSeconds;
+};
+
+/**
+ * Owns the Convolver. The non-real-time side (prepare(), handOver(), collectRetired()) is
+ * serialised by a mutex, so the simulation thread and the control thread can both hand over
+ * kernels; process() and reset() run on the audio thread without the mutex.
+ *
+ * Kernel sets alive at the same time (review R1-W4): handOver() frees the retired sets before it
+ * builds a new one, and the simulation thread frees them every 40 ms. A set only moves from
+ * pending to a slot to the retire queue, and only handOver() adds sets, so at most
+ * kMaxLiveKernelSets exist: playing, incoming (warm-up or crossfade), pending and the one being
+ * built. The memory budget of the engine counts that many.
+ */
+class AudioPath
+{
+public:
+    static constexpr int kMaxLiveKernelSets = 4;
+
+    explicit AudioPath(const AudioLayout& layout) noexcept;
+
+    /**
+     * Not real-time; must not run concurrently with process() or reset(). Drops every kernel
+     * set (silence until the next handover). False for invalid values.
+     */
+    bool prepare(const AudioLayout& layout);
+    /** Only the block size (the convolver works with any block size). */
+    void setMaxBlockSize(int maxBlockSize) noexcept;
+
+    /**
+     * Non-real-time. Builds the kernels and submits them; the audio thread takes them at the start
+     * of the next process(). False if not prepared or if the set does not match (channels, sample
+     * rate, length). May throw std::bad_alloc.
+     */
+    bool handOver(const ImpulseResponseSet& irs);
+    /** Non-real-time: frees the kernel sets the audio thread has retired. */
+    void collectRetired();
+
+    AudioLayout layout() const;
+    bool isPrepared() const noexcept { return prepared.load(std::memory_order_acquire); }
+    double sampleRate() const;
+    int maxIrLength() const;
+    int liveKernelSets() const noexcept { return convolver.liveKernelSets(); }
+
+    void process(const float* const* in, float* const* out, int numSamples) noexcept;
+    void reset() noexcept;
+
+private:
+    mutable std::mutex mutex; // non-real-time side only
+    Convolver convolver;
+    AudioLayout current;
+    std::atomic<bool> prepared { false };
+    std::atomic<int> maxBlock { 512 };
+    int silentOutputs = 0; // outputs to clear while unprepared (written by prepare())
+};
+} // namespace nowave::engine

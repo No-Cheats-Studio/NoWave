@@ -16,8 +16,9 @@ namespace nowave
  * Band b < 5 is a low-pass difference of windowed-sinc filters with cut-offs at the geometric
  * midpoints of the band centres (177 Hz ... 2828 Hz); band 0 is the low-pass below 177 Hz, band 5
  * is "Dirac minus low-pass at 2828 Hz". All bands share one odd length, so their sum is exactly
- * a Dirac at delay(). apply() compensates that delay.
- * Not thread-safe: apply() caches FFT data for the last signal size.
+ * a Dirac at delay(). apply() compensates that delay. It filters by overlap-add with an FFT size
+ * that depends on the number of taps (not on the signal length).
+ * Not thread-safe: apply() caches FFT data for the last FFT size.
  */
 class OctaveFilterBank
 {

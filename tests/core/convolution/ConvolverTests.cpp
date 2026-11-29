@@ -613,6 +613,52 @@ TEST_CASE("Invalid limits and foreign or mismatched kernel sets are rejected", "
     CHECK(KernelSet::liveCount() == base);
 }
 
+TEST_CASE("Each Convolver counts its own live kernel sets; kernelSetBytes predicts their size",
+          "[convolution]")
+{
+    // Phase-1 P09 (review R1-W4): the engine bounds its memory with these two numbers.
+    auto conv = std::make_unique<Convolver>();
+    Convolver other;
+    REQUIRE(conv->prepare({ 48000.0, 1, 1, 1.0 }));
+    REQUIRE(other.prepare({ 48000.0, 1, 1, 1.0 }));
+    CHECK(conv->liveKernelSets() == 0);
+
+    for (const int length : { 0, 1, 128, 129, 300, 5000, 48000 })
+    {
+        INFO("length " << length);
+        const auto set = conv->makeKernels(makeSet(48000.0, 1, 1, length, 3));
+        REQUIRE(set != nullptr);
+        CHECK(set->memoryBytes() == Convolver::kernelSetBytes(1, length));
+        CHECK(conv->liveKernelSets() == 1);
+    }
+    CHECK(Convolver::kernelSetBytes(6, 48000) == 6 * Convolver::kernelSetBytes(1, 48000));
+    CHECK(Convolver::kernelSetBytes(0, 48000) == 0);
+    CHECK(conv->liveKernelSets() == 0);
+
+    // Held, pending, playing and retired sets all count; the other Convolver is unaffected.
+    auto first = conv->makeKernels(makeSet(48000.0, 1, 1, 300, 4));
+    auto second = conv->makeKernels(makeSet(48000.0, 1, 1, 300, 5));
+    CHECK(conv->liveKernelSets() == 2);
+    CHECK(other.liveKernelSets() == 0);
+    REQUIRE(conv->submit(std::move(first)));
+    NoiseStream stream(*conv, 9);
+    stream.run(256, 64); // picks up the first set
+    CHECK(conv->liveKernelSets() == 2);
+    REQUIRE(conv->submit(std::move(second)));
+    REQUIRE(stream.runUntil([&] { return fadeFinished(*conv); }, 64, 40000));
+    stream.run(64, 64);
+    CHECK(conv->liveKernelSets() == 2); // the first set waits in the retire queue
+    CHECK(conv->collectRetired() == 1);
+    CHECK(conv->liveKernelSets() == 1);
+
+    // A set that outlives its Convolver keeps a valid counter.
+    auto orphan = conv->makeKernels(makeSet(48000.0, 1, 1, 300, 6));
+    REQUIRE(orphan != nullptr);
+    conv.reset();
+    orphan.reset();
+    CHECK(other.liveKernelSets() == 0);
+}
+
 TEST_CASE("Allocation counter detects an allocation in the measuring window", "[convolution]")
 {
     std::size_t allocations = 0, deallocations = 0;
