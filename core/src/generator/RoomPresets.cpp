@@ -24,6 +24,16 @@ struct PresetEntry
     const char* fallbackName; // used only if the embedded scene cannot be parsed
 };
 
+// Why two presets have a low furnishing density (decision F4, phase-2 plan 3.9):
+// - concert_hall.json, density 0.4: the "concert" style at 0.7 does not fit all stage_riser and
+//   bench pieces in front of the 22 m front wall next to the keep-clear zones around the plugin
+//   default source and listener positions, and reports furniture_not_placed. 0.4 places everything
+//   and keeps the RT60 of the room inside the concert-hall band (A19).
+// - parking_garage.json, density 0.3: the cars and shelves add about 1200 m2 of surface. At 0.5
+//   the RT60 at 500 Hz drops to 2.71 s, below the 3 s lower bound of the garage band (A19); at 0.3
+//   it is 3.24 s.
+// The numbers come from the Eyring check in PresetSceneTests ("Eyring RT60 ... plausible bands");
+// the same file fails if a preset builds with a warning such as furniture_not_placed.
 constexpr std::array<PresetEntry, 6> kPresets { {
     { RoomPresetId::Studio, "studio", "studio.json", "Treated Studio" },
     { RoomPresetId::ConcertHall, "concert_hall", "concert_hall.json", "Concert Hall" },

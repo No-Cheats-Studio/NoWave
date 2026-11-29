@@ -1190,10 +1190,10 @@ TEST_CASE("No C++ exception crosses the C API: every fallible function maps it t
         { "material_library_create", [&] { return nw_material_library_create(1, &createdLibrary); } },
         { "material_library_count", [&] { return nw_material_library_count(library, &count); } },
         { "material_library_get", [&] { return nw_material_library_get(library, 0, &readDefinition); } },
-        { "material_library_find", [&] { return nw_material_library_find(library, "concrete", &materialIndex); } },
+        { "material_library_find", [&] { return nw_material_library_find(library, "concrete_rough", &materialIndex); } },
         { "material_library_add", [&] { return nw_material_library_add(library, &definition, 0, &materialIndex); } },
         { "material_library_add_json", [&] { return nw_material_library_add_json(library, json, 2, 0, &materialIndex); } },
-        { "material_library_to_json", [&] { return nw_material_library_to_json(library, "concrete", jsonBuffer, sizeof(jsonBuffer), &jsonNeeded); } },
+        { "material_library_to_json", [&] { return nw_material_library_to_json(library, "concrete_rough", jsonBuffer, sizeof(jsonBuffer), &jsonNeeded); } },
         { "material_library_load_directory", [&] { return nw_material_library_load_directory(library, "no_such_folder_nowave", nullptr, nullptr); } },
         { "material_library_save", [&] { return nw_material_library_save(library, "injected_material", "no_such_folder_nowave", 0); } },
         { "material_default_user_directory", [&] { return nw_material_default_user_directory(jsonBuffer, sizeof(jsonBuffer), &jsonNeeded); } },
@@ -1225,6 +1225,14 @@ TEST_CASE("No C++ exception crosses the C API: every fallible function maps it t
     int32_t libraryCount = 0;
     REQUIRE(nw_material_library_count(library, &libraryCount) == NW_OK);
     CHECK(libraryCount == static_cast<int32_t>(MaterialLibrary::builtIn().size()));
+    // The ids used above are real: the lookup finds a built-in id and rejects an unknown one.
+    int32_t builtInIndex = -1;
+    CHECK(nw_material_library_find(library, "concrete_rough", &builtInIndex) == NW_OK);
+    CHECK(builtInIndex >= 0);
+    CHECK(nw_material_library_find(library, "concrete", &builtInIndex) == NW_ERROR_NOT_FOUND);
+    size_t builtInJsonSize = 0;
+    CHECK(nw_material_library_to_json(library, "concrete_rough", nullptr, 0, &builtInJsonSize) == NW_OK);
+    CHECK(builtInJsonSize > 1);
     CHECK(nw_material_library_destroy(library) == NW_OK);
     // Without the hook everything works again on the same engine.
     setDefaultScene(e);

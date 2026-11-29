@@ -27,7 +27,7 @@ struct FurnitureInstance
     float height = 0.0f;
     uint32_t firstTriangle = 0; // range of its triangles in BuiltScene::mesh->triangles
     uint32_t triangleCount = 0;
-    bool manual = false;        // moved or added by an override
+    bool manual = false;        // 1 = added by an override (moved generated pieces keep 0)
 };
 
 /** Target and achieved area share of one material on one surface. */
