@@ -10,11 +10,91 @@
 #include <mutex>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#endif
+
 namespace nowave
 {
 namespace
 {
 constexpr const char* kPortabilitySubsetExtension = "VK_KHR_portability_subset";
+
+#if defined(__APPLE__)
+// Load order on macOS (phase-3 decision P3-Q5 a). The candidates relative to this image cover
+// cmake/NoWaveMacBundle.cmake: Contents/Frameworks of a bundle (the binary sits in Contents/MacOS:
+// VST3, AU, app) and the directory of the CLI. MoltenVK loaded this way is the Vulkan driver itself
+// (no loader); VK_KHR_portability_subset is then handled by enumerateCandidates/createLogicalDevice.
+// No path comes from the environment (phase-3 plan, section 5: no extra dlopen surface).
+constexpr const char* kBundledMoltenVk[] = { "../Frameworks/libMoltenVK.dylib", "./libMoltenVK.dylib" };
+constexpr const char* kHomebrewVulkan[] = { "/opt/homebrew/lib/libvulkan.1.dylib",
+                                            "/opt/homebrew/lib/libMoltenVK.dylib" };
+
+// Any object of this image: dladdr() on its address names the file NoWave is linked into (plug-in
+// binary, app, CLI or libnowave_c_shared.dylib), not the host process.
+const char kImageAnchor = 0;
+
+// Opens a Vulkan library (loader or MoltenVK) by path and hands its vkGetInstanceProcAddr to volk.
+// On success the library stays loaded for the lifetime of the process.
+bool initializeVolkFrom(const char* path) noexcept
+{
+    void* module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (module == nullptr)
+        return false;
+    const auto getInstanceProcAddr =
+        reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(module, "vkGetInstanceProcAddr"));
+    if (getInstanceProcAddr == nullptr)
+    {
+        dlclose(module);
+        return false;
+    }
+    volkInitializeCustom(getInstanceProcAddr);
+    return true;
+}
+
+// MoltenVK shipped next to this image. False if dladdr gives no usable path, if no candidate
+// exists or loads (e.g. macOS older than the dylib's minimum) or if memory runs out.
+bool initializeVolkFromOwnImage() noexcept
+{
+    Dl_info info {};
+    if (dladdr(&kImageAnchor, &info) == 0 || info.dli_fname == nullptr)
+        return false;
+    try
+    {
+        std::string directory(info.dli_fname);
+        const size_t slash = directory.rfind('/');
+        if (slash == std::string::npos)
+            return false;
+        directory.resize(slash + 1);
+        for (const char* relative : kBundledMoltenVk)
+            if (initializeVolkFrom((directory + relative).c_str()))
+                return true;
+    }
+    catch (const std::exception&)
+    {
+    }
+    return false;
+}
+#endif
+
+// Points volk at a Vulkan implementation. Windows and Linux: volk's own search (vulkan-1.dll,
+// libvulkan.so.1). macOS (P3-Q5 a): (1) the bundled MoltenVK, (2) volk's list (system loader,
+// /usr/local/lib), (3) Homebrew on Apple silicon; otherwise false and NoWave uses the CPU.
+bool initializeVolk() noexcept
+{
+#if defined(__APPLE__)
+    if (initializeVolkFromOwnImage())
+        return true;
+    if (volkInitialize() == VK_SUCCESS)
+        return true;
+    for (const char* path : kHomebrewVulkan)
+        if (initializeVolkFrom(path))
+            return true;
+    return false;
+#else
+    return volkInitialize() == VK_SUCCESS;
+#endif
+}
 
 // volk keeps vkGetDeviceProcAddr in a global that volkLoadInstanceTable writes and
 // volkLoadDeviceTable reads. Both run under this lock, so contexts on different threads (the
@@ -70,7 +150,7 @@ bool loadVulkanLoader() noexcept
 {
     if (vulkanForcedOff())
         return false;
-    static const bool loaded = volkInitialize() == VK_SUCCESS;
+    static const bool loaded = initializeVolk();
     return loaded;
 }
 

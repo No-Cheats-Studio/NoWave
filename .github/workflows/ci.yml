@@ -2,8 +2,11 @@ name: CI
 
 # Build and test on every push and pull request (Windows, Linux, macOS).
 # Uses the ci-<os> presets from CMakePresets.json (plugin, C API and all tests except [bench]).
+# macOS builds a universal binary (arm64 + x86_64, macOS 11.0+) with the Audio Unit and the bundled
+# MoltenVK (P3-Q4, P3-Q5), checks architectures and ad-hoc signatures and validates the AU with auval.
 # GPU tests ([gpu]): Windows has no Vulkan device and reports them as skipped, Linux runs them
-# on lavapipe (mesa-vulkan-drivers), macOS skips them if MoltenVK offers no device.
+# on lavapipe (mesa-vulkan-drivers). On macOS the test programs find the Homebrew loader in
+# /opt/homebrew/lib (load order P3-Q5, step 3) and skip the tests if MoltenVK offers no device.
 # Security: read-only token, no secrets, pull_request (never pull_request_target).
 
 on:
@@ -108,9 +111,10 @@ jobs:
           retention-days: 14
 
   macos:
-    name: macOS (AppleClang, arm64)
+    name: macOS (AppleClang, universal, AU)
     runs-on: macos-15
-    timeout-minutes: 75
+    # Universal compiles every source twice (arm64 and x86_64): 90 instead of 75 minutes.
+    timeout-minutes: 90
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -124,13 +128,50 @@ jobs:
           brew install molten-vk vulkan-loader vulkan-headers shaderc
           echo "VULKAN_SDK=$(brew --prefix)" >> "$GITHUB_ENV"
 
+      # ci-macos: universal, NOWAVE_BUNDLE_MOLTENVK=ON (cmake/NoWaveMacBundle.cmake downloads the
+      # pinned MoltenVK release archive and checks its SHA256).
       - name: Configure
         run: |
           cmake --version
           cmake --preset ci-macos
 
+      # All targets of the preset: NoWave_AU, NoWave_VST3, NoWave_Standalone, NoWaveCli and the tests.
       - name: Build
         run: cmake --build --preset ci-macos --parallel 3
+
+      - name: Check architectures, bundled MoltenVK and signatures
+        shell: bash
+        run: |
+          art=build/ci-macos/NoWave_artefacts/Release
+          cli_dir=build/ci-macos/NoWaveCli_artefacts/Release
+          bundles=("$art/VST3/NoWave.vst3" "$art/AU/NoWave.component" "$art/Standalone/NoWave.app")
+          binaries=("${bundles[0]}/Contents/MacOS/NoWave" "${bundles[1]}/Contents/MacOS/NoWave"
+                    "${bundles[2]}/Contents/MacOS/NoWave" "$cli_dir/nowave-cli" "$cli_dir/libMoltenVK.dylib")
+          for bundle in "${bundles[@]}"; do
+            binaries+=("$bundle/Contents/Frameworks/libMoltenVK.dylib")
+          done
+          for file in "${binaries[@]}"; do
+            archs="$(lipo -archs "$file" | tr ' ' '\n' | sort | xargs)"
+            echo "$file: $archs"
+            if [ "$archs" != "arm64 x86_64" ]; then
+              echo "::error file=$file::expected the architectures x86_64 arm64, found: $archs"
+              exit 1
+            fi
+          done
+          for bundle in "${bundles[@]}"; do
+            codesign --verify --deep --verbose=2 "$bundle"
+          done
+          codesign --verify --verbose=2 "$cli_dir/libMoltenVK.dylib"
+
+      # AU type aufx (effect), subtype Nwv1, manufacturer Nwve (phase-3 plan A-15). Restarting the
+      # registrar makes the freshly copied component visible to auval.
+      - name: Validate the Audio Unit (auval)
+        shell: bash
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R build/ci-macos/NoWave_artefacts/Release/AU/NoWave.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -v aufx Nwv1 Nwve
 
       - name: Test
         run: ctest --preset ci-macos

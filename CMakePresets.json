@@ -31,9 +31,19 @@
             }
         },
         {
+            "name": "macos-universal",
+            "hidden": true,
+            "description": "macOS target of every macOS preset (P3-Q4): universal binary arm64 + x86_64, macOS 11.0 or later.",
+            "cacheVariables": {
+                "CMAKE_OSX_ARCHITECTURES": "arm64;x86_64",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "11.0"
+            }
+        },
+        {
             "name": "macos-release",
-            "displayName": "macOS Release (arm64)",
-            "description": "Native arm64 build on Apple Silicon (no universal binary yet).",
+            "inherits": "macos-universal",
+            "displayName": "macOS Release (universal)",
+            "description": "Universal build (arm64 + x86_64, macOS 11.0+) with tests. MoltenVK is not bundled here (NOWAVE_BUNDLE_MOLTENVK OFF); macos-package and ci-macos bundle it.",
             "binaryDir": "${sourceDir}/build/macos-release",
             "condition": {
                 "type": "equals",
@@ -41,8 +51,7 @@
                 "rhs": "Darwin"
             },
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Release",
-                "CMAKE_OSX_ARCHITECTURES": "arm64"
+                "CMAKE_BUILD_TYPE": "Release"
             }
         },
         {
@@ -82,9 +91,12 @@
         },
         {
             "name": "ci-macos",
-            "inherits": "ci-base",
-            "displayName": "CI macOS (arm64)",
-            "description": "CI build on macOS: plugin, C API and tests, native arm64.",
+            "inherits": [
+                "ci-base",
+                "macos-universal"
+            ],
+            "displayName": "CI macOS (universal)",
+            "description": "CI build on macOS: plugin (VST3, AU, Standalone), CLI, C API and tests, universal (arm64 + x86_64, macOS 11.0+), MoltenVK bundled like in macos-package.",
             "binaryDir": "${sourceDir}/build/ci-macos",
             "condition": {
                 "type": "equals",
@@ -92,7 +104,7 @@
                 "rhs": "Darwin"
             },
             "cacheVariables": {
-                "CMAKE_OSX_ARCHITECTURES": "arm64"
+                "NOWAVE_BUNDLE_MOLTENVK": "ON"
             }
         },
         {
@@ -146,8 +158,8 @@
         {
             "name": "macos-package",
             "inherits": "macos-release",
-            "displayName": "macOS Release package (arm64, no tests)",
-            "description": "Release packaging without test programs. Same binary directory as macos-release. Enabled only when CI=true: configured locally it would switch the tests off in build/macos-release.",
+            "displayName": "macOS Release package (universal, no tests)",
+            "description": "Release packaging without test programs, universal (arm64 + x86_64, macOS 11.0+), MoltenVK bundled (P3-Q5). Same binary directory as macos-release. Enabled only when CI=true: configured locally it would switch the tests off in build/macos-release.",
             "condition": {
                 "type": "allOf",
                 "conditions": [
@@ -164,7 +176,8 @@
                 ]
             },
             "cacheVariables": {
-                "NOWAVE_BUILD_TESTS": "OFF"
+                "NOWAVE_BUILD_TESTS": "OFF",
+                "NOWAVE_BUNDLE_MOLTENVK": "ON"
             }
         }
     ],
