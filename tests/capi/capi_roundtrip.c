@@ -1,7 +1,8 @@
 /*
  * C API round trip in plain C11 against the shared library NoWave::c_shared (phase-1 P10):
  * create -> mesh -> simulate -> get_ir -> process -> destroy, with callbacks and a user pointer;
- * then the material functions (phase-2 P2-08, check_materials()).
+ * then the material functions (phase-2 P2-08, check_materials()) and the scene round trip
+ * (phase-2 P2-09, check_scene(): preset -> seed -> build -> engine -> simulate -> get_ir).
  * Independent expectations: the version from CMake, the normalisation rule E1 (per receiver the
  * IR energy is 1), and convolution of a unit impulse returns the impulse response itself.
  * Exit code 0 = passed; every failed check is printed with its line.
@@ -204,6 +205,107 @@ static int check_materials(void)
     return 0;
 }
 
+static int check_scene(void)
+{
+    nw_scene* scene = NULL;
+    nw_room_params room;
+    nw_mesh_counts counts;
+    nw_engine_config config;
+    nw_simulation_settings settings;
+    nw_emitter source;
+    nw_emitter receiver;
+    nw_engine* engine = NULL;
+    nw_diagnostic diagnostic;
+    float* ir = NULL;
+    size_t length = 0;
+    size_t json_size = 0;
+    int32_t count = -1;
+    double energy = 0.0;
+    size_t i;
+
+    REQUIRE(nw_scene_create(&scene) == NW_OK);
+    REQUIRE(scene != NULL);
+    REQUIRE(nw_scene_load_preset(scene, "living_room") == NW_OK);
+    CHECK(nw_scene_load_preset(scene, "no_such_preset") == NW_ERROR_NOT_FOUND);
+
+    /* Change the seed, then build. */
+    memset(&room, 0, sizeof(room));
+    CHECK(nw_scene_get_room(scene, &room) == NW_ERROR_INVALID_ARGUMENT); /* struct_size not set */
+    REQUIRE(nw_room_params_init(&room) == NW_OK);
+    REQUIRE(nw_scene_get_room(scene, &room) == NW_OK);
+    CHECK(room.width > 0.0f);
+    room.seed += 7u;
+    REQUIRE(nw_scene_set_room(scene, &room) == NW_OK);
+
+    /* The engine refuses a scene without a current build. */
+    memset(&config, 0, sizeof(config));
+    REQUIRE(nw_engine_config_init(&config) == NW_OK);
+    config.device = "cpu";
+    config.cpu_threads = 3;
+    REQUIRE(nw_engine_create(&config, &engine) == NW_OK);
+    CHECK(nw_engine_set_scene(engine, scene) == NW_ERROR_INVALID_STATE);
+
+    REQUIRE(nw_scene_build(scene, NULL) == NW_OK);
+    memset(&counts, 0, sizeof(counts));
+    counts.struct_size = (uint32_t)sizeof(counts);
+    REQUIRE(nw_scene_mesh_counts(scene, &counts) == NW_OK);
+    CHECK(counts.num_vertices > 0 && counts.num_indices >= 3 && counts.num_indices % 3 == 0);
+    CHECK(counts.num_materials > 0);
+    memset(&diagnostic, 0, sizeof(diagnostic));
+    diagnostic.struct_size = (uint32_t)sizeof(diagnostic);
+    REQUIRE(nw_scene_diagnostic_count(scene, &count) == NW_OK);
+    CHECK(count >= 0);
+    if (count > 0)
+        CHECK(nw_scene_diagnostic_get(scene, 0, &diagnostic) == NW_OK);
+
+    /* JSON: the length query, then the text; it loads again. */
+    REQUIRE(nw_scene_to_json(scene, NULL, NULL, 0, &json_size) == NW_OK);
+    CHECK(json_size > 100);
+    {
+        char* json = (char*)malloc(json_size);
+        nw_scene* copy = NULL;
+        REQUIRE(json != NULL);
+        REQUIRE(nw_scene_to_json(scene, NULL, json, json_size, &json_size) == NW_OK);
+        CHECK(strstr(json, "nowave-scene") != NULL);
+        REQUIRE(nw_scene_create(&copy) == NW_OK);
+        CHECK(nw_scene_load_json(copy, json, json_size - 1) == NW_OK);
+        CHECK(nw_scene_destroy(copy) == NW_OK);
+        free(json);
+    }
+
+    /* To the engine, simulate, read the IR. */
+    REQUIRE(nw_engine_set_scene(engine, scene) == NW_OK);
+    memset(&source, 0, sizeof(source));
+    memset(&receiver, 0, sizeof(receiver));
+    source.position[0] = -1.0f;
+    source.position[1] = 1.2f;
+    source.direction[2] = -1.0f;
+    receiver.position[0] = 1.0f;
+    receiver.position[1] = 1.2f;
+    receiver.position[2] = 0.5f;
+    receiver.direction[2] = -1.0f;
+    REQUIRE(nw_engine_set_emitters(engine, &source, 1, &receiver, 1) == NW_OK);
+    REQUIRE(nw_simulation_settings_init(&settings) == NW_OK);
+    settings.rays = 512;
+    settings.bounces = 8;
+    REQUIRE(nw_engine_set_settings(engine, &settings) == NW_OK);
+    REQUIRE(nw_engine_simulate(engine) == NW_OK);
+    REQUIRE(nw_engine_get_ir(engine, 0, 0, NULL, 0, &length) == NW_OK);
+    CHECK(length >= 4800);
+    ir = (float*)malloc(length * sizeof(float));
+    REQUIRE(ir != NULL);
+    REQUIRE(nw_engine_get_ir(engine, 0, 0, ir, length, &length) == NW_OK);
+    for (i = 0; i < length; ++i)
+        energy += (double)ir[i] * (double)ir[i];
+    printf("scene: %zu vertices, IR of %zu samples, energy %.4f\n", counts.num_vertices, length, energy);
+    CHECK(fabs(energy - 1.0) < 1e-3); /* rule E1 */
+
+    free(ir);
+    CHECK(nw_engine_destroy(engine) == NW_OK);
+    CHECK(nw_scene_destroy(scene) == NW_OK);
+    return 0;
+}
+
 int main(void)
 {
     /* A 6 x 3 x 5 m box: 8 vertices, 12 triangles; walls/ceiling material 0, floor material 1. */
@@ -361,6 +463,7 @@ int main(void)
     free(irs[1]);
 
     REQUIRE(check_materials() == 0);
+    REQUIRE(check_scene() == 0);
 
     if (failures != 0)
     {

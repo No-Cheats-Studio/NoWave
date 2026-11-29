@@ -93,6 +93,14 @@ extern "C" {
 #define NW_MATERIAL_ID_SIZE 64                /* material id: 1 .. 63 bytes plus NUL */
 #define NW_MATERIAL_NAME_SIZE 128             /* material name: 1 .. 127 bytes plus NUL */
 #define NW_MATERIAL_CLASS_COUNT 18
+#define NW_FURNITURE_ID_SIZE 64               /* furniture id, item key, style key: 1 .. 63 bytes plus NUL */
+#define NW_MAX_SURFACE_SHARES 16              /* material shares per surface */
+#define NW_MAX_KEEP_CLEAR_ZONES 32
+#define NW_SCENE_NAME_SIZE 128                /* scene name: 1 .. 127 bytes plus NUL */
+#define NW_SCENE_DESCRIPTION_SIZE 513         /* scene description: 0 .. 512 bytes plus NUL */
+#define NW_DIAGNOSTIC_CODE_SIZE 48
+#define NW_DIAGNOSTIC_POINTER_SIZE 160
+#define NW_DIAGNOSTIC_TEXT_SIZE 320
 
 /* ------------------------------------------------------------------------------ result codes */
 typedef int32_t nw_result;
@@ -190,9 +198,24 @@ enum nw_pbr_source
     NW_PBR_SOURCE_NONE = 2 /* no map: scattering = lower limit of the class */
 };
 
+/* Severity of an nw_diagnostic. */
+enum nw_diagnostic_severity
+{
+    NW_DIAGNOSTIC_WARNING = 0, /* accepted, but something was ignored, clamped or not placed */
+    NW_DIAGNOSTIC_ERROR = 1    /* rejected */
+};
+
+/* Shape of a keep-clear zone (nw_keep_clear_zone.shape). */
+enum nw_keep_clear_shape
+{
+    NW_KEEP_CLEAR_RECT = 0,
+    NW_KEEP_CLEAR_CIRCLE = 1
+};
+
 /* ------------------------------------------------------------------------------------ structs */
 typedef struct nw_engine nw_engine; /* opaque */
 typedef struct nw_material_library nw_material_library; /* opaque */
+typedef struct nw_scene nw_scene; /* opaque */
 
 typedef struct nw_engine_config
 {
@@ -310,6 +333,104 @@ typedef struct nw_pbr_report
     double sigma_height_m;            /* RMS height of the surface in metres */
     double integrability_residual;    /* normal maps: |grad h - (p, q)| / |(p, q)|, otherwise 0 */
 } nw_pbr_report;
+
+/*
+ * One diagnostic of a scene or of a material library folder (see "Diagnostics" below). Texts longer
+ * than their array are shortened at a UTF-8 boundary.
+ */
+typedef struct nw_diagnostic
+{
+    uint32_t struct_size;                     /* sizeof(nw_diagnostic) */
+    int32_t severity;                         /* enum nw_diagnostic_severity */
+    char code[NW_DIAGNOSTIC_CODE_SIZE];       /* stable code, e.g. "furniture_not_placed", "unknown_material" */
+    char pointer[NW_DIAGNOSTIC_POINTER_SIZE]; /* JSON pointer of the value, "" = whole document */
+    char message[NW_DIAGNOSTIC_TEXT_SIZE];    /* English text; for library files: "<file name>: <text>" */
+} nw_diagnostic;
+
+/* Name and description of a scene (output of nw_scene_get_info). */
+typedef struct nw_scene_info
+{
+    uint32_t struct_size;                           /* sizeof(nw_scene_info) */
+    char name[NW_SCENE_NAME_SIZE];
+    char description[NW_SCENE_DESCRIPTION_SIZE];
+} nw_scene_info;
+
+/* Room parameters of a scene; initialise with nw_room_params_init(). Lengths in metres. */
+typedef struct nw_room_params
+{
+    uint32_t struct_size;     /* sizeof(nw_room_params) */
+    float width;              /* x, 1 .. 100 */
+    float length;             /* z, 1 .. 100 */
+    float height;             /* y, 1.8 .. 40 */
+    int32_t walls;            /* regular polygon with 3 .. 32 walls (4 = rectangle) */
+    float rotation_degrees;   /* floor plan rotation, -360 .. 360 */
+    float patch_size_m;       /* grid cell size, 0.25 .. 4 */
+    uint32_t seed;            /* room seed (material distribution) */
+} nw_room_params;
+
+/* One material share of a surface (nw_scene_set_surface_mix); initialise with nw_surface_share_init(). */
+typedef struct nw_surface_share
+{
+    uint32_t struct_size;                 /* sizeof(nw_surface_share) */
+    int32_t fill;                         /* 1: takes all remaining cells (percent is ignored), else 0 */
+    float percent;                        /* area share 0 .. 100 */
+    char material_id[NW_MATERIAL_ID_SIZE];
+} nw_surface_share;
+
+typedef struct nw_keep_clear_zone
+{
+    uint32_t struct_size;     /* sizeof(nw_keep_clear_zone) */
+    int32_t shape;            /* enum nw_keep_clear_shape */
+    float center[2];          /* x, z in metres */
+    float half_size[2];       /* rect: half extents along x and z, >= 0 */
+    float radius;             /* circle: >= 0 */
+} nw_keep_clear_zone;
+
+/* Furnishing of a scene; initialise with nw_furnishing_params_init(). */
+typedef struct nw_furnishing_params
+{
+    uint32_t struct_size;                  /* sizeof(nw_furnishing_params) */
+    int32_t enabled;                       /* 0 or 1; 0: no furniture at all */
+    char style[NW_FURNITURE_ID_SIZE];      /* nw_furniture_style_key(), "none" = no generated furniture */
+    float density;                         /* 0 .. 1 */
+    uint32_t seed;                         /* furnishing seed */
+    const nw_keep_clear_zone* keep_clear;  /* input: keep_clear_count zones; nw_scene_get_furnishing: NULL */
+    int32_t keep_clear_count;              /* 0 .. NW_MAX_KEEP_CLEAR_ZONES */
+} nw_furnishing_params;
+
+/* Element counts of the mesh of a built scene (the arguments of nw_engine_set_mesh). */
+typedef struct nw_mesh_counts
+{
+    uint32_t struct_size;     /* sizeof(nw_mesh_counts) */
+    size_t num_vertices;
+    size_t num_indices;       /* 3 per triangle; material_per_triangle has num_indices / 3 entries */
+    size_t num_materials;
+} nw_mesh_counts;
+
+/* A piece of furniture of a built scene (output of nw_scene_furniture_info). */
+typedef struct nw_furniture_info
+{
+    uint32_t struct_size;                 /* sizeof(nw_furniture_info) */
+    int32_t manual;                       /* 1: added by hand (a moved generated piece is 0) */
+    float position[3];                    /* centre of the footprint on the floor (x, y, z) */
+    float yaw_degrees;
+    float footprint_half_size[2];         /* before the yaw (x, z) */
+    float height;
+    uint32_t first_triangle;              /* its triangles in the mesh: first_triangle .. + triangle_count */
+    uint32_t triangle_count;
+    char id[NW_FURNITURE_ID_SIZE];        /* "<item>-<n>" or the id of an added piece */
+    char item[NW_FURNITURE_ID_SIZE];      /* nw_furniture_item_key() */
+} nw_furniture_info;
+
+/* Target and achieved area share of one material on one surface (output of nw_scene_share_get). */
+typedef struct nw_surface_share_report
+{
+    uint32_t struct_size;                 /* sizeof(nw_surface_share_report) */
+    int32_t surface;                      /* NW_SURFACE_WALL, _FLOOR or _CEILING */
+    float target_percent;
+    float achieved_percent;
+    char material_id[NW_MATERIAL_ID_SIZE];
+} nw_surface_share_report;
 
 /* ---------------------------------------------------------------------------------- callbacks */
 /* Final status of every simulation pass (Ready, Failed, ...). */
@@ -497,10 +618,139 @@ NW_API nw_result nw_material_default_user_directory(char* buffer, size_t buffer_
  * can be edited and added with nw_material_library_add(). `library` (optional) supplies the class
  * defaults, NULL = the built-in library. id and name must be valid as for a material. report is
  * optional (its struct_size must be set if given). Nothing is written on an error.
+ * Note: taking the estimate over as a struct (nw_material_library_add) loses the reference
+ * "nowave-estimate" and the texture reference of the full material description; this is
+ * intentional until a user interface needs them.
  */
 NW_API nw_result nw_material_estimate_pbr(const nw_material_library* library, const nw_pbr_input* input,
                                           const char* id, const char* name, nw_material_definition* definition,
                                           nw_pbr_report* report) NW_NOEXCEPT;
+
+/* Diagnostics of the last nw_material_library_load_directory() or nw_material_library_add_json()
+ * call on this library (replaced by each of them, also by a failing one; empty for a new library):
+ * problems with the folder itself and, for every rejected or partly accepted file, its reasons and
+ * warnings with the JSON pointer inside the file. Same struct as the scene diagnostics. */
+NW_API nw_result nw_material_library_diagnostic_count(const nw_material_library* library, int32_t* count) NW_NOEXCEPT;
+/* Diagnostic `index` (0 .. count - 1); diagnostic->struct_size must be set. */
+NW_API nw_result nw_material_library_diagnostic_get(const nw_material_library* library, int32_t index,
+                                                    nw_diagnostic* diagnostic) NW_NOEXCEPT;
+
+/* ------------------------------------------------------------------------------------ scenes
+ * Scene (phase 2): parameters of a generated room (floor plan, surface materials, furnishing,
+ * manual furniture changes, embedded foreign materials), the generator that builds its triangle
+ * mesh, and the hand-over to the engine. Scene format "nowave-scene" v1 (JSON).
+ *
+ * - An nw_scene is not thread-safe (exclusive access for functions that change it, concurrent
+ *   reads are fine). The rules for materials apply: struct_size, flags exactly 0 or 1, text
+ *   output with *needed including the NUL, outputs only written on NW_OK, an invalid input
+ *   changes nothing.
+ * - A new scene (nw_scene_create) is a buildable default: 6 x 5 x 3 m rectangle, plaster walls and
+ *   ceiling, parquet floor, no furnishing. nw_scene_load_preset() loads one of the room presets
+ *   (nw_room_preset_key(), also the legacy keys "small_room" and "cathedral").
+ * - Every change of the scene (load, set_*, move, remove, add) makes an existing build stale.
+ *   nw_scene_build() creates the mesh; the mesh, furniture and share queries and
+ *   nw_engine_set_scene() need a current build and give NW_ERROR_INVALID_STATE otherwise.
+ *   A failed build leaves a previous current build as it is.
+ * - Furniture ids: generated pieces are "<item>-<n>" (known after a build); a manual change to an
+ *   id that does not exist only produces a warning at the next build.
+ *
+ * Diagnostics: every nw_scene_load_json(), nw_scene_load_preset() and nw_scene_build() call replaces
+ * the scene's diagnostic list, also when the call fails because of the document (then the list
+ * holds the errors, with their JSON pointers, and the scene is unchanged). Argument errors (NULL,
+ * struct_size, ...) leave the list as it is. Warnings do not fail a call.
+ */
+
+/* *scene is set to NULL first and to the new scene on NW_OK. */
+NW_API nw_result nw_scene_create(nw_scene** scene) NW_NOEXCEPT;
+/* NULL is accepted. */
+NW_API nw_result nw_scene_destroy(nw_scene* scene) NW_NOEXCEPT;
+/* Replaces the scene by a parsed scene document (1 .. NW_MAX_JSON_SIZE bytes, no NUL needed). */
+NW_API nw_result nw_scene_load_json(nw_scene* scene, const char* json, size_t json_size) NW_NOEXCEPT;
+/* Replaces the scene by a room preset; NW_ERROR_NOT_FOUND for an unknown key. */
+NW_API nw_result nw_scene_load_preset(nw_scene* scene, const char* key) NW_NOEXCEPT;
+/* Canonical JSON of the scene (what nowave::writeSceneJson returns). Every used material that is
+ * not built in is embedded from `library` (optional, NULL = built-in only) or from the scene. */
+NW_API nw_result nw_scene_to_json(const nw_scene* scene, const nw_material_library* library, char* buffer,
+                                  size_t buffer_size, size_t* needed) NW_NOEXCEPT;
+/* name: 1 .. 127 bytes; description: NULL or 0 .. 512 bytes (UTF-8). */
+NW_API nw_result nw_scene_set_info(nw_scene* scene, const char* name, const char* description) NW_NOEXCEPT;
+NW_API nw_result nw_scene_get_info(const nw_scene* scene, nw_scene_info* info) NW_NOEXCEPT;
+
+/* Fills *params with the defaults of a new scene (6 x 5 x 3 m, 4 walls, 0.5 m patches, seed 1). */
+NW_API nw_result nw_room_params_init(nw_room_params* params) NW_NOEXCEPT;
+/* Floor plan and size; the material shares stay as they are. */
+NW_API nw_result nw_scene_set_room(nw_scene* scene, const nw_room_params* params) NW_NOEXCEPT;
+NW_API nw_result nw_scene_get_room(const nw_scene* scene, nw_room_params* params) NW_NOEXCEPT;
+/* Fills *share with an empty id, percent 0, fill 0. */
+NW_API nw_result nw_surface_share_init(nw_surface_share* share) NW_NOEXCEPT;
+/* Replaces the shares of one surface (NW_SURFACE_WALL, _FLOOR or _CEILING; walls count as one
+ * surface): 0 .. NW_MAX_SURFACE_SHARES entries in distribution order, the sum of the percentages
+ * at most 100, at most one fill. Ids are resolved at build time. A share carries no placement
+ * rule: the rule of its material applies (placement overrides of a loaded JSON are dropped). */
+NW_API nw_result nw_scene_set_surface_mix(nw_scene* scene, int32_t surface, const nw_surface_share* shares,
+                                          int32_t count) NW_NOEXCEPT;
+/* Shares of one surface: *count receives their number; with shares == NULL (capacity 0) only the
+ * count is reported, otherwise capacity must be >= *count (else NW_ERROR_BUFFER_TOO_SMALL, nothing
+ * copied). Every element's struct_size must be set. */
+NW_API nw_result nw_scene_get_surface_mix(const nw_scene* scene, int32_t surface, nw_surface_share* shares,
+                                          int32_t capacity, int32_t* count) NW_NOEXCEPT;
+
+/* Fills *params with the defaults (enabled, style "none", density 0.5, seed 1, no zones). */
+NW_API nw_result nw_furnishing_params_init(nw_furnishing_params* params) NW_NOEXCEPT;
+/* Fills *zone with a rect zone of size 0 at the origin. */
+NW_API nw_result nw_keep_clear_zone_init(nw_keep_clear_zone* zone) NW_NOEXCEPT;
+/* Replaces the furnishing (style must be a nw_furniture_style_key(); the zones are copied). */
+NW_API nw_result nw_scene_set_furnishing(nw_scene* scene, const nw_furnishing_params* params) NW_NOEXCEPT;
+/* *params gets keep_clear = NULL and keep_clear_count = number of zones (see _get_keep_clear). */
+NW_API nw_result nw_scene_get_furnishing(const nw_scene* scene, nw_furnishing_params* params) NW_NOEXCEPT;
+NW_API nw_result nw_scene_get_keep_clear(const nw_scene* scene, int32_t index, nw_keep_clear_zone* zone) NW_NOEXCEPT;
+/* Furniture styles ("living", ..., "none") and items ("armchair", ...), sorted; the key strings
+ * live as long as the library. */
+NW_API nw_result nw_furniture_style_count(int32_t* count) NW_NOEXCEPT;
+NW_API nw_result nw_furniture_style_key(int32_t index, const char** key) NW_NOEXCEPT;
+NW_API nw_result nw_furniture_item_count(int32_t* count) NW_NOEXCEPT;
+NW_API nw_result nw_furniture_item_key(int32_t index, const char** key) NW_NOEXCEPT;
+
+/* Builds the mesh. `library` (optional, NULL = built-in) resolves material ids that the scene does
+ * not embed. NW_ERROR_INVALID_ARGUMENT for invalid parameters, unknown material ids or too many
+ * triangles (the first error is in nw_last_error_message(), all in the diagnostics). */
+NW_API nw_result nw_scene_build(nw_scene* scene, const nw_material_library* library) NW_NOEXCEPT;
+/* Sizes of the mesh of the current build (counts->struct_size must be set). */
+NW_API nw_result nw_scene_mesh_counts(const nw_scene* scene, nw_mesh_counts* counts) NW_NOEXCEPT;
+/* Copies the mesh of the current build in the format of nw_engine_set_mesh(): vertices (3 floats
+ * each), indices, material_per_triangle (index_capacity / 3 entries are written, one per triangle)
+ * and materials (absorption per band and the scattering the simulation uses). *needed receives the
+ * counts (struct_size must be set) also with NW_ERROR_BUFFER_TOO_SMALL, which copies nothing. An
+ * array may be NULL only if its capacity is 0. */
+NW_API nw_result nw_scene_get_mesh(const nw_scene* scene, float* vertices, size_t vertex_capacity,
+                                   uint32_t* indices, size_t index_capacity, uint32_t* material_per_triangle,
+                                   nw_material* materials, size_t material_capacity,
+                                   nw_mesh_counts* needed) NW_NOEXCEPT;
+
+/* Furniture of the current build (generated and manual pieces, in mesh order). */
+NW_API nw_result nw_scene_furniture_count(const nw_scene* scene, int32_t* count) NW_NOEXCEPT;
+NW_API nw_result nw_scene_furniture_info(const nw_scene* scene, int32_t index, nw_furniture_info* info) NW_NOEXCEPT;
+/* Moves a piece (stored as a manual override, or the position of an added piece). position is
+ * x, y, z in metres (y >= 0). Makes the build stale. The id is not checked against the build. */
+NW_API nw_result nw_scene_move_furniture(nw_scene* scene, const char* id, const float* position,
+                                         float yaw_degrees) NW_NOEXCEPT;
+/* Removes a generated piece (override) or an added one (deleted). Makes the build stale. */
+NW_API nw_result nw_scene_remove_furniture(nw_scene* scene, const char* id) NW_NOEXCEPT;
+/* Adds a piece of the catalogue (nw_furniture_item_key()), at most 200 per scene. id_out (optional,
+ * NW_FURNITURE_ID_SIZE bytes) receives its id ("<item>-added-<n>"). Makes the build stale. */
+NW_API nw_result nw_scene_add_furniture(nw_scene* scene, const char* item, const float* position,
+                                        float yaw_degrees, char* id_out) NW_NOEXCEPT;
+
+/* Target and achieved shares of the current build, per surface and material. */
+NW_API nw_result nw_scene_share_count(const nw_scene* scene, int32_t* count) NW_NOEXCEPT;
+NW_API nw_result nw_scene_share_get(const nw_scene* scene, int32_t index, nw_surface_share_report* report) NW_NOEXCEPT;
+/* Diagnostics of the last load or build (see above): warnings, and errors of a failed call. */
+NW_API nw_result nw_scene_diagnostic_count(const nw_scene* scene, int32_t* count) NW_NOEXCEPT;
+NW_API nw_result nw_scene_diagnostic_get(const nw_scene* scene, int32_t index, nw_diagnostic* diagnostic) NW_NOEXCEPT;
+
+/* Gives the engine the mesh of the current build of `scene` (shared, not copied; later changes of
+ * the scene do not touch it). NW_ERROR_INVALID_STATE without a current build. */
+NW_API nw_result nw_engine_set_scene(nw_engine* engine, const nw_scene* scene) NW_NOEXCEPT;
 
 #ifdef __cplusplus
 } /* extern "C" */

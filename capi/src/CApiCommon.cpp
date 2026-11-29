@@ -73,6 +73,97 @@ std::size_t boundedLength(const char* text, std::size_t limit) noexcept
     return kNoTerminator;
 }
 
+/** Strict UTF-8 (no overlong forms, no surrogates, at most U+10FFFF), as the file system layer needs it. */
+bool isValidUtf8(std::string_view text) noexcept
+{
+    std::size_t i = 0;
+    while (i < text.size())
+    {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        std::size_t extra = 0;
+        std::uint32_t code = 0;
+        std::uint32_t minimum = 0;
+        if (lead < 0x80)
+        {
+            ++i;
+            continue;
+        }
+        if (lead >= 0xC2 && lead <= 0xDF)
+        {
+            extra = 1;
+            code = lead & 0x1Fu;
+            minimum = 0x80;
+        }
+        else if (lead >= 0xE0 && lead <= 0xEF)
+        {
+            extra = 2;
+            code = lead & 0x0Fu;
+            minimum = 0x800;
+        }
+        else if (lead >= 0xF0 && lead <= 0xF4)
+        {
+            extra = 3;
+            code = lead & 0x07u;
+            minimum = 0x10000;
+        }
+        else
+            return false;
+        if (i + extra >= text.size())
+            return false; // truncated sequence
+        for (std::size_t k = 1; k <= extra; ++k)
+        {
+            const auto next = static_cast<unsigned char>(text[i + k]);
+            if ((next & 0xC0u) != 0x80u)
+                return false;
+            code = (code << 6) | (next & 0x3Fu);
+        }
+        if (code < minimum || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF))
+            return false;
+        i += extra + 1;
+    }
+    return true;
+}
+
+/** Text output rules of the header: *needed includes the NUL; NULL buffer only reports. */
+nw_result copyOut(const char* function, std::string_view text, char* buffer, std::size_t bufferSize, std::size_t* needed)
+{
+    *needed = text.size() + 1;
+    if (buffer == nullptr)
+        return NW_OK;
+    if (bufferSize < *needed)
+        return fail(NW_ERROR_BUFFER_TOO_SMALL, { function, ": the buffer is smaller than *needed" });
+    std::memcpy(buffer, text.data(), text.size());
+    buffer[text.size()] = '\0';
+    return NW_OK;
+}
+void fillDiagnostic(const Diagnostic& diagnostic, nw_diagnostic& out) noexcept
+{
+    std::memset(&out, 0, sizeof(out));
+    out.struct_size = sizeof(nw_diagnostic);
+    out.severity = diagnostic.severity == Diagnostic::Severity::Warning ? NW_DIAGNOSTIC_WARNING : NW_DIAGNOSTIC_ERROR;
+    copyText(out.code, sizeof(out.code), diagnostic.code);
+    copyText(out.pointer, sizeof(out.pointer), diagnostic.path);
+    copyText(out.message, sizeof(out.message), diagnostic.message);
+}
+
+const Diagnostic* firstError(const std::vector<Diagnostic>& diagnostics) noexcept
+{
+    for (const Diagnostic& diagnostic : diagnostics)
+        if (diagnostic.severity == Diagnostic::Severity::Error)
+            return &diagnostic;
+    return nullptr;
+}
+
+/** Message "<function>: <code> at <pointer>: <text>" of the first error; returns `code`. */
+nw_result failWith(nw_result code, const char* function, const std::vector<Diagnostic>& diagnostics)
+{
+    const Diagnostic* error = firstError(diagnostics);
+    if (error == nullptr)
+        return fail(code, { function, ": failed" });
+    const std::string_view at = error->path.empty() ? std::string_view() : std::string_view(" at ");
+    return fail(code, { function, ": ", error->code, at, error->path, ": ", error->message });
+}
+
 void throwIfInjected()
 {
     switch (tlsInjectedException)

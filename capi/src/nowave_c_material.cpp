@@ -27,12 +27,6 @@
 #include <utility>
 #include <vector>
 
-/** The opaque library handle. */
-struct nw_material_library
-{
-    nowave::MaterialLibrary library;
-};
-
 namespace
 {
 using namespace nowave;
@@ -74,24 +68,6 @@ bool validClass(int32_t value) noexcept
 }
 
 // ------------------------------------------------------------------------------------ diagnostics
-const Diagnostic* firstError(const std::vector<Diagnostic>& diagnostics) noexcept
-{
-    for (const Diagnostic& diagnostic : diagnostics)
-        if (diagnostic.severity == Diagnostic::Severity::Error)
-            return &diagnostic;
-    return nullptr;
-}
-
-/** Message "<function>: <code> at <pointer>: <text>" of the first error; returns `code`. */
-nw_result failWith(nw_result code, const char* function, const std::vector<Diagnostic>& diagnostics)
-{
-    const Diagnostic* error = firstError(diagnostics);
-    if (error == nullptr)
-        return fail(code, { function, ": failed" });
-    const std::string_view at = error->path.empty() ? std::string_view() : std::string_view(" at ");
-    return fail(code, { function, ": ", error->code, at, error->path, ": ", error->message });
-}
-
 /** Library write failures: an id that is taken is a state problem, everything else a bad argument. */
 nw_result addFailureCode(const std::vector<Diagnostic>& diagnostics) noexcept
 {
@@ -165,55 +141,21 @@ std::string utf8FromPath(const std::filesystem::path& path)
     return std::string(reinterpret_cast<const char*>(text.data()), text.size());
 }
 
-/** Strict UTF-8 (no overlong forms, no surrogates, at most U+10FFFF), as the file system layer needs it. */
-bool isValidUtf8(std::string_view text) noexcept
+/** The diagnostic list of a folder load: the folder's own problems, then per file (sorted by file name)
+ *  its reasons and warnings; the message gets the file name (not the full path) as prefix. */
+std::vector<Diagnostic> loadDiagnostics(const LoadReport& report)
 {
-    std::size_t i = 0;
-    while (i < text.size())
+    std::vector<Diagnostic> list = report.diagnostics;
+    for (const LoadReport::Entry& entry : report.entries)
     {
-        const auto lead = static_cast<unsigned char>(text[i]);
-        std::size_t extra = 0;
-        std::uint32_t code = 0;
-        std::uint32_t minimum = 0;
-        if (lead < 0x80)
-        {
-            ++i;
+        if (entry.outcome == LoadReport::Outcome::Ignored)
             continue;
-        }
-        if (lead >= 0xC2 && lead <= 0xDF)
-        {
-            extra = 1;
-            code = lead & 0x1Fu;
-            minimum = 0x80;
-        }
-        else if (lead >= 0xE0 && lead <= 0xEF)
-        {
-            extra = 2;
-            code = lead & 0x0Fu;
-            minimum = 0x800;
-        }
-        else if (lead >= 0xF0 && lead <= 0xF4)
-        {
-            extra = 3;
-            code = lead & 0x07u;
-            minimum = 0x10000;
-        }
-        else
-            return false;
-        if (i + extra >= text.size())
-            return false; // truncated sequence
-        for (std::size_t k = 1; k <= extra; ++k)
-        {
-            const auto next = static_cast<unsigned char>(text[i + k]);
-            if ((next & 0xC0u) != 0x80u)
-                return false;
-            code = (code << 6) | (next & 0x3Fu);
-        }
-        if (code < minimum || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF))
-            return false;
-        i += extra + 1;
+        const std::string name = utf8FromPath(entry.file.filename());
+        for (const Diagnostic& diagnostic : entry.diagnostics)
+            list.push_back(Diagnostic { diagnostic.severity, diagnostic.code, diagnostic.path,
+                                        name + ": " + diagnostic.message });
     }
-    return true;
+    return list;
 }
 
 /** An input path: a NUL within NW_MAX_PATH bytes, not empty, valid UTF-8. Returns nullptr or the reason. */
@@ -239,18 +181,6 @@ std::optional<std::string_view> readId(const char* text) noexcept
     return std::string_view(text, length);
 }
 
-/** Text output rules of the header: *needed includes the NUL; NULL buffer only reports. */
-nw_result copyOut(const char* function, std::string_view text, char* buffer, std::size_t bufferSize, std::size_t* needed)
-{
-    *needed = text.size() + 1;
-    if (buffer == nullptr)
-        return NW_OK;
-    if (bufferSize < *needed)
-        return fail(NW_ERROR_BUFFER_TOO_SMALL, { function, ": the buffer is smaller than *needed" });
-    std::memcpy(buffer, text.data(), text.size());
-    buffer[text.size()] = '\0';
-    return NW_OK;
-}
 } // namespace
 
 extern "C" {
@@ -455,6 +385,7 @@ nw_result nw_material_library_add_json(nw_material_library* library, const char*
         if (!validFlag(overwrite_user))
             return invalid(fn, "overwrite_user must be 0 or 1");
         Result<MaterialDefinition> parsed = parseMaterialJson(std::string_view(json, json_size));
+        library->diagnostics = parsed.diagnostics; // retrievable also when the document is rejected
         if (!parsed.ok())
             return failWith(NW_ERROR_INVALID_ARGUMENT, fn, parsed.diagnostics);
         Result<std::size_t> added = library->library.add(std::move(*parsed.value), overwrite_user == 1);
@@ -512,6 +443,7 @@ nw_result nw_material_library_load_directory(nw_material_library* library, const
             directory = *standard;
         }
         const LoadReport report = library->library.loadDirectory(directory);
+        library->diagnostics = loadDiagnostics(report);
         if (hasErrors(report.diagnostics))
             return failWith(NW_ERROR_NOT_FOUND, fn, report.diagnostics);
         if (loaded != nullptr)
@@ -561,6 +493,39 @@ nw_result nw_material_library_save(const nw_material_library* library, const cha
                  && (error->code == "bad_id" || error->code == "builtin_id" || error->code == "not_a_directory"))
             code = NW_ERROR_INVALID_ARGUMENT;
         return failWith(code, fn, saved.diagnostics);
+    });
+}
+
+nw_result nw_material_library_diagnostic_count(const nw_material_library* library, int32_t* count) NW_NOEXCEPT
+{
+    static constexpr const char* fn = "nw_material_library_diagnostic_count";
+    return guarded(fn, [&]() -> nw_result
+    {
+        if (library == nullptr)
+            return invalid(fn, "library is NULL");
+        if (count == nullptr)
+            return invalid(fn, "count is NULL");
+        *count = static_cast<int32_t>(library->diagnostics.size());
+        return NW_OK;
+    });
+}
+
+nw_result nw_material_library_diagnostic_get(const nw_material_library* library, int32_t index,
+                                             nw_diagnostic* diagnostic) NW_NOEXCEPT
+{
+    static constexpr const char* fn = "nw_material_library_diagnostic_get";
+    return guarded(fn, [&]() -> nw_result
+    {
+        if (library == nullptr)
+            return invalid(fn, "library is NULL");
+        if (diagnostic == nullptr)
+            return invalid(fn, "diagnostic is NULL");
+        if (diagnostic->struct_size != sizeof(nw_diagnostic))
+            return invalid(fn, "diagnostic->struct_size is not sizeof(nw_diagnostic)");
+        if (index < 0 || static_cast<std::size_t>(index) >= library->diagnostics.size())
+            return invalid(fn, "index is not below the diagnostic count");
+        fillDiagnostic(library->diagnostics[static_cast<std::size_t>(index)], *diagnostic);
+        return NW_OK;
     });
 }
 

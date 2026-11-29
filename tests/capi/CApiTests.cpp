@@ -326,11 +326,11 @@ TEST_CASE("nw_version_string() is NOWAVE_VERSION_STRING", "[capi]")
 
 TEST_CASE("The header compiles alone as C11 and as C++ with identical struct layouts", "[capi]")
 {
-    CHECK(nw_test_prototypes_c() == 42); // 26 engine functions + 16 material functions (P2-08)
-    std::vector<std::size_t> c(128), cpp(128);
+    CHECK(nw_test_prototypes_c() == 79); // 26 engine + 16 material (P2-08) + 37 scene, diagnostic and engine_set_scene (P2-09)
+    std::vector<std::size_t> c(256), cpp(256);
     const std::size_t nc = nw_test_layout_c(c.data(), c.size());
     const std::size_t ncpp = nw_test_layout_cpp(cpp.data(), cpp.size());
-    REQUIRE(nc == 74); // 38 engine entries + 36 material entries (P2-08)
+    REQUIRE(nc == 134); // 38 engine + 36 material (P2-08) + 60 scene entries (P2-09)
     REQUIRE(ncpp == nc);
     c.resize(nc);
     cpp.resize(ncpp);

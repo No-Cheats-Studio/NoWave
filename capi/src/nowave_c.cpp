@@ -570,6 +570,24 @@ nw_result nw_engine_set_mesh(nw_engine* engine, const float* vertices, size_t nu
     });
 }
 
+nw_result nw_engine_set_scene(nw_engine* engine, const nw_scene* scene) NW_NOEXCEPT
+{
+    static constexpr const char* fn = "nw_engine_set_scene";
+    return guarded(fn, [&]() -> nw_result
+    {
+        if (engine == nullptr)
+            return invalid(fn, "engine is NULL");
+        if (scene == nullptr)
+            return invalid(fn, "scene is NULL");
+        if (!scene->built || scene->built->mesh == nullptr)
+            return invalidState(fn, "the scene has no current build (call nw_scene_build() after the last change)");
+        // The built mesh is immutable and shared: later changes or builds of the scene replace the
+        // scene's pointer and never touch the engine's mesh.
+        engine->engine->setScene(scene->built->mesh);
+        return NW_OK;
+    });
+}
+
 nw_result nw_engine_load_room_preset(nw_engine* engine, const char* key) NW_NOEXCEPT
 {
     static constexpr const char* fn = "nw_engine_load_room_preset";

@@ -4,7 +4,9 @@
 #   free process, the same IR as nowave::Engine). header_c.c and header_cpp.cpp include only
 #   <nowave/nowave.h> and compile it as strict C11 and as C++ (warnings as errors); the tests
 #   compare the struct layouts of both. CApiMaterialTests.cpp (phase-2 P2-08) tests the material
-#   functions (library, JSON, user folder, PBR estimate) with tags [capi][material].
+#   functions (library, JSON, user folder, PBR estimate) with tags [capi][material];
+#   CApiSceneTests.cpp (phase-2 P2-09) the scene functions (document, generator, furniture,
+#   diagnostics, hand-over to the engine) with tags [capi][scene].
 # - nowave_capi_roundtrip: plain C11 program against the shared library NoWave::c_shared
 #   (create -> mesh -> simulate -> get_ir -> process -> destroy); exit code 0 = passed.
 
@@ -12,6 +14,7 @@ nowave_add_test(nowave_tests_capi ALLOC_COUNTER
     SOURCES
         CApiTests.cpp
         CApiMaterialTests.cpp
+        CApiSceneTests.cpp
         header_c.c
         header_cpp.cpp
     LIBS
