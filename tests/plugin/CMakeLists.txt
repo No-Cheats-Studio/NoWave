@@ -10,12 +10,16 @@ nowave_add_test(nowave_tests_plugin
         MallocCounter.cpp
         MallocCounter.h
         PluginAdapterTest.cpp
+        PluginBusTest.cpp
         PluginDeviceTest.cpp
+        PluginEditorTest.cpp
         PluginEngineTest.cpp
         PluginLevelTest.cpp
+        PluginOfflineTest.cpp
         PluginRealtimeTest.cpp
         PluginRoomTest.cpp
         PluginSmokeTest.cpp
+        PluginStateTest.cpp
         PluginTestSupport.h
     LIBS
         NoWave

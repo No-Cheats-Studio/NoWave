@@ -1,20 +1,41 @@
 # cmake/NoWavePlugin.cmake
-# The JUCE plugin (VST3 + Standalone). Pulled in with include() from the top-level CMakeLists.txt,
-# so CMAKE_CURRENT_BINARY_DIR is the top-level build directory and the artefact paths stay
-# build/<preset>/NoWave_artefacts/Release/{VST3,Standalone} (release.yml relies on them).
+# The JUCE plugin (VST3 + Standalone, AU on macOS). Pulled in with include() from the top-level
+# CMakeLists.txt, so CMAKE_CURRENT_BINARY_DIR is the top-level build directory and the artefact
+# paths stay build/<preset>/NoWave_artefacts/Release/{VST3,Standalone} (release.yml relies on them).
 
 # JUCE configuration shared by every target that compiles JUCE code (plugin and JUCE-based tests).
 # JUCE_USE_CURL=0 matters on Linux: without it juce_core includes <curl/curl.h>.
+# JUCE_USE_FLAC=0, JUCE_USE_OGGVORBIS=0, JUCE_USE_WINDOWS_MEDIA_FORMAT=0: only WAV and AIFF are read
+# and written (phase-3 P3-Q7). libFLAC and Ogg/Vorbis are not compiled in (no license text), and on
+# Windows AudioFormatManager::registerBasicFormats() no longer adds the Windows Media reader (JUCE
+# default 1). macOS still adds CoreAudioFormat there; it has no switch.
+# Custom standalone app flag (last line): the standalone app is NoWave's own
+# (src/standalone/StandaloneApp.cpp), not JUCE's StandaloneFilterApp. Removing that one line brings
+# back JUCE's app; StandaloneApp.cpp then compiles to nothing (and
+# tests/standalone/StandaloneAppTest.cpp, which checks the custom app, goes with it).
 add_library(nowave_juce_defaults INTERFACE)
 target_compile_definitions(nowave_juce_defaults
     INTERFACE
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
+        JUCE_USE_FLAC=0
+        JUCE_USE_OGGVORBIS=0
+        JUCE_USE_WINDOWS_MEDIA_FORMAT=0
+        JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP=1
 )
 
+set(_nowave_plugin_formats VST3 Standalone)
+if(APPLE)
+    # AU type aufx (JUCE default), subtype Nwv1, manufacturer Nwve (phase-3 A-15)
+    list(APPEND _nowave_plugin_formats AU)
+endif()
+
 juce_add_plugin(NoWave
-    COMPANY_NAME "NoWave"
+    # Vendor identity from 1.0 on (phase-3 P3-Q3). The codes Nwve/Nwv1 stay, so the VST3 class ID
+    # and the AU identity do not change and existing DAW projects keep loading the plugin.
+    COMPANY_NAME "No Cheats"
+    BUNDLE_ID "de.no-cheats.nowave"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
@@ -23,7 +44,7 @@ juce_add_plugin(NoWave
     COPY_PLUGIN_AFTER_BUILD FALSE
     PLUGIN_MANUFACTURER_CODE Nwve
     PLUGIN_CODE Nwv1
-    FORMATS VST3 Standalone
+    FORMATS ${_nowave_plugin_formats}
     PRODUCT_NAME "NoWave"
     # The plugin version follows the only version source, project(NoWave VERSION ...) (P11 test
     # "Plugin version equals the core version").
@@ -47,10 +68,28 @@ target_sources(NoWave
         src/ui/LevelLegendComponent.h
         src/ui/BottomControlBar.cpp
         src/ui/BottomControlBar.h
+        src/ui/SourcesPanel.cpp
+        src/ui/SourcesPanel.h
         src/audio/ChannelEQ.cpp
         src/audio/ChannelEQ.h
         src/audio/ReverbEngine.cpp
         src/audio/ReverbEngine.h
+        src/state/StateFormat.cpp
+        src/state/StateFormat.h
+        src/offline/OfflineRenderer.cpp
+        src/offline/OfflineRenderer.h
+        # Standalone app and host (P3-13). Compiled into the shared code like all plugin sources;
+        # only the Standalone wrapper (and tests/standalone) reference juce_CreateApplication(), so
+        # the VST3/AU binaries and the CLI do not link these objects.
+        src/standalone/StandaloneApp.cpp
+        src/standalone/StandaloneHost.cpp
+        src/standalone/StandaloneHost.h
+        src/standalone/RoutingMatrix.cpp
+        src/standalone/RoutingMatrix.h
+        src/standalone/LevelMeter.cpp
+        src/standalone/LevelMeter.h
+        src/standalone/StandaloneWindow.cpp
+        src/standalone/StandaloneWindow.h
 )
 
 target_include_directories(NoWave

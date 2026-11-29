@@ -7,9 +7,16 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(NOWAVE_BUILD_PLUGIN "Build the JUCE plugin (VST3 + Standalone)" ${PROJECT_IS_TOP_LEVEL})
+include(CMakeDependentOption)
+
+option(NOWAVE_BUILD_PLUGIN "Build the JUCE plugin (VST3 + Standalone, AU on macOS)" ${PROJECT_IS_TOP_LEVEL})
 option(NOWAVE_BUILD_TESTS "Build the Catch2 test programs and register them with CTest" ${PROJECT_IS_TOP_LEVEL})
 option(NOWAVE_BUILD_C_API "Build the C API (nw_)" ON)
+# The CLI runs the plugin's processor, so it needs the plugin: ON by default with the plugin and
+# forced OFF without it.
+cmake_dependent_option(NOWAVE_BUILD_CLI "Build the command-line renderer nowave-cli" ON
+                       "NOWAVE_BUILD_PLUGIN" OFF)
+option(NOWAVE_INSTALL "Generate the install rules and the CMake package (SDK)" ${PROJECT_IS_TOP_LEVEL})
 
 # Compile options shared by every NoWave-owned target (not by third-party code).
 # /MP lets MSBuild honour CL_MPCount; JUCE already sets it on its own targets.
@@ -39,6 +46,19 @@ if(NOWAVE_BUILD_PLUGIN)
     # include() instead of add_subdirectory(): the plugin target stays in the top-level binary
     # directory, so build/<preset>/NoWave_artefacts/... (used by release.yml) does not move.
     include(cmake/NoWavePlugin.cmake)
+endif()
+
+# After the plugin: the files below use its targets (NoWave, NoWave_<format>, NoWaveCli).
+if(NOWAVE_BUILD_CLI)
+    include(cmake/NoWaveCli.cmake)
+endif()
+
+if(APPLE)
+    include(cmake/NoWaveMacBundle.cmake)
+endif()
+
+if(NOWAVE_INSTALL)
+    include(cmake/NoWaveInstall.cmake)
 endif()
 
 if(NOWAVE_BUILD_TESTS)

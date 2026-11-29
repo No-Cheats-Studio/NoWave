@@ -1,2 +1,6 @@
 # Canonical JSON resources must stay LF (canonical-form test)
 core/resources/** text eol=lf
+# Audio fixtures and golden files of the offline/CLI tests are binary (no EOL conversion, no diff)
+*.wav binary
+*.aif binary
+*.aiff binary

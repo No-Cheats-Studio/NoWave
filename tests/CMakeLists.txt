@@ -76,4 +76,20 @@ endif()
 
 if(NOWAVE_BUILD_PLUGIN)
     add_subdirectory(plugin)
+    add_subdirectory(offline)      # OfflineRenderer (P3-09)
+    add_subdirectory(standalone)   # standalone app and host (P3-13)
 endif()
+
+if(NOWAVE_BUILD_CLI)
+    add_subdirectory(cli)          # nowave-cli (P3-10)
+endif()
+
+if(NOWAVE_INSTALL)
+    add_subdirectory(install)      # install tree and CMake package (P3-06)
+endif()
+
+# Packaging consistency (phase-3 plan 8.8): license files <-> release.yml <-> NoWave.iss <->
+# THIRD_PARTY.txt. A script test, no build needed; it runs in every tree (core-only too).
+add_test(NAME packaging/consistency
+         COMMAND "${CMAKE_COMMAND}" -P "${NoWave_SOURCE_DIR}/packaging/check_packaging.cmake")
+set_tests_properties(packaging/consistency PROPERTIES LABELS packaging)
