@@ -1,0 +1,42 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "solid_wood",
+  "name": "Solid Wood",
+  "class": "wood_solid",
+  "absorption": [0.14, 0.1, 0.06, 0.08, 0.1, 0.1],
+  "scattering": 0.1,
+  "surfaces": ["wall", "furniture"],
+  "viewportStyle": "wood",
+  "placement": {
+    "rule": "openings",
+    "panelWidthM": 0.9,
+    "panelHeightM": 2.0,
+    "opening": "door",
+    "sillM": 0.0,
+    "cornerMarginM": 0.3
+  },
+  "texture": {
+    "source": "ambientCG",
+    "asset": "Wood066",
+    "license": "CC0-1.0",
+    "url": "https://ambientcg.com/view?id=Wood066",
+    "tileSizeM": 1.0
+  },
+  "keywords": [],
+  "matchPriority": 0,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "wooden_door",
+      "note": "via pyroomacoustics@021a666, first six bands"
+    },
+    {
+      "source": "nowave-estimate",
+      "key": "kirchhoff_class_wood_solid",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.001 m of class wood_solid, clamped to the class floor (christensen-rindel2005)"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": ["scattering"]
+}

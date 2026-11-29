@@ -1,5 +1,473 @@
 {
   "format": "nowave-material-classes",
   "version": 1,
-  "classes": []
+  "classes": [
+    {
+      "class": "concrete",
+      "absorption": [0.02, 0.03, 0.03, 0.03, 0.04, 0.07],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.005,
+      "tileSizeM": 2.0,
+      "viewportStyle": "concrete",
+      "placement": {
+        "rule": "fill"
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "rough_concrete",
+          "note": "typical representative rough_concrete, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.003 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "masonry",
+      "absorption": [0.03, 0.03, 0.03, 0.04, 0.05, 0.07],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.01,
+      "tileSizeM": 1.5,
+      "viewportStyle": "brick",
+      "placement": {
+        "rule": "fill"
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "brick_wall_rough",
+          "note": "typical representative brick_wall_rough, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.006 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "plaster",
+      "absorption": [0.02, 0.02, 0.03, 0.03, 0.04, 0.05],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.002,
+      "tileSizeM": 1.0,
+      "viewportStyle": "plaster",
+      "placement": {
+        "rule": "fill"
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "hard_surface",
+          "note": "typical representative hard_surface, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.001 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "stone",
+      "absorption": [0.02, 0.02, 0.03, 0.04, 0.05, 0.05],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.005,
+      "tileSizeM": 1.0,
+      "viewportStyle": "stone",
+      "placement": {
+        "rule": "fill"
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "limestone_wall",
+          "note": "typical representative limestone_wall, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.002 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "ceramic",
+      "absorption": [0.01, 0.01, 0.01, 0.02, 0.02, 0.02],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.002,
+      "tileSizeM": 0.6,
+      "viewportStyle": "stone",
+      "placement": {
+        "rule": "fill"
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "ceramic_tiles",
+          "note": "typical representative ceramic_tiles, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.001 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "glass",
+      "absorption": [0.1, 0.05, 0.04, 0.03, 0.03, 0.03],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.0,
+      "tileSizeM": 1.0,
+      "viewportStyle": "glass",
+      "placement": {
+        "rule": "openings",
+        "panelWidthM": 1.2,
+        "panelHeightM": 1.4,
+        "opening": "window",
+        "sillM": 0.9,
+        "cornerMarginM": 0.3
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "glass_window",
+          "note": "typical representative glass_window, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.0 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "metal",
+      "absorption": [0.02, 0.02, 0.03, 0.03, 0.04, 0.05],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.001,
+      "tileSizeM": 1.0,
+      "viewportStyle": "neutral",
+      "placement": {
+        "rule": "fill"
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "hard_surface",
+          "note": "no metal entry in the source; hard_surface is a stand-in (A9), via pyroomacoustics@021a666"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.0 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "wood_solid",
+      "absorption": [0.14, 0.1, 0.06, 0.08, 0.1, 0.1],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.003,
+      "tileSizeM": 1.0,
+      "viewportStyle": "wood",
+      "placement": {
+        "rule": "fill"
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "wooden_door",
+          "note": "typical representative wooden_door, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.001 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "wood_panel",
+      "absorption": [0.27, 0.23, 0.22, 0.15, 0.1, 0.07],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.003,
+      "tileSizeM": 1.0,
+      "viewportStyle": "wood",
+      "placement": {
+        "rule": "band",
+        "heightFromM": 0.0,
+        "heightToM": 1.2
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "wooden_lining",
+          "note": "typical representative wooden_lining, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.002 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "gypsum_board",
+      "absorption": [0.15, 0.1, 0.06, 0.04, 0.04, 0.05],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.001,
+      "tileSizeM": 1.2,
+      "viewportStyle": "plaster",
+      "placement": {
+        "rule": "fill"
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "plasterboard",
+          "note": "typical representative plasterboard, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.001 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "resilient_floor",
+      "absorption": [0.02, 0.03, 0.03, 0.03, 0.03, 0.02],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.001,
+      "tileSizeM": 1.0,
+      "viewportStyle": "neutral",
+      "placement": {
+        "rule": "fill"
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "linoleum_on_concrete",
+          "note": "typical representative linoleum_on_concrete, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.0005 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "carpet",
+      "absorption": [0.1, 0.4, 0.62, 0.7, 0.63, 0.88],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.005,
+      "tileSizeM": 1.0,
+      "viewportStyle": "carpet",
+      "placement": {
+        "rule": "central"
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "carpet_tufted_9.5mm",
+          "note": "typical representative carpet_tufted_9.5mm, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.003 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "textile_curtain",
+      "absorption": [0.12, 0.6, 0.98, 1.0, 1.0, 1.0],
+      "scatteringFloor": [0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.05,
+      "tileSizeM": 1.0,
+      "viewportStyle": "curtain",
+      "placement": {
+        "rule": "panels",
+        "heightFromM": 0.0,
+        "panelWidthM": 1.5,
+        "panelHeightM": 2.4,
+        "spacingM": 1.0
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "curtains_fabric_folded",
+          "note": "typical representative curtains_fabric_folded, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "nowave-estimate",
+          "key": "scattering_floor_textile_curtain",
+          "note": "assumed floor 0.2 for folded or structured fabric; no source"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.02 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "upholstery",
+      "absorption": [0.44, 0.6, 0.77, 0.89, 0.82, 0.7],
+      "scatteringFloor": [0.3, 0.3, 0.3, 0.3, 0.3, 0.3],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.02,
+      "tileSizeM": 0.5,
+      "viewportStyle": "curtain",
+      "placement": {
+        "rule": "scatter",
+        "clusterCells": 4
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "chairs_upholstered_cloth",
+          "note": "typical representative chairs_upholstered_cloth, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "nowave-estimate",
+          "key": "scattering_floor_upholstery",
+          "note": "assumed floor 0.3 for folded or structured fabric; no source"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.02 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "porous_absorber",
+      "absorption": [0.22, 0.6, 0.92, 0.9, 0.88, 0.88],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.01,
+      "tileSizeM": 1.2,
+      "viewportStyle": "mineral_wool",
+      "placement": {
+        "rule": "panels",
+        "heightFromM": 1.0,
+        "panelWidthM": 1.2,
+        "panelHeightM": 0.6,
+        "spacingM": 0.6
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "rockwool_50mm_80kgm3",
+          "note": "typical representative rockwool_50mm_80kgm3, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.003 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "ceiling_absorber",
+      "absorption": [0.49, 0.53, 0.53, 0.75, 0.92, 0.99],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.005,
+      "tileSizeM": 0.6,
+      "viewportStyle": "ceiling_tile",
+      "placement": {
+        "rule": "grid",
+        "gridPeriod": 2
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "ceiling_fissured_tile",
+          "note": "typical representative ceiling_fissured_tile, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.004 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "audience",
+      "absorption": [0.72, 0.82, 0.91, 0.93, 0.94, 0.87],
+      "scatteringFloor": [0.3, 0.5, 0.6, 0.6, 0.7, 0.7],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.3,
+      "tileSizeM": 1.0,
+      "viewportStyle": "neutral",
+      "placement": {
+        "rule": "central"
+      },
+      "references": [
+        {
+          "source": "vorlaender2008",
+          "key": "audience_upholstered_chairs_1",
+          "note": "typical representative audience_upholstered_chairs_1, via pyroomacoustics@021a666, first six bands"
+        },
+        {
+          "source": "vorlaender2008",
+          "key": "theatre_audience",
+          "note": "scattering floor = table values, first six bands, via pyroomacoustics@021a666"
+        }
+      ],
+      "note": "scattering from the source table, no sigma_h; displacementDepthM and tileSizeM are NoWave assumptions."
+    },
+    {
+      "class": "generic",
+      "absorption": [0.15, 0.135, 0.12, 0.12, 0.15, 0.18],
+      "scatteringFloor": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+      "scatteringCeiling": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "displacementDepthM": 0.0,
+      "tileSizeM": 1.0,
+      "viewportStyle": "neutral",
+      "placement": {
+        "rule": "fill"
+      },
+      "references": [
+        {
+          "source": "nowave-estimate",
+          "key": "generic_default",
+          "note": "former default (0.15, 0.12, 0.18) expanded to six bands by rule A2; no literature value"
+        },
+        {
+          "source": "christensen-rindel2005",
+          "key": "large_smooth_surfaces",
+          "note": "scattering floor 0.1 in all bands, applied flat to the class"
+        }
+      ],
+      "note": "typical roughness sigma_h=0.002 m (NoWave assumption); displacementDepthM and tileSizeM are NoWave assumptions."
+    }
+  ]
 }

@@ -1,0 +1,37 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "parquet",
+  "name": "Parquet Floor",
+  "class": "wood_solid",
+  "absorption": [0.09, 0.06, 0.05, 0.05, 0.05, 0.04],
+  "scattering": 0.1,
+  "surfaces": ["floor"],
+  "viewportStyle": "wood",
+  "placement": {
+    "rule": "fill"
+  },
+  "texture": {
+    "source": "ambientCG",
+    "asset": "WoodFloor043",
+    "license": "CC0-1.0",
+    "url": "https://ambientcg.com/view?id=WoodFloor043",
+    "tileSizeM": 1.0
+  },
+  "keywords": [],
+  "matchPriority": 0,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "audience_floor",
+      "note": "via pyroomacoustics@021a666, first six bands"
+    },
+    {
+      "source": "nowave-estimate",
+      "key": "kirchhoff_class_wood_solid",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.001 m of class wood_solid, clamped to the class floor (christensen-rindel2005)"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": ["scattering"]
+}

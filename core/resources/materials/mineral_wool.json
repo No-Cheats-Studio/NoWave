@@ -1,0 +1,41 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "mineral_wool",
+  "name": "Mineral Wool Panel",
+  "class": "porous_absorber",
+  "absorption": [0.22, 0.6, 0.92, 0.9, 0.88, 0.88],
+  "scattering": 0.1,
+  "surfaces": ["wall", "ceiling", "furniture"],
+  "viewportStyle": "mineral_wool",
+  "placement": {
+    "rule": "panels",
+    "heightFromM": 1.0,
+    "panelWidthM": 1.2,
+    "panelHeightM": 0.6,
+    "spacingM": 0.6
+  },
+  "texture": {
+    "source": "ambientCG",
+    "asset": "AcousticFoam001",
+    "license": "CC0-1.0",
+    "url": "https://ambientcg.com/view?id=AcousticFoam001",
+    "tileSizeM": 1.2
+  },
+  "keywords": ["mineral", "wool", "foam", "absorber", "acoustic_panel", "insulation"],
+  "matchPriority": 100,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "rockwool_50mm_80kgm3",
+      "note": "via pyroomacoustics@021a666, first six bands"
+    },
+    {
+      "source": "nowave-estimate",
+      "key": "kirchhoff_class_porous_absorber",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.003 m of class porous_absorber, clamped to the class floor (christensen-rindel2005)"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": ["scattering"]
+}

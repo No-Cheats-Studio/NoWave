@@ -1,0 +1,41 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "curtain_heavy",
+  "name": "Heavy Curtain",
+  "class": "textile_curtain",
+  "absorption": [0.12, 0.6, 0.98, 1.0, 1.0, 1.0],
+  "scattering": [0.2, 0.2, 0.2, 0.2262, 0.5887, 0.8836],
+  "surfaces": ["wall"],
+  "viewportStyle": "curtain",
+  "placement": {
+    "rule": "panels",
+    "heightFromM": 0.0,
+    "panelWidthM": 1.5,
+    "panelHeightM": 2.4,
+    "spacingM": 1.0
+  },
+  "texture": {
+    "source": "ambientCG",
+    "asset": "Fabric030",
+    "license": "CC0-1.0",
+    "url": "https://ambientcg.com/view?id=Fabric030",
+    "tileSizeM": 1.0
+  },
+  "keywords": ["curtain", "drape", "velour", "fabric", "cloth", "textile"],
+  "matchPriority": 80,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "curtains_fabric_folded",
+      "note": "via pyroomacoustics@021a666, first six bands"
+    },
+    {
+      "source": "nowave-estimate",
+      "key": "kirchhoff_class_textile_curtain",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.02 m of class textile_curtain, clamped to the class floor (nowave-estimate)"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": ["scattering"]
+}

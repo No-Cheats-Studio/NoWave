@@ -1,5 +1,30 @@
 {
   "format": "nowave-references",
   "version": 1,
-  "references": []
+  "references": [
+    {
+      "id": "vorlaender2008",
+      "citation": "Michael Vorlaender, Auralization: Fundamentals of Acoustics, Modelling, Simulation, Algorithms and Acoustic Virtual Reality, Springer, 1st Edition, 2008, annex (absorption and scattering coefficients).",
+      "url": null,
+      "note": "Used through the machine-readable table of pyroomacoustics (key = entry name there). Values are measured facts; the attribution follows decision E7."
+    },
+    {
+      "id": "pyroomacoustics",
+      "citation": "pyroomacoustics (EPFL-LCAV), pyroomacoustics/data/materials.json, taken from the annex of Vorlaender 2008 (see parameters.py:248-258).",
+      "url": "https://github.com/LCAV/pyroomacoustics/blob/021a666077f4dce8149492d8c704ffcafd0327d2/pyroomacoustics/data/materials.json",
+      "note": "Commit 021a666077f4dce8149492d8c704ffcafd0327d2. SHA-256 of materials.json: 1249f0cfdcd4598cf98ec9be05230f910e53aa1da4861d7fe3f88de23a24e0e0. Licence MIT (EPFL-LCAV), SHA-256 of LICENSE: 0922c9a0c1f5bb35a1e0df7b56954864e27cfc625fc3b041acde0707ce797e46; notice in packaging/licenses/pyroomacoustics-LICENSE.txt. Only the first six octave bands (125 Hz to 4 kHz) are used; 8 kHz is dropped."
+    },
+    {
+      "id": "christensen-rindel2005",
+      "citation": "Claus Lynge Christensen and Jens Holger Rindel, Predicting Acoustics in Class Rooms, Inter-Noise 2005 (year inferred from the file name in05_1782 at odeon.dk, not verified in the text), reporting Lam: scattering coefficients of 0.1 for large smooth surfaces and 0.7 for the audience area in auditoria.",
+      "url": "https://odeon.dk/pdf/in05_1782.pdf",
+      "note": "Source of the scattering floor 0.1 of the smooth and planar classes. Lam's original paper was not read; the value is taken from this secondary citation and applied flat over all bands."
+    },
+    {
+      "id": "nowave-estimate",
+      "citation": "NoWave assumption: Kirchhoff/Rayleigh-Gauss scattering s_b = 1 - (1 - exp(-a)) / a with a = (2 k sigma_h)^2, k = 2 pi f_b / 343 m/s, clamped to the floor and ceiling of the class (phase-2 plan 3.5).",
+      "url": null,
+      "note": "sigma_h per class is a NoWave assumption, listed in the note of each class. Materials whose scattering rests on it are marked estimated for scattering."
+    }
+  ]
 }

@@ -1,0 +1,37 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "concrete_floor",
+  "name": "Concrete Floor",
+  "class": "concrete",
+  "absorption": [0.01, 0.03, 0.05, 0.02, 0.02, 0.02],
+  "scattering": 0.1,
+  "surfaces": ["floor"],
+  "viewportStyle": "concrete",
+  "placement": {
+    "rule": "fill"
+  },
+  "texture": {
+    "source": "ambientCG",
+    "asset": "Concrete019",
+    "license": "CC0-1.0",
+    "url": "https://ambientcg.com/view?id=Concrete019",
+    "tileSizeM": 2.0
+  },
+  "keywords": [],
+  "matchPriority": 0,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "concrete_floor",
+      "note": "via pyroomacoustics@021a666, first six bands"
+    },
+    {
+      "source": "nowave-estimate",
+      "key": "kirchhoff_class_concrete",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.003 m of class concrete, clamped to the class floor (christensen-rindel2005)"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": ["scattering"]
+}

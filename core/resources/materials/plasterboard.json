@@ -1,0 +1,37 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "plasterboard",
+  "name": "Plasterboard Wall",
+  "class": "gypsum_board",
+  "absorption": [0.15, 0.1, 0.06, 0.04, 0.04, 0.05],
+  "scattering": 0.1,
+  "surfaces": ["wall", "ceiling"],
+  "viewportStyle": "plaster",
+  "placement": {
+    "rule": "fill"
+  },
+  "texture": {
+    "source": "ambientCG",
+    "asset": "PaintedPlaster017",
+    "license": "CC0-1.0",
+    "url": "https://ambientcg.com/view?id=PaintedPlaster017",
+    "tileSizeM": 1.2
+  },
+  "keywords": [],
+  "matchPriority": 0,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "plasterboard",
+      "note": "via pyroomacoustics@021a666, first six bands"
+    },
+    {
+      "source": "nowave-estimate",
+      "key": "kirchhoff_class_gypsum_board",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.001 m of class gypsum_board, clamped to the class floor (christensen-rindel2005)"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": ["scattering"]
+}

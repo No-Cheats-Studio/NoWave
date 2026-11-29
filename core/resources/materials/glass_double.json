@@ -1,0 +1,36 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "glass_double",
+  "name": "Double Glazing",
+  "class": "glass",
+  "absorption": [0.15, 0.05, 0.03, 0.03, 0.02, 0.02],
+  "scattering": 0.1,
+  "surfaces": ["wall"],
+  "viewportStyle": "glass",
+  "placement": {
+    "rule": "openings",
+    "panelWidthM": 1.2,
+    "panelHeightM": 1.4,
+    "opening": "window",
+    "sillM": 0.9,
+    "cornerMarginM": 0.3
+  },
+  "texture": null,
+  "keywords": [],
+  "matchPriority": 0,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "double_glazing_30mm",
+      "note": "via pyroomacoustics@021a666, first six bands"
+    },
+    {
+      "source": "nowave-estimate",
+      "key": "kirchhoff_class_glass",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.0 m of class glass, clamped to the class floor (christensen-rindel2005)"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": ["scattering"]
+}

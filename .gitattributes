@@ -1,0 +1,2 @@
+# Canonical JSON resources must stay LF (canonical-form test)
+core/resources/** text eol=lf

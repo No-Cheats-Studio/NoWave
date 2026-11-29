@@ -1,0 +1,31 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "audience",
+  "name": "Seated Audience",
+  "class": "audience",
+  "absorption": [0.72, 0.82, 0.91, 0.93, 0.94, 0.87],
+  "scattering": [0.3, 0.5, 0.6, 0.6, 0.7, 0.7],
+  "surfaces": ["furniture"],
+  "viewportStyle": "neutral",
+  "placement": {
+    "rule": "central"
+  },
+  "texture": null,
+  "keywords": [],
+  "matchPriority": 0,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "audience_upholstered_chairs_1",
+      "note": "via pyroomacoustics@021a666, first six bands; values per m2 seat area, applied to the furniture surface (A8)"
+    },
+    {
+      "source": "vorlaender2008",
+      "key": "theatre_audience",
+      "note": "scattering via pyroomacoustics@021a666, first six bands; seated audience, 2 persons per m2"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": []
+}

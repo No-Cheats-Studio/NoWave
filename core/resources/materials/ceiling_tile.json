@@ -1,0 +1,38 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "ceiling_tile",
+  "name": "Acoustic Ceiling Tile",
+  "class": "ceiling_absorber",
+  "absorption": [0.49, 0.53, 0.53, 0.75, 0.92, 0.99],
+  "scattering": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1537],
+  "surfaces": ["ceiling"],
+  "viewportStyle": "ceiling_tile",
+  "placement": {
+    "rule": "grid",
+    "gridPeriod": 2
+  },
+  "texture": {
+    "source": "ambientCG",
+    "asset": "OfficeCeiling001",
+    "license": "CC0-1.0",
+    "url": "https://ambientcg.com/view?id=OfficeCeiling001",
+    "tileSizeM": 0.6
+  },
+  "keywords": ["ceiling_tile", "ceilingtile", "tile_ceiling"],
+  "matchPriority": 90,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "ceiling_fissured_tile",
+      "note": "via pyroomacoustics@021a666, first six bands"
+    },
+    {
+      "source": "nowave-estimate",
+      "key": "kirchhoff_class_ceiling_absorber",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.004 m of class ceiling_absorber, clamped to the class floor (christensen-rindel2005)"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": ["scattering"]
+}

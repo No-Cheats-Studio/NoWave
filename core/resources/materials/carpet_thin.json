@@ -1,0 +1,37 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "carpet_thin",
+  "name": "Thin Carpet",
+  "class": "carpet",
+  "absorption": [0.02, 0.04, 0.08, 0.2, 0.35, 0.4],
+  "scattering": 0.1,
+  "surfaces": ["floor"],
+  "viewportStyle": "carpet",
+  "placement": {
+    "rule": "central"
+  },
+  "texture": {
+    "source": "ambientCG",
+    "asset": "Carpet011",
+    "license": "CC0-1.0",
+    "url": "https://ambientcg.com/view?id=Carpet011",
+    "tileSizeM": 1.0
+  },
+  "keywords": [],
+  "matchPriority": 0,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "carpet_thin",
+      "note": "via pyroomacoustics@021a666, first six bands"
+    },
+    {
+      "source": "nowave-estimate",
+      "key": "kirchhoff_class_carpet",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.003 m of class carpet, clamped to the class floor (christensen-rindel2005)"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": ["scattering"]
+}

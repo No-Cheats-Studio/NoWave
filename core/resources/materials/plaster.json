@@ -1,0 +1,37 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "plaster",
+  "name": "Plaster",
+  "class": "plaster",
+  "absorption": [0.02, 0.02, 0.03, 0.03, 0.04, 0.05],
+  "scattering": 0.1,
+  "surfaces": ["wall", "ceiling"],
+  "viewportStyle": "plaster",
+  "placement": {
+    "rule": "fill"
+  },
+  "texture": {
+    "source": "ambientCG",
+    "asset": "Plaster003",
+    "license": "CC0-1.0",
+    "url": "https://ambientcg.com/view?id=Plaster003",
+    "tileSizeM": 1.0
+  },
+  "keywords": ["plaster", "drywall", "gypsum", "paint", "wall", "stucco"],
+  "matchPriority": 10,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "hard_surface",
+      "note": "via pyroomacoustics@021a666, first six bands"
+    },
+    {
+      "source": "nowave-estimate",
+      "key": "kirchhoff_class_plaster",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.001 m of class plaster, clamped to the class floor (christensen-rindel2005)"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": ["scattering"]
+}

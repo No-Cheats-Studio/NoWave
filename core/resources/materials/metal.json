@@ -1,0 +1,37 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "metal",
+  "name": "Sheet Metal",
+  "class": "metal",
+  "absorption": [0.02, 0.02, 0.03, 0.03, 0.04, 0.05],
+  "scattering": 0.1,
+  "surfaces": ["wall", "furniture"],
+  "viewportStyle": "neutral",
+  "placement": {
+    "rule": "fill"
+  },
+  "texture": {
+    "source": "ambientCG",
+    "asset": "Metal032",
+    "license": "CC0-1.0",
+    "url": "https://ambientcg.com/view?id=Metal032",
+    "tileSizeM": 1.0
+  },
+  "keywords": [],
+  "matchPriority": 0,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "hard_surface",
+      "note": "no metal entry in the source; hard_surface is a stand-in (A9), via pyroomacoustics@021a666, first six bands"
+    },
+    {
+      "source": "nowave-estimate",
+      "key": "kirchhoff_class_metal",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.0 m of class metal, clamped to the class floor (christensen-rindel2005)"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": ["scattering"]
+}
