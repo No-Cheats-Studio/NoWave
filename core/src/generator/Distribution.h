@@ -24,8 +24,9 @@ struct DistributionResult
  *   list order within a rule; each rule ranks its candidate cells by its rule value and breaks
  *   ties with `seed`; it takes cells greedily while the excess stays below the shortfall;
  * - exhausted candidates: the rest via scatter, with a warning;
- * - tolerance per share: |achieved - target| <= largest cell area / total area + 0.5 points, else
- *   a warning; without a fill share the rest stays with the first share's material (warning).
+ * - tolerance per share (decision P2-05-9 B): |achieved - target| <= max(largest cell area / total
+ *   area * 100 + 0.5, half the share's largest opening or panel area / total area * 100) points,
+ *   else a warning; without a fill share the rest stays with the first share's material (warning).
  * Fails for an empty share list or a percent sum above 100.
  * `walls` and `heightM` serve the wall rules (band, panels, openings, `walls: [...]`).
  * Deterministic for equal input; single-threaded; thread-safe for distinct outputs.
