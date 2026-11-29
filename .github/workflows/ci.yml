@@ -1,0 +1,144 @@
+name: CI
+
+# Build and test on every push and pull request (Windows, Linux, macOS).
+# Uses the ci-<os> presets from CMakePresets.json (plugin, C API and all tests except [bench]).
+# GPU tests ([gpu]): Windows has no Vulkan device and reports them as skipped, Linux runs them
+# on lavapipe (mesa-vulkan-drivers), macOS skips them if MoltenVK offers no device.
+# Security: read-only token, no secrets, pull_request (never pull_request_target).
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows (MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # install_runtime: the test programs import vulkan-1.dll and must start for test discovery.
+      - name: Install Vulkan SDK and runtime
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: 1.4.341.1
+          install_runtime: true
+          cache: true
+
+      - name: Configure
+        run: |
+          cmake --version
+          cmake --preset ci-windows
+
+      - name: Build
+        run: cmake --build --preset ci-windows --parallel 2
+
+      - name: Test
+        run: ctest --preset ci-windows
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-logs-windows
+          path: |
+            build/ci-windows/Testing/Temporary/
+            build/ci-windows/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  linux:
+    name: Linux (GCC, lavapipe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Same package list as release.yml, plus xvfb for the JUCE plugin tests.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            glslc libvulkan-dev mesa-vulkan-drivers \
+            libasound2-dev libjack-jackd2-dev ladspa-sdk \
+            libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
+            libxinerama-dev libxrandr-dev libxrender-dev \
+            libglu1-mesa-dev mesa-common-dev \
+            xvfb
+
+      - name: Configure
+        run: |
+          cmake --version
+          cmake --preset ci-linux
+
+      - name: Build
+        run: cmake --build --preset ci-linux --parallel 4
+
+      - name: Test
+        run: xvfb-run -a ctest --preset ci-linux
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-logs-linux
+          path: |
+            build/ci-linux/Testing/Temporary/
+            build/ci-linux/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  macos:
+    name: macOS (AppleClang, arm64)
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # VULKAN_SDK points FindVulkan and the glslc lookup in cmake/NoWaveDependencies.cmake at the
+      # Homebrew prefix (include/, lib/, bin/).
+      - name: Install Vulkan (MoltenVK, loader, headers, glslc)
+        run: |
+          brew install molten-vk vulkan-loader vulkan-headers shaderc
+          echo "VULKAN_SDK=$(brew --prefix)" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: |
+          cmake --version
+          cmake --preset ci-macos
+
+      - name: Build
+        run: cmake --build --preset ci-macos --parallel 3
+
+      - name: Test
+        run: ctest --preset ci-macos
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-logs-macos
+          path: |
+            build/ci-macos/Testing/Temporary/
+            build/ci-macos/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+          retention-days: 14

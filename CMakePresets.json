@@ -29,6 +29,143 @@
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Release"
             }
+        },
+        {
+            "name": "macos-release",
+            "displayName": "macOS Release (arm64)",
+            "description": "Native arm64 build on Apple Silicon (no universal binary yet).",
+            "binaryDir": "${sourceDir}/build/macos-release",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Darwin"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_OSX_ARCHITECTURES": "arm64"
+            }
+        },
+        {
+            "name": "ci-base",
+            "hidden": true,
+            "description": "CI build (.github/workflows/ci.yml): plugin, C API and tests, Release, own binary directory.",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "NOWAVE_BUILD_PLUGIN": "ON",
+                "NOWAVE_BUILD_C_API": "ON",
+                "NOWAVE_BUILD_TESTS": "ON"
+            }
+        },
+        {
+            "name": "ci-windows",
+            "inherits": "ci-base",
+            "displayName": "CI Windows",
+            "description": "CI build on Windows: plugin, C API and tests.",
+            "binaryDir": "${sourceDir}/build/ci-windows",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            }
+        },
+        {
+            "name": "ci-linux",
+            "inherits": "ci-base",
+            "displayName": "CI Linux",
+            "description": "CI build on Linux: plugin, C API and tests.",
+            "binaryDir": "${sourceDir}/build/ci-linux",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            }
+        },
+        {
+            "name": "ci-macos",
+            "inherits": "ci-base",
+            "displayName": "CI macOS (arm64)",
+            "description": "CI build on macOS: plugin, C API and tests, native arm64.",
+            "binaryDir": "${sourceDir}/build/ci-macos",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Darwin"
+            },
+            "cacheVariables": {
+                "CMAKE_OSX_ARCHITECTURES": "arm64"
+            }
+        },
+        {
+            "name": "windows-package",
+            "inherits": "windows-release",
+            "displayName": "Windows Release package (no tests)",
+            "description": "Release packaging without test programs. Same binary directory as windows-release, so the release.yml artefact paths stay valid. Enabled only when CI=true: configured locally it would switch the tests off in build/release.",
+            "condition": {
+                "type": "allOf",
+                "conditions": [
+                    {
+                        "type": "equals",
+                        "lhs": "${hostSystemName}",
+                        "rhs": "Windows"
+                    },
+                    {
+                        "type": "equals",
+                        "lhs": "$env{CI}",
+                        "rhs": "true"
+                    }
+                ]
+            },
+            "cacheVariables": {
+                "NOWAVE_BUILD_TESTS": "OFF"
+            }
+        },
+        {
+            "name": "linux-package",
+            "inherits": "linux-release",
+            "displayName": "Linux Release package (no tests)",
+            "description": "Release packaging without test programs. Same binary directory as linux-release, so the release.yml artefact paths stay valid. Enabled only when CI=true: configured locally it would switch the tests off in build/linux-release.",
+            "condition": {
+                "type": "allOf",
+                "conditions": [
+                    {
+                        "type": "equals",
+                        "lhs": "${hostSystemName}",
+                        "rhs": "Linux"
+                    },
+                    {
+                        "type": "equals",
+                        "lhs": "$env{CI}",
+                        "rhs": "true"
+                    }
+                ]
+            },
+            "cacheVariables": {
+                "NOWAVE_BUILD_TESTS": "OFF"
+            }
+        },
+        {
+            "name": "macos-package",
+            "inherits": "macos-release",
+            "displayName": "macOS Release package (arm64, no tests)",
+            "description": "Release packaging without test programs. Same binary directory as macos-release. Enabled only when CI=true: configured locally it would switch the tests off in build/macos-release.",
+            "condition": {
+                "type": "allOf",
+                "conditions": [
+                    {
+                        "type": "equals",
+                        "lhs": "${hostSystemName}",
+                        "rhs": "Darwin"
+                    },
+                    {
+                        "type": "equals",
+                        "lhs": "$env{CI}",
+                        "rhs": "true"
+                    }
+                ]
+            },
+            "cacheVariables": {
+                "NOWAVE_BUILD_TESTS": "OFF"
+            }
         }
     ],
     "buildPresets": [
@@ -46,6 +183,76 @@
             "name": "linux-release",
             "configurePreset": "linux-release",
             "configuration": "Release"
+        },
+        {
+            "name": "macos-release",
+            "configurePreset": "macos-release",
+            "configuration": "Release"
+        },
+        {
+            "name": "ci-windows",
+            "configurePreset": "ci-windows",
+            "configuration": "Release"
+        },
+        {
+            "name": "ci-linux",
+            "configurePreset": "ci-linux",
+            "configuration": "Release"
+        },
+        {
+            "name": "ci-macos",
+            "configurePreset": "ci-macos",
+            "configuration": "Release"
+        },
+        {
+            "name": "windows-package",
+            "configurePreset": "windows-package",
+            "configuration": "Release"
+        },
+        {
+            "name": "linux-package",
+            "configurePreset": "linux-package",
+            "configuration": "Release"
+        },
+        {
+            "name": "macos-package",
+            "configurePreset": "macos-package",
+            "configuration": "Release"
+        }
+    ],
+    "testPresets": [
+        {
+            "name": "ci-base",
+            "hidden": true,
+            "description": "CI test run: every label except bench, fail if no test is found, output on failure.",
+            "configuration": "Release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "filter": {
+                "exclude": {
+                    "label": "bench"
+                }
+            },
+            "execution": {
+                "noTestsAction": "error",
+                "timeout": 900
+            }
+        },
+        {
+            "name": "ci-windows",
+            "inherits": "ci-base",
+            "configurePreset": "ci-windows"
+        },
+        {
+            "name": "ci-linux",
+            "inherits": "ci-base",
+            "configurePreset": "ci-linux"
+        },
+        {
+            "name": "ci-macos",
+            "inherits": "ci-base",
+            "configurePreset": "ci-macos"
         }
     ]
 }
