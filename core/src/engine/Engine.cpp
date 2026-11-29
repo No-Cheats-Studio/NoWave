@@ -163,6 +163,16 @@ double Engine::tailSeconds() const noexcept
     return loop->tailSeconds();
 }
 
+std::uint64_t Engine::publishedIrSerial() const noexcept
+{
+    return loop->publishedIrSerial();
+}
+
+std::uint64_t Engine::audibleIrSerial() const noexcept
+{
+    return audio->audibleTag();
+}
+
 void Engine::process(const float* const* in, float* const* out, int numSamples) noexcept
 {
     audio->process(in, out, numSamples);

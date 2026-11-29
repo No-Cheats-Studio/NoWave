@@ -53,8 +53,9 @@ class SimulationLoop;
  * each receiver with the energy 1 (P3-Q2). makeSlottedEmitterLayout() builds the 8 slots of the
  * main input and 3 sidechains.
  *
- * Threads: process() and reset() belong to the audio thread and never allocate, lock or wait.
- * prepare() must not run concurrently with process() or reset() (host contract). All other
+ * Threads: process(), reset() and audibleIrSerial() belong to the audio thread and never allocate,
+ * lock or wait. prepare() must not run concurrently with process() or reset() (host contract).
+ * publishedIrSerial() is meant for the IR callback (P3-05). All other
  * members may be called from any non-real-time thread; start(), stop(), simulate() and prepare()
  * from one control thread at a time.
  */
@@ -129,6 +130,30 @@ public:
 
     /** Length of the current IR in seconds (0 without one); the same at every sample rate. */
     double tailSeconds() const noexcept;
+
+    /**
+     * IR serial of the IR callback (phase 3, P3-05). Every handover of a new IR takes the next
+     * serial: they rise in publication order, never repeat during the lifetime of the engine and
+     * do not restart at prepare(); a rejected handover or a failed publication leaves a gap.
+     * Inside the IR callback this is exactly the serial of the set passed to it: the callback runs
+     * synchronously after the publication, inside the pass, and only a pass changes the value.
+     * Elsewhere it is the serial of the latest IR passed to the IR callback (0 before the first),
+     * which the next pass may change at any time. Any thread, lock-free.
+     */
+    std::uint64_t publishedIrSerial() const noexcept;
+    /**
+     * Real-time (audio thread; lock-free: atomic loads and one relaxed store, never a lock, an
+     * allocation or a wait): serial of the published IR whose kernels are fading in or playing.
+     * It changes when the crossfade to a new IR starts (or at once when nothing played before),
+     * not during the warm-up. It reports a serial only after the IR callback for it has returned,
+     * and never one whose publication failed or was cancelled; meanwhile the previous value stays.
+     * An IR replaced by a newer one before it played never shows up. 0 before the first IR, after
+     * prepare() with a new sample rate until the next IR fades in, and while the silence of a
+     * failed pass plays; between such zeros it never decreases. Use: remember
+     * publishedIrSerial() in the IR callback; once audibleIrSerial() reaches it, that IR (or a
+     * newer one) is audible. Other threads may read it as well.
+     */
+    std::uint64_t audibleIrSerial() const noexcept;
 
     /**
      * Real-time: in[numSources] -> out[numReceivers], any numSamples >= 0 (blocks longer than

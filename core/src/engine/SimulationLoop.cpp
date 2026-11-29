@@ -703,8 +703,10 @@ SimulationLoop::Outcome SimulationLoop::synthesizeAndPublish(std::string& error)
     }
 
     // IR length (E2): -60 dB, at most maxIrSeconds and what the memory budget allows (R1-W4).
-    const int maxLength = maxIrLengthForBudget();
+    // Only the traced routes get an IR; inactive slots and missing emitters stay silent paths,
+    // which the sparse kernel sets do not store (P3-05).
     const int routes = energy->numSources * energy->numReceivers;
+    const int maxLength = maxIrLengthForBudget(routes);
     IrLength length = estimateIrLength(*energy, kIrDynamicRangeDb, layout.maxIrSeconds,
                                        static_cast<std::size_t>(maxLength) * static_cast<std::size_t>(routes)
                                            * sizeof(float),
@@ -767,7 +769,8 @@ SimulationLoop::Outcome SimulationLoop::synthesizeAndPublish(std::string& error)
         ++engineStatus.syntheses;
     }
 
-    const std::uint64_t accepted = audio->handOver(*result);
+    const std::uint64_t serial = ++irSerial; // also a rejected handover uses up its serial
+    const std::uint64_t accepted = audio->handOver(*result, serial);
     if (accepted == 0)
     {
         if (!audio->isPrepared() || audio->sampleRate() != layout.sampleRate)
@@ -794,7 +797,11 @@ SimulationLoop::Outcome SimulationLoop::synthesizeAndPublish(std::string& error)
     if (result->truncated)
         log(LogLevel::Warning, "NoWave: Impulse response shortened to " + std::to_string(result->durationSeconds())
                                    + " s (length cap or memory budget).");
+    // Nothing below throws: the serial the IR callback reads is released for audibleIrSerial()
+    // right after the callback returns (an exception above abandons it, see AudioPath).
+    publishedSerial.store(serial, std::memory_order_release);
     notifyIr(result);
+    audio->releaseTag(serial);
     notifyStatus();
     return Outcome::Finished;
 }
@@ -991,17 +998,22 @@ bool SimulationLoop::fallBackToCpu(const std::string& reason)
     return true;
 }
 
-// Longest IR (samples per path) whose memory fits the budget (decision E2, review R1-W4):
-// kIrCopies IR sets plus kMaxLiveKernelSets kernel sets of all configured paths.
-int SimulationLoop::maxIrLengthForBudget() const
+// Longest IR (samples per path) whose memory fits the budget (decision E2, review R1-W4, P3-05):
+// kIrCopies IR sets of all configured paths (the IR set format is dense) plus kMaxLiveKernelSets
+// kernel sets of the occupied paths (sparse sets store only those, Convolver::storedPathCount()):
+//   kIrCopies * S * R * L * 4 B + kMaxLiveKernelSets * kernelSetBytes(occupiedPaths, L).
+// occupiedPaths bounds the stored paths of the coming set (an all-zero traced path is not stored
+// either). Each pass stays within the budget; kernel sets of an earlier pass with more occupied
+// paths may live beside the new ones until their crossfade ends and they are freed.
+int SimulationLoop::maxIrLengthForBudget(int occupiedPaths) const
 {
     const AudioLayout layout = audio->layout();
     const auto paths = static_cast<std::size_t>(layout.numSources) * static_cast<std::size_t>(layout.numReceivers);
+    const int stored = std::clamp(occupiedPaths, 0, static_cast<int>(paths));
     const auto bytes = [&](int length)
     {
         return static_cast<std::size_t>(Engine::kIrCopies) * paths * static_cast<std::size_t>(length) * sizeof(float)
-               + static_cast<std::size_t>(Engine::kMaxLiveKernelSets)
-                     * Convolver::kernelSetBytes(static_cast<int>(paths), length);
+               + static_cast<std::size_t>(Engine::kMaxLiveKernelSets) * Convolver::kernelSetBytes(stored, length);
     };
     const int cap = audio->maxIrLength();
     if (bytes(cap) <= config.memoryBudgetBytes)

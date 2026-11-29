@@ -6,7 +6,8 @@
 // hook of the engine (reviews R1-W1, R2-W1), a sample-rate change while the thread runs (R2-W2)
 // and NaN/Inf in the input (R2). Phase 3 (P3-02): the 8 source slots (inactive slots cost no
 // trace and stay silent, [sources]), the idle load of the simulation thread and a restart without
-// a new trace ([idle]).
+// a new trace ([idle]). Phase 3 (P3-05): the IR serials of the IR callback and the audio thread
+// ([serial]) and the memory budget with the occupied paths only.
 
 #include "SimTestScenes.h"
 
@@ -1465,4 +1466,370 @@ TEST_CASE("stop() and start() with unchanged inputs keep the IR and Ready and do
     // simulate() after stop() as well.
     CHECK(engine.simulate().status == SimulationStatus::Ready);
     CHECK(engine.status().traces == 3);
+}
+
+// ------------------------------------------------------------------------ IR serials (P3-05)
+namespace
+{
+/** Serials the IR callback reported (publishedIrSerial() inside the callback); any thread. */
+struct SerialLog
+{
+    std::mutex mutex;
+    std::vector<std::uint64_t> reported;
+
+    /** Declare the log before the engine: the callback may run until the engine is destroyed. */
+    void attach(Engine& engine)
+    {
+        engine.setCallbacks({},
+                            [this, &engine](std::shared_ptr<const ImpulseResponseSet>)
+                            {
+                                const std::uint64_t serial = engine.publishedIrSerial();
+                                const std::lock_guard<std::mutex> lock(mutex);
+                                reported.push_back(serial);
+                            });
+    }
+    std::vector<std::uint64_t> all()
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        return reported;
+    }
+    std::size_t count()
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        return reported.size();
+    }
+    /** 0 or a serial the IR callback has reported already. */
+    bool published(std::uint64_t serial)
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        return serial == 0 || std::find(reported.begin(), reported.end(), serial) != reported.end();
+    }
+};
+
+/**
+ * Plays the role of the audio thread for a 2 x 2 engine: process() in blocks of 512, then
+ * audibleIrSerial(). Keeps every new value in `seen` and counts values the IR callback had not
+ * reported at that moment.
+ */
+struct SerialWatch
+{
+    AudioBuffers buffers { 2, 2, 512 };
+    std::vector<std::uint64_t> seen { 0 };
+    int unpublished = 0;
+    std::uint64_t unpublishedValue = 0;
+
+    SerialWatch() { buffers.fillNoise(21); }
+
+    std::uint64_t play(Engine& engine, SerialLog& log, int blocks)
+    {
+        for (int i = 0; i < blocks; ++i)
+        {
+            engine.process(buffers.in.data(), buffers.out.data(), 512);
+            const std::uint64_t serial = engine.audibleIrSerial();
+            if (!log.published(serial))
+            {
+                ++unpublished;
+                unpublishedValue = serial;
+            }
+            if (serial != seen.back())
+                seen.push_back(serial);
+        }
+        return seen.back();
+    }
+    /** Plays until audibleIrSerial() == serial, at most 4 s of audio at 48 kHz. */
+    bool playUntil(Engine& engine, SerialLog& log, std::uint64_t serial)
+    {
+        for (int i = 0; i < 375; ++i)
+            if (play(engine, log, 1) == serial)
+                return true;
+        return false;
+    }
+};
+} // namespace
+
+TEST_CASE("IR serials: two quick changes give two serials; the audible serial skips a replaced IR, else follows both",
+          "[engine][serial]")
+{
+    SerialLog log;
+    const auto engine = stereoEngine();
+    log.attach(*engine);
+    SerialWatch watch;
+    CHECK(engine->publishedIrSerial() == 0);
+    CHECK(engine->audibleIrSerial() == 0);
+
+    SECTION("The first IR is replaced before the audio thread takes it (simulation thread)")
+    {
+        REQUIRE(engine->start());
+        REQUIRE(waitFor([&] { return log.count() == 1; }, 30.0));
+        setStereoEmitters(*engine, 0.3f); // no audio in between: the first set still waits
+        REQUIRE(waitFor([&] { return log.count() == 2 && statusIs(*engine, SimulationStatus::Ready); }, 30.0));
+        const std::vector<std::uint64_t> serials = log.all();
+        REQUIRE(serials.size() == 2);
+        CHECK(serials[0] > 0);
+        CHECK(serials[1] > serials[0]);
+        CHECK(engine->publishedIrSerial() == serials[1]);
+        CHECK(engine->audibleIrSerial() == 0); // nothing played yet
+        CHECK(watch.playUntil(*engine, log, serials[1]));
+        CHECK(watch.seen == std::vector<std::uint64_t> { 0, serials[1] });
+        CHECK(engine->stop());
+    }
+    SECTION("The audio thread plays the first IR before the second arrives (simulate())")
+    {
+        REQUIRE(engine->simulate().status == SimulationStatus::Ready);
+        REQUIRE(log.count() == 1);
+        const std::uint64_t first = log.all()[0];
+        CHECK(first > 0);
+        CHECK(watch.playUntil(*engine, log, first));
+        setStereoEmitters(*engine, 0.3f);
+        REQUIRE(engine->simulate().status == SimulationStatus::Ready);
+        const std::vector<std::uint64_t> serials = log.all();
+        REQUIRE(serials.size() == 2);
+        CHECK(serials[1] > first);
+        CHECK(engine->publishedIrSerial() == serials[1]);
+        CHECK(engine->audibleIrSerial() == first); // the new set is not taken before process()
+        CHECK(watch.playUntil(*engine, log, serials[1]));
+        CHECK(watch.seen == std::vector<std::uint64_t> { 0, first, serials[1] });
+    }
+    INFO("unpublished serial " << watch.unpublishedValue);
+    CHECK(watch.unpublished == 0);
+}
+
+TEST_CASE("IR serials under stress: the audio thread sees only serials the IR callback reported, never falling",
+          "[engine][serial]")
+{
+    SerialLog log;
+    const auto engine = stereoEngine();
+    log.attach(*engine);
+    REQUIRE(engine->start());
+
+    std::atomic<bool> audioRuns { true };
+    std::atomic<int> unpublished { 0 };
+    std::atomic<int> falling { 0 };
+    std::atomic<std::uint64_t> lastSeen { 0 };
+    std::thread audioThread(
+        [&]
+        {
+            AudioBuffers buffers(2, 2, 1024);
+            buffers.fillNoise(9);
+            std::mt19937 random(13);
+            std::uniform_int_distribution<int> blockSize(1, 1024);
+            std::uint64_t previous = 0;
+            while (audioRuns.load())
+            {
+                engine->process(buffers.in.data(), buffers.out.data(), blockSize(random));
+                const std::uint64_t serial = engine->audibleIrSerial();
+                if (!log.published(serial))
+                    ++unpublished;
+                if (serial < previous)
+                    ++falling;
+                previous = serial;
+                lastSeen = serial;
+            }
+        });
+
+    const auto end = Clock::now() + std::chrono::milliseconds(1500);
+    for (int i = 1; Clock::now() < end; ++i)
+    {
+        setStereoEmitters(*engine, 0.02f * static_cast<float>(i % 40));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    // The last reported IR becomes audible.
+    const bool settled = waitFor(
+        [&]
+        {
+            const std::vector<std::uint64_t> serials = log.all();
+            return statusIs(*engine, SimulationStatus::Ready) && !serials.empty() && lastSeen.load() == serials.back();
+        },
+        30.0);
+    audioRuns = false;
+    audioThread.join();
+    CHECK(engine->stop());
+
+    const std::vector<std::uint64_t> serials = log.all();
+    INFO("IR callbacks " << serials.size() << ", last serial " << (serials.empty() ? 0 : serials.back())
+                         << ", last audible " << lastSeen.load());
+    CHECK(serials.size() >= 4);
+    CHECK(std::adjacent_find(serials.begin(), serials.end(), [](std::uint64_t a, std::uint64_t b) { return b <= a; })
+          == serials.end());
+    CHECK(settled);
+    CHECK(unpublished.load() == 0);
+    CHECK(falling.load() == 0);
+}
+
+TEST_CASE("IR serials: an IR whose publication fails never shows up as audible, also not after a newer IR",
+          "[engine][serial]")
+{
+    SerialLog log;
+    const auto engine = stereoEngine();
+    log.attach(*engine);
+    ScopedFaultHook hook(FaultPoint::Publish, Fault::RuntimeError);
+    SerialWatch watch;
+    REQUIRE(engine->start());
+    REQUIRE(waitFor([&] { return log.count() == 1 && statusIs(*engine, SimulationStatus::Ready); }, 30.0));
+    const std::uint64_t first = log.all()[0];
+    REQUIRE(watch.playUntil(*engine, log, first));
+
+    // A pass hands its IR to the convolver and waits before publishing it. The audio thread
+    // goes on: after the longest warm-up and the crossfade the new kernels play, unpublished.
+    hook.hold(true);
+    setStereoEmitters(*engine, 0.2f);
+    REQUIRE(waitFor([&] { return hook.waitingAt(FaultPoint::Publish); }, 30.0));
+    watch.play(*engine, log, 2 * Convolver::kMaxWarmUpSamples / 512 + 20);
+    CHECK(engine->audibleIrSerial() == first);
+
+    // The publication fails (Failed, silence handed over); the audio thread stalls meanwhile, so
+    // the failed kernels still play while a newer IR is published.
+    hook.arm(true);
+    hook.hold(false);
+    REQUIRE(waitFor([&] { return statusIs(*engine, SimulationStatus::Failed); }, 30.0));
+    hook.arm(false);
+    CHECK(hook.thrown() == 1);
+    setStereoEmitters(*engine, 0.4f);
+    REQUIRE(waitFor([&] { return log.count() == 2 && statusIs(*engine, SimulationStatus::Ready); }, 30.0));
+    const std::uint64_t newer = log.all()[1];
+    CHECK(newer > first + 1); // the failed publication used up a serial
+    CHECK(engine->audibleIrSerial() == first);
+
+    CHECK(watch.playUntil(*engine, log, newer));
+    CHECK(watch.seen == std::vector<std::uint64_t> { 0, first, newer });
+    INFO("unpublished serial " << watch.unpublishedValue);
+    CHECK(watch.unpublished == 0);
+    CHECK(engine->stop());
+}
+
+TEST_CASE("IR serials: audibleIrSerial() reaches an IR only after its IR callback has returned", "[engine][serial]")
+{
+    const auto engine = stereoEngine();
+    AudioBuffers buffers(2, 2, 512);
+    buffers.fillNoise(31);
+    struct Seen
+    {
+        std::uint64_t published;
+        std::uint64_t audible;
+    };
+    std::vector<Seen> inCallback;
+    engine->setCallbacks({},
+                         [&](std::shared_ptr<const ImpulseResponseSet>)
+                         {
+                             // The audio thread plays the new kernels in (longest warm-up plus
+                             // crossfade) while the callback still runs.
+                             for (int i = 0; i < 2 * Convolver::kMaxWarmUpSamples / 512 + 20; ++i)
+                                 engine->process(buffers.in.data(), buffers.out.data(), 512);
+                             inCallback.push_back({ engine->publishedIrSerial(), engine->audibleIrSerial() });
+                         });
+    REQUIRE(engine->simulate().status == SimulationStatus::Ready);
+    CHECK(engine->audibleIrSerial() == engine->publishedIrSerial());
+    setStereoEmitters(*engine, 0.3f);
+    REQUIRE(engine->simulate().status == SimulationStatus::Ready);
+    REQUIRE(inCallback.size() == 2);
+    CHECK(inCallback[0].published > 0);
+    CHECK(inCallback[0].audible == 0);                       // the first IR plays, not reported yet
+    CHECK(inCallback[1].published > inCallback[0].published);
+    CHECK(inCallback[1].audible == inCallback[0].published); // the second plays, the first is reported
+    CHECK(engine->audibleIrSerial() == inCallback[1].published);
+}
+
+// ------------------------------------------------------- memory budget, occupied paths (P3-05)
+namespace
+{
+constexpr int kBudgetPaths = kMaxSources * 2; // the 8 x 2 engine below: 16 configured paths
+
+/** Plan P3-05 step 3: kIrCopies IR sets of all 16 paths plus kMaxLiveKernelSets sets of the occupied ones. */
+std::size_t budgetUse(int occupiedPaths, int length)
+{
+    return static_cast<std::size_t>(Engine::kIrCopies) * kBudgetPaths * static_cast<std::size_t>(length) * sizeof(float)
+           + static_cast<std::size_t>(Engine::kMaxLiveKernelSets) * Convolver::kernelSetBytes(occupiedPaths, length);
+}
+
+/** Longest length in [0, upTo] whose budgetUse() fits into `budget`. */
+int longestFitting(int occupiedPaths, std::size_t budget, int upTo)
+{
+    int fits = 0;
+    int tooLong = upTo + 1;
+    while (tooLong - fits > 1)
+    {
+        const int middle = fits + (tooLong - fits) / 2;
+        (budgetUse(occupiedPaths, middle) <= budget ? fits : tooLong) = middle;
+    }
+    return fits;
+}
+
+EngineConfig budgetConfig(std::size_t budget)
+{
+    EngineConfig config = cpuConfig(kMaxSources, 2);
+    config.sampleRate = 192000.0;
+    config.memoryBudgetBytes = budget;
+    return config;
+}
+
+SimulationResult simulateLayout(Engine& engine, const EmitterLayout& layout)
+{
+    engine.setScene(studio());
+    engine.setSettings(quickSettings());
+    REQUIRE(engine.setEmitters(layout.sources, layout.receivers, layout.slots));
+    return engine.simulate();
+}
+
+int activeSlots(const EmitterLayout& layout)
+{
+    return static_cast<int>(std::count_if(layout.slots.begin(), layout.slots.end(),
+                                          [](const SourceSlot& slot) { return slot.active; }));
+}
+} // namespace
+
+TEST_CASE("Memory budget with occupied paths: 8 x 2 at 192 kHz, 2 active slots keep the whole IR, 16 paths are shortened",
+          "[engine]")
+{
+    const EmitterLayout two = slottedStereo({ std::nullopt, std::nullopt, std::nullopt });
+    const EmitterLayout all = slottedStereo({ OutputType::SpeakerBox, OutputType::SpeakerBox, OutputType::SpeakerBox });
+    REQUIRE(activeSlots(two) == 2); // 2 slots x 2 ears = 4 occupied paths
+    REQUIRE(activeSlots(all) == 8); // 16 occupied paths
+
+    // Natural lengths, with a budget that cuts nothing.
+    int naturalTwo = 0;
+    int naturalAll = 0;
+    {
+        Engine roomy(budgetConfig(std::size_t(1) << 30));
+        const SimulationResult a = simulateLayout(roomy, two);
+        INFO(a.error);
+        REQUIRE(a.status == SimulationStatus::Ready);
+        REQUIRE_FALSE(a.irTruncated);
+        naturalTwo = a.impulseResponses->length;
+        const SimulationResult b = simulateLayout(roomy, all);
+        INFO(b.error);
+        REQUIRE(b.status == SimulationStatus::Ready);
+        REQUIRE_FALSE(b.irTruncated);
+        naturalAll = b.impulseResponses->length;
+    }
+
+    // A budget between the needs of 4 and of 16 paths: with the occupied paths the 2-slot IR
+    // fits; counted with all 16 configured paths (the budget before P3-05) it would be cut.
+    const std::size_t budget = (budgetUse(4, naturalTwo) + budgetUse(kBudgetPaths, naturalAll)) / 2;
+    INFO("natural lengths " << naturalTwo << " / " << naturalAll << " samples, budget " << budget << " bytes");
+    REQUIRE(budgetUse(4, naturalTwo) <= budget);
+    REQUIRE(budgetUse(kBudgetPaths, naturalTwo) > budget);
+    REQUIRE(budgetUse(kBudgetPaths, naturalAll) > budget);
+
+    Engine engine(budgetConfig(budget));
+    const SimulationResult a = simulateLayout(engine, two);
+    INFO(a.error);
+    REQUIRE(a.status == SimulationStatus::Ready);
+    const ImpulseResponseSet& irsTwo = *a.impulseResponses;
+    CHECK(Convolver::storedPathCount(irsTwo) == 4);
+    CHECK_FALSE(a.irTruncated);
+    CHECK_FALSE(engine.status().irTruncated);
+    CHECK(budgetUse(4, irsTwo.length) <= budget);
+    CHECK(budgetUse(kBudgetPaths, irsTwo.length) > budget); // longer than all 16 paths would allow
+
+    const SimulationResult b = simulateLayout(engine, all);
+    INFO(b.error);
+    REQUIRE(b.status == SimulationStatus::Ready);
+    const ImpulseResponseSet& irsAll = *b.impulseResponses;
+    CHECK(Convolver::storedPathCount(irsAll) == kBudgetPaths);
+    CHECK(b.irTruncated);
+    CHECK(engine.status().irTruncated);
+    INFO("16-path IR " << irsAll.length << " samples");
+    CHECK(irsAll.length == longestFitting(kBudgetPaths, budget, naturalAll));
+    CHECK(budgetUse(kBudgetPaths, irsAll.length) <= budget);
+    CHECK(budgetUse(kBudgetPaths, irsAll.length + 1) > budget);
 }

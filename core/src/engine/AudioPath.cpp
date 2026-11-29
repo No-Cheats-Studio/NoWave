@@ -62,7 +62,7 @@ void AudioPath::setMaxBlockSize(int maxBlockSize) noexcept
     }
 }
 
-std::uint64_t AudioPath::handOver(const ImpulseResponseSet& irs)
+std::uint64_t AudioPath::handOver(const ImpulseResponseSet& irs, std::uint64_t tag)
 {
     const std::lock_guard<std::mutex> lock(mutex);
     if (!prepared.load(std::memory_order_acquire) || irs.numSources != current.numSources
@@ -73,10 +73,43 @@ std::uint64_t AudioPath::handOver(const ImpulseResponseSet& irs)
     testing::injectFault(testing::FaultPoint::HandOver);
     convolver.collectRetired(); // before building: keeps the live sets <= kMaxLiveKernelSets
     auto kernels = convolver.makeKernels(irs);
-    if (kernels == nullptr || !convolver.submit(std::move(kernels)))
+    // A tag handed over before and still not released was abandoned (its publication failed or
+    // was cancelled). Tags rise, so from now on no tag up to it may be reported.
+    if (lastSubmittedTag > releasedTag.load(std::memory_order_relaxed))
+        validFromTag.store(lastSubmittedTag + 1, std::memory_order_relaxed);
+    if (kernels == nullptr || !convolver.submit(std::move(kernels), tag))
         return 0;
+    if (tag != 0)
+        lastSubmittedTag = tag;
     convolver.collectRetired();
     return preparedGeneration.load(std::memory_order_relaxed); // prepare() needs the mutex
+}
+
+void AudioPath::releaseTag(std::uint64_t tag) noexcept
+{
+    std::uint64_t released = releasedTag.load(std::memory_order_relaxed);
+    while (released < tag
+           && !releasedTag.compare_exchange_weak(released, tag, std::memory_order_release, std::memory_order_relaxed))
+    {
+    }
+}
+
+std::uint64_t AudioPath::audibleTag() const noexcept
+{
+    if (!prepared.load(std::memory_order_acquire))
+    {
+        reportedTag.store(0, std::memory_order_relaxed);
+        return 0; // silent output; a failed prepare() may leave the convolver's tag behind
+    }
+    // Tags rise in submission order: a tag up to the released one was published unless it was
+    // abandoned (below validFromTag). The acquire pairs with releaseTag(): whatever the IR callback
+    // did happens-before this report, and validFromTag is at least what it was at that release.
+    const std::uint64_t tag = convolver.audibleTag();
+    const std::uint64_t released = releasedTag.load(std::memory_order_acquire);
+    const std::uint64_t validFrom = validFromTag.load(std::memory_order_relaxed);
+    if (tag == 0 || (tag >= validFrom && tag <= released))
+        reportedTag.store(tag, std::memory_order_relaxed);
+    return reportedTag.load(std::memory_order_relaxed);
 }
 
 void AudioPath::collectRetired()

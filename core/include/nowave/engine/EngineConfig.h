@@ -25,9 +25,13 @@ struct EngineConfig
     double maxIrSeconds = kMaxIrSeconds; // longest impulse response, (0, kMaxIrSeconds]
     /**
      * Memory of the impulse responses (decision E2, review R1-W4): the IR length is chosen so that
-     * Engine::kIrCopies IR sets plus Engine::kMaxLiveKernelSets kernel sets (partition spectra,
-     * about twice the IR size) of numSources x numReceivers paths fit. Longer IRs are shortened
-     * and flagged (EngineStatus::irTruncated). The FFT delay lines of the convolver are not counted.
+     * Engine::kIrCopies IR sets of numSources x numReceivers paths plus Engine::kMaxLiveKernelSets
+     * kernel sets (partition spectra, about twice the IR size) of the occupied paths fit. Occupied
+     * are the paths of the active sources to the receivers (P3-05); silent paths of inactive slots
+     * or missing emitters cost no kernel memory. Longer IRs are shortened and flagged
+     * (EngineStatus::irTruncated). The FFT delay lines of the convolver are not counted. Kernel
+     * sets of an earlier IR with more occupied paths may stay alive beside the new ones until
+     * their crossfade has ended.
      */
     std::size_t memoryBudgetBytes = std::size_t(1) << 30;
     NormalizationMode normalization = NormalizationMode::PerReceiver; // decision E1

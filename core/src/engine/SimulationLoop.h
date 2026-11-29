@@ -61,6 +61,11 @@ bool significantChange(const SimulationInputs& current, const SimulationInputs& 
  *
  * Source slots: a pass traces only the active sources (compacted), synthesises and normalises
  * them per group and expands the IR set back into the slot order with silent inactive paths.
+ *
+ * IR serials (P3-05): every handover of an IR takes the next serial (passMutex, so they rise in
+ * submission order) as the convolver tag. After the publication the serial becomes
+ * publishedIrSerial(), then the IR callback runs, then the audio path releases the tag for
+ * Engine::audibleIrSerial(). The silence of a failed pass has the tag 0.
  */
 class SimulationLoop : public std::enable_shared_from_this<SimulationLoop>
 {
@@ -96,6 +101,8 @@ public:
     std::shared_ptr<const ImpulseResponseSet> impulseResponses() const;
     std::shared_ptr<const std::vector<RaySegment>> rayPaths() const;
     double tailSeconds() const noexcept { return tail.load(std::memory_order_acquire); }
+    /** Serial of the latest IR passed to the IR callback (see Engine::publishedIrSerial()). */
+    std::uint64_t publishedIrSerial() const noexcept { return publishedSerial.load(std::memory_order_acquire); }
 
     void log(LogLevel level, const std::string& message) const noexcept;
 
@@ -129,7 +136,7 @@ private:
     void publishSilence() noexcept;
     void selectBackend(const DeviceId& wanted);
     bool fallBackToCpu(const std::string& reason);
-    int maxIrLengthForBudget() const;
+    int maxIrLengthForBudget(int occupiedPaths) const;
     bool cancelled() const noexcept { return cancel.load(std::memory_order_acquire); }
     void notifyStatus() noexcept;
     void notifyIr(const std::shared_ptr<const ImpulseResponseSet>& irs) noexcept;
@@ -167,6 +174,8 @@ private:
     std::shared_ptr<const EnergyResponse> energy; // cached for the resynthesis at a new rate
     std::vector<SourceSlot> energySlots;          // slots of the inputs `energy` was traced for
     bool silencePublished = true;                 // the audio path plays no IR
+    std::uint64_t irSerial = 0;                   // serial of the latest IR handover (tag, P3-05)
+    std::atomic<std::uint64_t> publishedSerial { 0 }; // written only by a pass, read anywhere
 
     // Results (resultMutex).
     mutable std::mutex resultMutex;
