@@ -6,11 +6,23 @@
 #include <nowave/types.h>
 #include <nowave/version.h>
 
-#include <nowave/scene/AcousticMaterial.h>
-#include <nowave/scene/MaterialLibrary.h>
+#include <nowave/material/AcousticMaterial.h>
+#include <nowave/material/Diagnostics.h>
+#include <nowave/material/MaterialClass.h>
+#include <nowave/material/MaterialDefinition.h>
+#include <nowave/material/MaterialJson.h>
+#include <nowave/material/MaterialLibrary.h>
+#include <nowave/material/PbrEstimator.h>
+
 #include <nowave/scene/RoomMesh.h>
-#include <nowave/scene/RoomPresets.h>
 #include <nowave/scene/SceneFileLoader.h>
+
+#include <nowave/generator/FurnitureCatalog.h>
+#include <nowave/generator/GeneratorLimits.h>
+#include <nowave/generator/RoomPresets.h>
+#include <nowave/generator/SceneBuilder.h>
+#include <nowave/generator/SceneDocument.h>
+#include <nowave/generator/SceneJson.h>
 
 #include <nowave/sim/Devices.h>
 #include <nowave/sim/EmitterLayout.h>

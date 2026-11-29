@@ -62,7 +62,9 @@ nowave_add_test(nowave_tests_support ALLOC_COUNTER SOURCES support/SupportSelfTe
 nowave_add_test(nowave_tests_types SOURCES core/TypesTest.cpp LIBS NoWave::core)
 target_compile_definitions(nowave_tests_types PRIVATE "NOWAVE_TEST_PROJECT_VERSION=\"${NoWave_VERSION}\"")
 
+add_subdirectory(core/material)
 add_subdirectory(core/scene)
+add_subdirectory(core/generator)
 add_subdirectory(core/sim)
 add_subdirectory(core/convolution)
 add_subdirectory(core/synthesis)

@@ -1,20 +1,21 @@
-# nowave_scene: room meshes, materials, presets, OBJ/FBX loading.
+# nowave_scene: room meshes and OBJ/FBX loading. Materials live in nowave_material, the room
+# presets in nowave_generator (phase 2). Until P2-07 the former ten built-in materials and their
+# keyword matching stay here privately (LegacyMaterials, namespace nowave::legacy), so presets
+# and loaders keep producing bit-identical meshes.
 
 set(NOWAVE_SCENE_PUBLIC_DIR "${NoWave_SOURCE_DIR}/core/include/nowave/scene")
 
 add_library(nowave_scene STATIC
     "${NOWAVE_SCENE_PUBLIC_DIR}/AcousticMaterial.h"
-    "${NOWAVE_SCENE_PUBLIC_DIR}/MaterialLibrary.h"
     "${NOWAVE_SCENE_PUBLIC_DIR}/RoomMesh.h"
-    "${NOWAVE_SCENE_PUBLIC_DIR}/RoomPresets.h"
     "${NOWAVE_SCENE_PUBLIC_DIR}/SceneFileLoader.h"
     FbxSceneLoader.cpp
     FbxSceneLoader.h
-    MaterialLibrary.cpp
+    LegacyMaterials.cpp
+    LegacyMaterials.h
     ObjSceneLoader.cpp
     ObjSceneLoader.h
     RoomMesh.cpp
-    RoomPresets.cpp
     SceneFileLoader.cpp
 )
 set_target_properties(nowave_scene PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -22,6 +23,7 @@ set_target_properties(nowave_scene PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(nowave_scene
     PUBLIC
         nowave_headers
+        nowave_material
         glm::glm
     PRIVATE
         nowave_core_internal

@@ -5,7 +5,7 @@
 #include "sim/BVHBuilder.h"
 #include "sim/GpuLayout.h"
 
-#include <nowave/scene/MaterialLibrary.h>
+#include "scene/LegacyMaterials.h"
 #include <nowave/scene/RoomMesh.h>
 #include <nowave/scene/RoomPresets.h>
 
@@ -184,13 +184,13 @@ TEST_CASE("All six room presets build valid meshes", "[scene]")
 
 TEST_CASE("matchByName maps imported material names to built-in materials", "[scene]")
 {
-    const auto library = MaterialLibrary::builtIn();
+    const auto library = legacy::builtIn();
     REQUIRE(library.size() == 10);
 
     const auto matched = [](const char* name) -> std::optional<AcousticMaterial>
     {
         AcousticMaterial material;
-        if (!MaterialLibrary::matchByName(name, material))
+        if (!legacy::matchByName(name, material))
             return std::nullopt;
         return material;
     };
@@ -213,7 +213,7 @@ TEST_CASE("matchByName maps imported material names to built-in materials", "[sc
     AcousticMaterial untouched;
     untouched.absorption[0] = 0.42f;
     untouched.name = "Custom";
-    CHECK_FALSE(MaterialLibrary::matchByName("Mysterious_Surface", untouched));
+    CHECK_FALSE(legacy::matchByName("Mysterious_Surface", untouched));
     CHECK(untouched.absorption[0] == 0.42f);
     CHECK(untouched.name == "Custom");
     CHECK(untouched.texture == SurfaceTexture::Neutral);
@@ -249,7 +249,7 @@ TEST_CASE("Six-band materials follow rule A2 and reach the GPU unchanged", "[sce
     };
 
     // A2: 125 = low, 250 = (low + mid) / 2, 500 = 1k = mid, 2k = (mid + high) / 2, 4k = high.
-    const auto library = MaterialLibrary::builtIn();
+    const auto library = legacy::builtIn();
     REQUIRE(library.size() == 10);
     REQUIRE(library[2].name == "Brick");
     requireBands(library[2].absorption, { 0.03f, 0.035f, 0.04f, 0.04f, 0.055f, 0.07f });
@@ -259,7 +259,7 @@ TEST_CASE("Six-band materials follow rule A2 and reach the GPU unchanged", "[sce
 
     // matchByName copies all six bands.
     AcousticMaterial matched;
-    REQUIRE(MaterialLibrary::matchByName("Rockwool_Panel", matched));
+    REQUIRE(legacy::matchByName("Rockwool_Panel", matched));
     requireBands(matched.absorption, library[5].absorption);
 
     // BVHBuilder hands every band and the scattering to the GPU material.

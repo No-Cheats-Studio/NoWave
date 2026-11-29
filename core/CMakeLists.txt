@@ -1,5 +1,6 @@
 # core/CMakeLists.txt
-# NoWave::core: the plugin-framework-free library (scene, raytracer, synthesis, convolution, engine).
+# NoWave::core: the plugin-framework-free library (materials, scene, room generator, raytracer,
+# synthesis, convolution, engine).
 # nowave_core is an INTERFACE aggregate; every module links its target into it once it exists.
 
 configure_file(include/nowave/version.h.in
@@ -27,15 +28,22 @@ add_library(nowave_core INTERFACE)
 add_library(NoWave::core ALIAS nowave_core)
 target_link_libraries(nowave_core INTERFACE nowave_headers)
 
+# Built-in data (JSON under core/resources) is embedded into the modules at build time.
+include("${NoWave_SOURCE_DIR}/cmake/NoWaveEmbed.cmake")
+
 # Modules (nowave_<module>, STATIC, position-independent so they can go into shared libraries).
 # Module targets link nowave_compile_options PRIVATE (MSVC /MP, so CL_MPCount takes effect) and
 # nowave_warnings (/W4 or -Wall -Wextra, see the top level).
+# Direction (phase 2): material <- scene <- generator, scene <- sim <- engine; sim and engine do
+# not depend on the generator.
+add_subdirectory(src/material)
 add_subdirectory(src/scene)
+add_subdirectory(src/generator)
 add_subdirectory(src/sim)
 add_subdirectory(src/engine)
 add_subdirectory(src/convolution)
 add_subdirectory(src/synthesis)
 
-# Aggregate complete since phase-1 P09: scene, sim, engine and synthesis link themselves in;
+# Aggregate: material, scene, generator, sim, engine and synthesis link themselves in;
 # the convolution has no aggregate line of its own (P03), so it is added here.
 target_link_libraries(nowave_core INTERFACE nowave_convolution)

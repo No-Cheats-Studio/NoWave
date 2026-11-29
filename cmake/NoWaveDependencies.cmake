@@ -1,6 +1,7 @@
 # cmake/NoWaveDependencies.cmake
 # All third-party dependencies of NoWave, declared in one place.
-#   - always:                Vulkan SDK (headers, glslc), tinyobjloader, glm, ufbx, PFFFT, volk
+#   - always:                Vulkan SDK (headers, glslc), tinyobjloader, glm, ufbx, PFFFT, volk,
+#                            nlohmann/json
 #   - NOWAVE_BUILD_PLUGIN:   JUCE
 #   - NOWAVE_BUILD_TESTS:    Catch2 (v3)
 # New dependencies are pinned by commit SHA (archive URL + URL_HASH). If a dependency ends up in a
@@ -65,6 +66,17 @@ FetchContent_Declare(
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
+# nlohmann/json v3.12.0 (MIT; json.hpp also carries Apache-2.0 code from Abseil, hence two licence
+# texts): material, scene and catalogue JSON. Private to nowave_material and nowave_generator, never
+# in a public header; linked as $<BUILD_INTERFACE:...> so an installed package need not export it.
+FetchContent_Declare(
+    nlohmann_json
+    URL https://github.com/nlohmann/json/archive/55f93686c01528224f448c19128836e7df245f72.tar.gz
+    URL_HASH SHA256=67f4cdd9ca930c9c1e130af4a437c7fc98fab77a2846fc2d2a14b4943831f8ef
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SYSTEM
+)
+
 set(PFFFT_USE_TYPE_DOUBLE OFF CACHE BOOL "" FORCE)
 set(PFFFT_USE_FFTPACK OFF CACHE BOOL "" FORCE)
 set(PFFFT_USE_BENCH_FFTW OFF CACHE BOOL "" FORCE)
@@ -77,8 +89,13 @@ set(PFFFT_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(PFFFT_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(INSTALL_PFFFT OFF CACHE BOOL "" FORCE)
 set(VOLK_INSTALL OFF CACHE BOOL "" FORCE)
+set(JSON_ImplicitConversions OFF CACHE BOOL "" FORCE)
+set(JSON_GlobalUDLs OFF CACHE BOOL "" FORCE)
+set(JSON_Install OFF CACHE BOOL "" FORCE)
+set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+set(JSON_MultipleHeaders OFF CACHE BOOL "" FORCE)
 
-FetchContent_MakeAvailable(tinyobjloader glm ufbx pffft volk)
+FetchContent_MakeAvailable(tinyobjloader glm ufbx pffft volk nlohmann_json)
 
 # PFFFT and volk are only built once a NoWave target links them (convolution, sim).
 set_property(DIRECTORY "${pffft_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)

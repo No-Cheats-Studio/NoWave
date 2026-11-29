@@ -1,6 +1,6 @@
-#include <nowave/scene/RoomPresets.h>
+#include <nowave/generator/RoomPresets.h>
 
-#include <nowave/scene/MaterialLibrary.h>
+#include "scene/LegacyMaterials.h"
 
 #include <array>
 #include <functional>
@@ -24,7 +24,7 @@ enum MaterialSlot : uint32_t
     CeilingTile
 };
 
-// Slot order must match MaterialLibrary::builtIn().
+// Slot order must match legacy::builtIn().
 
 void addQuadInward(RoomMesh& mesh,
                    const glm::vec3& p0,
@@ -96,7 +96,7 @@ std::shared_ptr<RoomMesh> buildBoxRoom(const std::string& name,
 {
     auto mesh = std::make_shared<RoomMesh>();
     mesh->name = name;
-    mesh->materials = MaterialLibrary::builtIn();
+    mesh->materials = legacy::builtIn();
 
     const float hx = width * 0.5f;
     const float hz = depth * 0.5f;
@@ -283,5 +283,12 @@ std::shared_ptr<RoomMesh> RoomPresets::createMesh(RoomPresetId id)
     return buildBoxRoom("Treated Studio", 6.0f, 3.0f, 5.5f,
                         woodFloor, checkerCeiling,
                         [](int, int, int) { return static_cast<uint32_t>(MineralWool); });
+}
+
+Result<SceneDocument> RoomPresets::sceneDocument(RoomPresetId)
+{
+    // Stub until P2-07 embeds core/resources/scenes/<key>.json and builds the presets from it.
+    return Result<SceneDocument>::failure(Diagnostic::error(
+        "not_implemented", "", "RoomPresets::sceneDocument is not implemented yet"));
 }
 } // namespace nowave

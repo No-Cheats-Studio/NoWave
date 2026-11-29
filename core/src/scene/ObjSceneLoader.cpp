@@ -1,6 +1,6 @@
 #include "scene/ObjSceneLoader.h"
 
-#include <nowave/scene/MaterialLibrary.h>
+#include "scene/LegacyMaterials.h"
 
 #include <glm/geometric.hpp>
 #include <tiny_obj_loader.h>
@@ -47,7 +47,7 @@ SceneLoadResult ObjSceneLoader::loadFromFile(const std::filesystem::path& filePa
         for (const auto& mat : objMaterials)
         {
             AcousticMaterial material { mat.name.empty() ? "Material" : mat.name };
-            MaterialLibrary::matchByName(mat.name, material);
+            legacy::matchByName(mat.name, material);
             mesh->materials.push_back(std::move(material));
         }
         // Fallback slot at the end for faces without an assigned material (-1).

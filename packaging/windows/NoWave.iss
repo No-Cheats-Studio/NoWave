@@ -37,6 +37,9 @@ Source: "{#BundledLicenseDir}\PFFFT-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LI
 Source: "{#BundledLicenseDir}\volk-LICENSE.md"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "volk-LICENSE.md"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\glm-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "glm-LICENSE.txt"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\tinyobjloader-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "tinyobjloader-LICENSE.txt"; Flags: ignoreversion
+Source: "{#BundledLicenseDir}\nlohmann_json-LICENSE.MIT"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "nlohmann_json-LICENSE.MIT"; Flags: ignoreversion
+Source: "{#BundledLicenseDir}\nlohmann_json-Apache-2.0.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "nlohmann_json-Apache-2.0.txt"; Flags: ignoreversion
+Source: "{#BundledLicenseDir}\pyroomacoustics-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "pyroomacoustics-LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\NoWave"; Filename: "{app}\NoWave.exe"

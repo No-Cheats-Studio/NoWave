@@ -1,17 +1,17 @@
-﻿#include <nowave/scene/MaterialLibrary.h>
+﻿#include "scene/LegacyMaterials.h"
 
 #include <algorithm>
 #include <cctype>
 #include <string>
 #include <vector>
 
-namespace nowave
+namespace nowave::legacy
 {
 namespace
 {
 struct KeywordGroup
 {
-    size_t materialIndex; // index into MaterialLibrary::builtIn()
+    size_t materialIndex; // index into builtIn()
     std::vector<const char*> words;
 };
 
@@ -42,7 +42,7 @@ std::string lowercase(std::string_view text)
 }
 } // namespace
 
-std::vector<AcousticMaterial> MaterialLibrary::builtIn()
+std::vector<AcousticMaterial> builtIn()
 {
     // Three-band literature values (low, mid, high) expanded to six bands by rule A2
     // (bandAbsorptionFromLowMidHigh); phase 2 replaces them with six-band values.
@@ -66,7 +66,7 @@ std::vector<AcousticMaterial> MaterialLibrary::builtIn()
     };
 }
 
-bool MaterialLibrary::matchByName(std::string_view name, AcousticMaterial& material)
+bool matchByName(std::string_view name, AcousticMaterial& material)
 {
     const std::string lower = lowercase(name);
     const auto library = builtIn();
@@ -87,4 +87,4 @@ bool MaterialLibrary::matchByName(std::string_view name, AcousticMaterial& mater
     }
     return false;
 }
-} // namespace nowave
+} // namespace nowave::legacy

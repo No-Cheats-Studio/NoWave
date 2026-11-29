@@ -79,6 +79,9 @@ jobs:
           $volkLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\volk-LICENSE.md"
           $glmLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\glm-LICENSE.txt"
           $tinyobjLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\tinyobjloader-LICENSE.txt"
+          $nlohmannMitLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\nlohmann_json-LICENSE.MIT"
+          $nlohmannApacheLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\nlohmann_json-Apache-2.0.txt"
+          $pyroomacousticsLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\pyroomacoustics-LICENSE.txt"
           $archive = Join-Path $env:GITHUB_WORKSPACE "NoWave-$safeTag-Windows.zip"
 
           if (!(Test-Path $standalone)) {
@@ -102,6 +105,15 @@ jobs:
           if (!(Test-Path $tinyobjLicense)) {
             throw "tinyobjloader license was not found: $tinyobjLicense"
           }
+          if (!(Test-Path $nlohmannMitLicense)) {
+            throw "nlohmann/json MIT license was not found: $nlohmannMitLicense"
+          }
+          if (!(Test-Path $nlohmannApacheLicense)) {
+            throw "nlohmann/json Apache-2.0 license was not found: $nlohmannApacheLicense"
+          }
+          if (!(Test-Path $pyroomacousticsLicense)) {
+            throw "pyroomacoustics license was not found: $pyroomacousticsLicense"
+          }
 
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item $standalone -Destination $stage
@@ -113,6 +125,9 @@ jobs:
           Copy-Item $volkLicense -Destination (Join-Path $licenseDirectory "volk-LICENSE.md")
           Copy-Item $glmLicense -Destination (Join-Path $licenseDirectory "glm-LICENSE.txt")
           Copy-Item $tinyobjLicense -Destination (Join-Path $licenseDirectory "tinyobjloader-LICENSE.txt")
+          Copy-Item $nlohmannMitLicense -Destination (Join-Path $licenseDirectory "nlohmann_json-LICENSE.MIT")
+          Copy-Item $nlohmannApacheLicense -Destination (Join-Path $licenseDirectory "nlohmann_json-Apache-2.0.txt")
+          Copy-Item $pyroomacousticsLicense -Destination (Join-Path $licenseDirectory "pyroomacoustics-LICENSE.txt")
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive -Force
 
       - name: Build Windows installer
@@ -183,6 +198,9 @@ jobs:
           volk_license="$GITHUB_WORKSPACE/packaging/licenses/volk-LICENSE.md"
           glm_license="$GITHUB_WORKSPACE/packaging/licenses/glm-LICENSE.txt"
           tinyobj_license="$GITHUB_WORKSPACE/packaging/licenses/tinyobjloader-LICENSE.txt"
+          nlohmann_mit_license="$GITHUB_WORKSPACE/packaging/licenses/nlohmann_json-LICENSE.MIT"
+          nlohmann_apache_license="$GITHUB_WORKSPACE/packaging/licenses/nlohmann_json-Apache-2.0.txt"
+          pyroomacoustics_license="$GITHUB_WORKSPACE/packaging/licenses/pyroomacoustics-LICENSE.txt"
           archive="$GITHUB_WORKSPACE/NoWave-$safe_tag-Linux.tar.gz"
 
           test -x "$standalone" || { echo "Standalone executable was not produced: $standalone"; exit 1; }
@@ -192,6 +210,9 @@ jobs:
           test -f "$volk_license" || { echo "volk license was not found: $volk_license"; exit 1; }
           test -f "$glm_license" || { echo "glm license was not found: $glm_license"; exit 1; }
           test -f "$tinyobj_license" || { echo "tinyobjloader license was not found: $tinyobj_license"; exit 1; }
+          test -f "$nlohmann_mit_license" || { echo "nlohmann/json MIT license was not found: $nlohmann_mit_license"; exit 1; }
+          test -f "$nlohmann_apache_license" || { echo "nlohmann/json Apache-2.0 license was not found: $nlohmann_apache_license"; exit 1; }
+          test -f "$pyroomacoustics_license" || { echo "pyroomacoustics license was not found: $pyroomacoustics_license"; exit 1; }
 
           mkdir -p "$stage"
           cp "$standalone" "$stage/"
@@ -202,6 +223,9 @@ jobs:
           cp "$volk_license" "$stage/THIRD_PARTY_LICENSES/volk-LICENSE.md"
           cp "$glm_license" "$stage/THIRD_PARTY_LICENSES/glm-LICENSE.txt"
           cp "$tinyobj_license" "$stage/THIRD_PARTY_LICENSES/tinyobjloader-LICENSE.txt"
+          cp "$nlohmann_mit_license" "$stage/THIRD_PARTY_LICENSES/nlohmann_json-LICENSE.MIT"
+          cp "$nlohmann_apache_license" "$stage/THIRD_PARTY_LICENSES/nlohmann_json-Apache-2.0.txt"
+          cp "$pyroomacoustics_license" "$stage/THIRD_PARTY_LICENSES/pyroomacoustics-LICENSE.txt"
           tar -czf "$archive" -C "$stage" .
 
       - name: Build Linux installer
@@ -220,6 +244,9 @@ jobs:
           volk_license="$GITHUB_WORKSPACE/packaging/licenses/volk-LICENSE.md"
           glm_license="$GITHUB_WORKSPACE/packaging/licenses/glm-LICENSE.txt"
           tinyobj_license="$GITHUB_WORKSPACE/packaging/licenses/tinyobjloader-LICENSE.txt"
+          nlohmann_mit_license="$GITHUB_WORKSPACE/packaging/licenses/nlohmann_json-LICENSE.MIT"
+          nlohmann_apache_license="$GITHUB_WORKSPACE/packaging/licenses/nlohmann_json-Apache-2.0.txt"
+          pyroomacoustics_license="$GITHUB_WORKSPACE/packaging/licenses/pyroomacoustics-LICENSE.txt"
 
           test -x "$standalone" || { echo "Standalone executable was not produced: $standalone"; exit 1; }
           test -d "$vst3" || { echo "VST3 bundle was not produced: $vst3"; exit 1; }
@@ -228,6 +255,9 @@ jobs:
           test -f "$volk_license" || { echo "volk license was not found: $volk_license"; exit 1; }
           test -f "$glm_license" || { echo "glm license was not found: $glm_license"; exit 1; }
           test -f "$tinyobj_license" || { echo "tinyobjloader license was not found: $tinyobj_license"; exit 1; }
+          test -f "$nlohmann_mit_license" || { echo "nlohmann/json MIT license was not found: $nlohmann_mit_license"; exit 1; }
+          test -f "$nlohmann_apache_license" || { echo "nlohmann/json Apache-2.0 license was not found: $nlohmann_apache_license"; exit 1; }
+          test -f "$pyroomacoustics_license" || { echo "pyroomacoustics license was not found: $pyroomacoustics_license"; exit 1; }
 
           mkdir -p "$package_root/DEBIAN" \
             "$package_root/usr/bin" \
@@ -243,6 +273,9 @@ jobs:
           cp "$volk_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/volk-LICENSE.md"
           cp "$glm_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/glm-LICENSE.txt"
           cp "$tinyobj_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/tinyobjloader-LICENSE.txt"
+          cp "$nlohmann_mit_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/nlohmann_json-LICENSE.MIT"
+          cp "$nlohmann_apache_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/nlohmann_json-Apache-2.0.txt"
+          cp "$pyroomacoustics_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/pyroomacoustics-LICENSE.txt"
           chmod 755 "$package_root/usr/bin/NoWave"
           dpkg-deb --build --root-owner-group "$package_root" "$installer"
           dpkg-deb --info "$installer"
