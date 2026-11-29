@@ -1,6 +1,7 @@
 #include "PluginEditor.h"
 #include "ui/Palette.h"
 
+#include <nowave/juce/DeviceMenu.h>
 #include <nowave/scene/RoomPresets.h>
 #include <nowave/scene/SceneFileLoader.h>
 
@@ -15,8 +16,10 @@ NoWaveAudioProcessorEditor::NoWaveAudioProcessorEditor(NoWaveAudioProcessor& pro
           [this]() { return audioProcessor.getRayPathsSnapshot(); },
           [this]() { showStartScreen(); }),
       bottomControlBar(processor.getAPVTS(), [this] { resized(); },
-                       processor.getPreferredGpu(),
-                       [this](const juce::String& gpu) { audioProcessor.setPreferredGpu(gpu); })
+                       nowave::juce_adapter::makeDeviceMenu(nowave::Engine::listDevices()),
+                       processor.getDevice(),
+                       [this](const nowave::DeviceId& device) { audioProcessor.setDevice(device); },
+                       [this] { return audioProcessor.getEngineStatus(); })
 {
     addAndMakeVisible(startScreen);
     addChildComponent(viewport3D);

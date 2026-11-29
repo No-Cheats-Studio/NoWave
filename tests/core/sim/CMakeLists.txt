@@ -24,7 +24,7 @@ nowave_add_test(nowave_tests_sim
 # The engine without Vulkan (P06): the hidden Catch2 test [.no-vulkan] runs once with the test
 # hook (no loader at all) and once with the real loader but all drivers disabled. It fails if
 # started without one of the variables.
-set(_nowave_no_vulkan_test "Without Vulkan only the CPU is listed and the worker computes on it")
+set(_nowave_no_vulkan_test "Without Vulkan only the CPU is listed and the engine computes on it")
 add_test(NAME "sim/devices: ${_nowave_no_vulkan_test} (NOWAVE_FORCE_NO_VULKAN=1)"
          COMMAND nowave_tests_sim "${_nowave_no_vulkan_test}")
 set_tests_properties("sim/devices: ${_nowave_no_vulkan_test} (NOWAVE_FORCE_NO_VULKAN=1)"

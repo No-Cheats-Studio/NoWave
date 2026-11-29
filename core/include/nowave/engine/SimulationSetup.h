@@ -1,6 +1,6 @@
 // Input of one simulation besides the room and the sample rate: emitter types, placements and
 // ray settings. Plain data, produced by the host (the plugin builds it from its parameters) and
-// read by RaytracingWorker on its thread through the setup provider.
+// turned into Engine emitters (makeEmitterLayout) and simulation settings.
 #pragma once
 
 #include <nowave/sim/EmitterLayout.h>

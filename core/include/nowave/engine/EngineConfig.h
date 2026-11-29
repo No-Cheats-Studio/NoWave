@@ -49,7 +49,9 @@ struct EngineStatus
 {
     SimulationStatus status = SimulationStatus::Idle;
     std::optional<DeviceInfo> activeDevice; // device of the last pass; nullopt before the first
-    bool fallbackActive = false;            // the CPU runs although another device was wanted
+    bool fallbackActive = false;            // the CPU replaces a GPU that was asked for, or that
+                                            // "auto" found, but could not be used ("auto" without
+                                            // a hardware GPU is no fallback)
     bool irTruncated = false;               // the current IR was shortened (length cap or budget)
     std::uint64_t traces = 0;               // completed raytraces since construction
     std::uint64_t syntheses = 0;            // completed IR syntheses since construction

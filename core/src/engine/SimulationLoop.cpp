@@ -22,7 +22,7 @@ namespace nowave::engine
 {
 namespace
 {
-// Change thresholds and debounce, as in RaytracingWorker (phase-1 P09 step 1).
+// Change thresholds and debounce, as in the raytracing worker of NoWave 0.1 (phase-1 P09 step 1).
 constexpr float kPositionChangeDeltaM = 0.01f;   // 1 cm per axis
 constexpr float kRotationChangeDeltaDeg = 1.0f;  // angle between the old and the new direction
 constexpr auto kDebounce = std::chrono::milliseconds(40);
@@ -753,14 +753,27 @@ void SimulationLoop::notifyIr(const std::shared_ptr<const ImpulseResponseSet>& i
 }
 
 // passMutex held: (re)creates the backend for the wanted device. A GPU that is missing or cannot
-// be initialised is replaced by the CPU raytracer (from RaytracingWorker::selectBackend).
+// be initialised is replaced by the CPU raytracer.
+//
+// Fallback (decision of 29.11.2026, option B, ENTSCHEIDUNGEN.md P11): "auto" on a machine without a
+// hardware GPU computes on the CPU by design, which is not a fallback. Only a GPU that was asked
+// for, or that "auto" found but could not use, makes the CPU a fallback.
 void SimulationLoop::selectBackend(const DeviceId& wanted)
 {
     backend.reset();
     std::string error;
-    if (!wanted.isCpu())
+    bool cpuByChoice = wanted.isCpu();
+    DeviceId target = wanted;
+    if (wanted.isAutomatic())
     {
-        backend = createRaytraceBackend(wanted, config.cpuThreads, error);
+        const auto chosen = resolveDevice(wanted, nowave::listDevices());
+        cpuByChoice = !chosen.has_value() || chosen->kind == DeviceKind::Cpu;
+        if (!cpuByChoice)
+            target = chosen->id;
+    }
+    if (!cpuByChoice)
+    {
+        backend = createRaytraceBackend(target, config.cpuThreads, error);
         // A stored GPU that is missing (project from another machine) uses the automatic choice.
         if (backend == nullptr && wanted.isGpu())
         {
@@ -780,7 +793,7 @@ void SimulationLoop::selectBackend(const DeviceId& wanted)
     auto* cpu = dynamic_cast<CpuRaytracer*>(backend.get());
     if (cpu != nullptr)
         cpu->setCancelFlag(&cancel);
-    const bool fallback = cpu != nullptr && !wanted.isCpu();
+    const bool fallback = cpu != nullptr && !cpuByChoice;
     {
         const std::lock_guard<std::mutex> lock(resultMutex);
         engineStatus.fallbackActive = fallback;

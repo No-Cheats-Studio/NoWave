@@ -3,7 +3,8 @@
 #include "audio/ReverbEngine.h"
 #include "parameters/ParameterLayout.h"
 
-#include <nowave/engine/RaytracingWorker.h>
+#include <nowave/juce/EngineAudioBridge.h>
+#include <nowave/juce/ParameterBridge.h>
 #include <nowave/scene/RoomMesh.h>
 
 #include <atomic>
@@ -16,7 +17,7 @@ class NoWaveAudioProcessor final : public juce::AudioProcessor
 {
 public:
     NoWaveAudioProcessor();
-    ~NoWaveAudioProcessor() override = default;
+    ~NoWaveAudioProcessor() override;
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
@@ -48,7 +49,12 @@ public:
     juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
     const nowave::ParameterPointers& getParameterPointers() const noexcept { return params; }
 
-    nowave::IRUpdateQueue& getIRQueue() noexcept { return reverbEngine.getIRQueue(); }
+    /** The NoWave engine behind the JUCE adapter (status, IRs, devices). Not for the audio thread. */
+    nowave::Engine& getEngine() noexcept { return bridge.engine(); }
+    const nowave::Engine& getEngine() const noexcept { return bridge.engine(); }
+    /** Sources and receivers of the IR handed to the convolver last (for tests and the UI). */
+    const nowave::juce_adapter::EngineAudioBridge& getAudioBridge() const noexcept { return bridge; }
+
     std::shared_ptr<const std::vector<nowave::RaySegment>> getRayPathsSnapshot() const;
 
     /**
@@ -57,14 +63,13 @@ public:
      */
     void setDevice(const nowave::DeviceId& device);
     nowave::DeviceId getDevice() const;
-    /** String form of setDevice/getDevice for the editor: an id string, a legacy name or "". */
-    void setPreferredGpu(const juce::String& deviceId);
-    juce::String getPreferredGpu() const;
-    /** Device the worker currently traces on; empty while none is active. */
+    /** Snapshot of the simulation: status, active device, CPU fallback, shortened IR. */
+    nowave::EngineStatus getEngineStatus() const;
+    /** Device of the last simulation pass; empty before the first. */
     juce::String getActiveDeviceName() const;
-    /** True while the CPU replaces a GPU that is missing or failed (wanted device is not "cpu"). */
-    bool isDeviceFallbackActive() const noexcept;
-    nowave::SimulationStatus getSimulationStatus() const noexcept;
+    /** True while the CPU replaces a GPU that was asked for but is missing or failed. */
+    bool isDeviceFallbackActive() const;
+    nowave::SimulationStatus getSimulationStatus() const;
 
     void setRoomMesh(std::shared_ptr<const nowave::RoomMesh> mesh,
                      const juce::String& sourceType,
@@ -72,20 +77,23 @@ public:
     std::shared_ptr<const nowave::RoomMesh> getRoomMesh() const;
 
 private:
-    bool publishImpulseResponse(const nowave::ImpulseResponseSet& impulseResponses);
     void restoreRoomFromState();
     void saveCurrentRoomAudioSettings();
     void restoreRoomAudioSettings(const juce::String& sourceType,
                                   const juce::String& identifier);
 
+    void applyRoomMesh(std::shared_ptr<const nowave::RoomMesh> mesh);
+
     juce::AudioProcessorValueTreeState apvts;
     nowave::ParameterPointers params;
 
-    nowave::ReverbEngine reverbEngine;
+    // Owns the engine; destroyed after the parameter bridge and the reverb engine that use it.
+    nowave::juce_adapter::EngineAudioBridge bridge;
+    std::unique_ptr<nowave::juce_adapter::ParameterBridge> parameterBridge;
+    nowave::ReverbEngine reverbEngine { bridge };
 
     mutable std::mutex roomMeshMutex;
     std::shared_ptr<const nowave::RoomMesh> activeRoomMesh;
-    std::unique_ptr<nowave::RaytracingWorker> raytracingWorker;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NoWaveAudioProcessor)
 };

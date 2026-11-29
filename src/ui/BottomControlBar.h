@@ -2,7 +2,8 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
-#include <nowave/sim/Devices.h>
+#include <nowave/engine/EngineConfig.h>
+#include <nowave/juce/DeviceMenu.h>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -14,13 +15,16 @@ class BottomControlBar final : public juce::Component,
 {
 public:
     /**
-     * initialGpu: stored device id ("auto", "cpu", "gpu:<uuid>") or a legacy device name.
-     * onGpuSelected receives the id string of the chosen device.
+     * deviceMenu: entries of the device dropdown (juce_adapter::makeDeviceMenu), initialDevice the
+     * stored choice, onDeviceSelected receives a new choice. statusProvider returns the engine
+     * status shown in the status line (polled on the message thread).
      */
     explicit BottomControlBar(juce::AudioProcessorValueTreeState& apvts,
                               std::function<void()> onLayoutChanged,
-                              juce::String initialGpu,
-                              std::function<void(const juce::String&)> onGpuSelected);
+                              std::vector<juce_adapter::DeviceMenuEntry> deviceMenu,
+                              const DeviceId& initialDevice,
+                              std::function<void(const DeviceId&)> onDeviceSelected,
+                              std::function<EngineStatus()> statusProvider);
     ~BottomControlBar() override { stopTimer(); }
 
     void paint(juce::Graphics& g) override;
@@ -73,7 +77,7 @@ private:
 
     void layoutObjectPanel(ObjectPanel& panel, juce::Rectangle<int> bounds);
     void timerCallback() override;
-    void updateDeviceStatus();
+    void updateStatusLine();
     void updateInputMenuAvailability();
     void updatePaPanelsAvailability();
 
@@ -135,10 +139,12 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> soundViewArrivalAtt;
     juce::Label gpuLabel;
     juce::ComboBox gpuBox;
-    std::vector<DeviceId> deviceIds; // per gpuBox item, index = item id - 1 ("Automatic" first)
-    std::function<void(const juce::String&)> onGpuSelected;
-    juce::AudioProcessor& processor;
-    juce::String shownDeviceStatus;
+    std::vector<juce_adapter::DeviceMenuEntry> deviceMenu; // per gpuBox item, index = item id - 1
+    std::function<void(const DeviceId&)> onDeviceSelected;
+    // Status line (P11): state, device, CPU fallback, shortened IR; in the RAYTRACING caption row.
+    juce::Label statusLabel;
+    std::function<EngineStatus()> statusProvider;
+    juce::String shownStatus;
     juce::Slider rayDensitySlider, rayBouncesSlider;
     juce::Label rayDensityLabel, rayBouncesLabel;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> outputTypeAtt;

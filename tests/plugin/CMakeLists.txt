@@ -4,11 +4,19 @@
 
 nowave_add_test(nowave_tests_plugin
     CUSTOM_MAIN
+    ALLOC_COUNTER
     SOURCES
         main.cpp
+        MallocCounter.cpp
+        MallocCounter.h
+        PluginAdapterTest.cpp
         PluginDeviceTest.cpp
+        PluginEngineTest.cpp
+        PluginLevelTest.cpp
+        PluginRealtimeTest.cpp
         PluginRoomTest.cpp
         PluginSmokeTest.cpp
+        PluginTestSupport.h
     LIBS
         NoWave
 )

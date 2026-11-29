@@ -1,10 +1,10 @@
-// The plugin with a room, end to end: the raytracing worker (core) traces on the CPU (plugin tests
-// force "cpu" from P06 on) or on the GPU, hands the IR to the plugin's IR sink (IRUpdateQueue) and
-// the audio path convolves with it. The GPU variant skips without a GPU.
+// The plugin with a room, end to end: the engine (core, through NoWave::juce from P11) traces on
+// the CPU (plugin tests force "cpu" from P06 on) or on the GPU, hands the IR to its zero-latency
+// convolver and the audio path convolves with it. The GPU variant skips without a GPU.
 
 #include "PluginProcessor.h"
 
-#include <nowave/engine/RaytracingWorker.h>
+#include <nowave/engine/Engine.h>
 #include <nowave/scene/RoomPresets.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -57,7 +57,7 @@ static void checkRoomConvolution(const nowave::DeviceId& device)
     processor.setRateAndBufferSizeDetails(kSampleRate, kBlockSize);
     processor.prepareToPlay(kSampleRate, kBlockSize);
 
-    // Ready: the worker traced the room and its IR sink accepted the IR.
+    // Ready: the engine traced the room and handed the IR to the convolver.
     const auto deadline = std::chrono::steady_clock::now() + 30s;
     while (processor.getSimulationStatus() != nowave::SimulationStatus::Ready &&
            processor.getSimulationStatus() != nowave::SimulationStatus::Failed &&
@@ -67,8 +67,8 @@ static void checkRoomConvolution(const nowave::DeviceId& device)
     REQUIRE(processor.getSimulationStatus() == nowave::SimulationStatus::Ready);
     CHECK_FALSE(processor.isDeviceFallbackActive());
 
-    // The audio thread takes the IR over on the next block; JUCE loads the convolution kernels on
-    // a background thread and then crossfades. Feed silence until the reverb tail appears.
+    // The audio thread takes the kernels over on the next block and crossfades within 25 ms.
+    // Feed silence until the reverb tail appears.
     juce::AudioBuffer<float> silence(2, kBlockSize);
     juce::MidiBuffer midi;
     double ratio = 0.0;
@@ -96,7 +96,7 @@ TEST_CASE("Plugin with a room preset convolves with the CPU impulse response", "
 
 TEST_CASE("Plugin with a room preset convolves with the GPU impulse response", "[plugin][gpu]")
 {
-    const auto devices = nowave::RaytracingWorker::listDevices();
+    const auto devices = nowave::Engine::listDevices();
     if (devices.empty() || !devices.front().id.isGpu())
         SKIP("no Vulkan GPU available");
     checkRoomConvolution(devices.front().id);

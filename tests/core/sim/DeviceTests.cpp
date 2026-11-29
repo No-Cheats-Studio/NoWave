@@ -1,21 +1,26 @@
 // Device list and device ids (phase-1 P06): "auto", "cpu", "gpu:<uuid>", the order of the list,
 // the mapping of legacy device names, and the engine without Vulkan (hidden test, run by its own
-// ctest entries with NOWAVE_FORCE_NO_VULKAN=1 and VK_LOADER_DRIVERS_DISABLE=*).
+// ctest entries with NOWAVE_FORCE_NO_VULKAN=1 and VK_LOADER_DRIVERS_DISABLE=*). From P11 on the
+// tests drive nowave::Engine (the raytracing worker is gone).
 
 #include "SimTestScenes.h"
 
-#include <nowave/engine/RaytracingWorker.h>
+#include <nowave/engine/Engine.h>
+#include <nowave/engine/SimulationSetup.h>
 #include <nowave/sim/Devices.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -106,7 +111,7 @@ TEST_CASE("A stored setting maps to a DeviceId; legacy names map by name", "[sim
     CHECK(deviceIdFromSetting("auto", devices) == DeviceId::automatic());
     CHECK(deviceIdFromSetting("cpu", devices) == DeviceId::cpu());
     CHECK(deviceIdFromSetting("gpu:" + kUuidB, devices) == *DeviceId::gpu(kUuidB));
-    // An id of a missing GPU stays as stored (the worker then falls back).
+    // An id of a missing GPU stays as stored (the engine then falls back).
     CHECK(deviceIdFromSetting("gpu:" + kUuidB, {}) == *DeviceId::gpu(kUuidB));
     // State saved before P06 holds the device name.
     CHECK(deviceIdFromSetting("Integrated GPU", devices) == *DeviceId::gpu(kUuidB));
@@ -139,123 +144,136 @@ TEST_CASE("listDevices lists the GPUs best first and the CPU last", "[sim][devic
     }
 }
 
+namespace
+{
+std::shared_ptr<const RoomMesh> deviceTestRoom()
+{
+    return std::make_shared<const RoomMesh>(makeShoeboxMesh({ 6.0f, 4.0f, 5.0f }, uniformMaterial(0.3f, 0.3f)));
+}
+
+void setDeviceTestEmitters(Engine& engine)
+{
+    SimulationSetup setup;
+    setup.source.position = { 1.5f, 1.2f, 1.0f };
+    setup.receiver.position = { 4.2f, 1.5f, 3.6f };
+    const EmitterLayout layout = makeEmitterLayout(setup);
+    REQUIRE(engine.setEmitters(layout.sources, layout.receivers));
+}
+} // namespace
+
 // Run by the ctest entries "sim/devices: without Vulkan ..." (environment set there). Fails if
 // started without one of the two variables, so the entries cannot pass by accident.
-TEST_CASE("Without Vulkan only the CPU is listed and the worker computes on it", "[.no-vulkan]")
+// Fallback rule (decision option B, P11): "auto" without a hardware GPU computes on the CPU by
+// design (no fallback); a GPU that was asked for but is missing makes the CPU a fallback.
+TEST_CASE("Without Vulkan only the CPU is listed and the engine computes on it", "[.no-vulkan]")
 {
-    using namespace std::chrono_literals;
     const bool forced = environmentSet("NOWAVE_FORCE_NO_VULKAN");
     const bool driversDisabled = environmentSet("VK_LOADER_DRIVERS_DISABLE");
     INFO("NOWAVE_FORCE_NO_VULKAN=" << forced << ", VK_LOADER_DRIVERS_DISABLE=" << driversDisabled);
     REQUIRE((forced || driversDisabled));
 
-    const auto devices = RaytracingWorker::listDevices();
+    const auto devices = Engine::listDevices();
     REQUIRE(devices.size() == 1);
     CHECK(devices.front() == cpuDeviceInfo());
 
-    const auto mesh = std::make_shared<const RoomMesh>(
-        makeShoeboxMesh({ 6.0f, 4.0f, 5.0f }, uniformMaterial(0.3f, 0.3f)));
-    SimulationSetup setup;
-    setup.source.position = { 1.5f, 1.2f, 1.0f };
-    setup.receiver.position = { 4.2f, 1.5f, 3.6f };
-    setup.rayCount = 1024;
-    setup.rayBounces = 8;
-
     std::mutex logMutex;
     std::vector<std::string> log;
-    std::atomic<int> irCount { 0 };
-    std::atomic<int> irPaths { 0 };
-    RaytracingWorker worker(
-        [&] { return setup; },
-        [&](const ImpulseResponseSet& irs)
-        {
-            irPaths = irs.empty() ? 0 : irs.numPaths();
-            ++irCount;
-            return true;
-        },
-        [&] { return mesh; },
-        [&](LogLevel, std::string_view message)
-        {
-            const std::lock_guard<std::mutex> lock(logMutex);
-            log.emplace_back(message);
-        });
-    worker.setCpuThreads(kTestCpuThreads);
-    worker.start(48000.0); // device "auto": no GPU, so the CPU takes over
+    EngineConfig config; // device "auto"
+    config.cpuThreads = kTestCpuThreads;
+    config.log = [&](LogLevel, std::string_view message)
+    {
+        const std::lock_guard<std::mutex> lock(logMutex);
+        log.emplace_back(message);
+    };
+    Engine engine(config);
+    engine.setScene(deviceTestRoom());
+    setDeviceTestEmitters(engine);
+    SimulationSettings settings;
+    settings.rays = 1024;
+    settings.bounces = 8;
+    engine.setSettings(settings);
 
-    const auto deadline = std::chrono::steady_clock::now() + 60s;
-    while (worker.getStatus() != SimulationStatus::Ready && worker.getStatus() != SimulationStatus::Failed
-           && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(10ms);
+    const SimulationResult automatic = engine.simulate();
     {
         const std::lock_guard<std::mutex> lock(logMutex);
         for (const auto& line : log)
             std::printf("log: %s\n", line.c_str());
     }
-    REQUIRE(worker.getStatus() == SimulationStatus::Ready);
-    const auto active = worker.getActiveDevice();
-    REQUIRE(active.has_value());
-    CHECK(active->kind == DeviceKind::Cpu);
-    CHECK(worker.isFallbackActive());
-    CHECK(irCount.load() >= 1);
-    CHECK(irPaths.load() >= 1);
-    worker.stop();
-    CHECK(worker.getStatus() == SimulationStatus::NoDevice);
+    INFO(automatic.error);
+    REQUIRE(automatic.status == SimulationStatus::Ready);
+    REQUIRE(automatic.impulseResponses != nullptr);
+    CHECK(automatic.impulseResponses->numPaths() >= 1);
+    EngineStatus status = engine.status();
+    REQUIRE(status.activeDevice.has_value());
+    CHECK(status.activeDevice->kind == DeviceKind::Cpu);
+    CHECK_FALSE(status.fallbackActive); // "auto" without a hardware GPU: the CPU by design
+
+    // A stored GPU that is missing here (project from another machine): the CPU is a fallback.
+    CHECK_FALSE(engine.setDevice(*DeviceId::gpu(kUuidA)));
+    REQUIRE(engine.simulate().status == SimulationStatus::Ready);
+    status = engine.status();
+    REQUIRE(status.activeDevice.has_value());
+    CHECK(status.activeDevice->kind == DeviceKind::Cpu);
+    CHECK(status.fallbackActive);
+
+    // The CPU chosen explicitly is no fallback either.
+    CHECK(engine.setDevice(DeviceId::cpu()));
+    REQUIRE(engine.simulate().status == SimulationStatus::Ready);
+    CHECK_FALSE(engine.status().fallbackActive);
 }
 
-// May trace on the GPU (automatic device), hence [gpu].
-TEST_CASE("Worker switches between CPU and automatic device at runtime", "[sim][gpu][devices]")
+// May trace on the GPU (automatic device), hence [gpu]. "auto" is never a fallback as long as the
+// device it stands for works: a hardware GPU if there is one, the CPU otherwise.
+TEST_CASE("Engine switches between CPU and automatic device at runtime", "[sim][gpu][devices]")
 {
-    using namespace std::chrono_literals;
-    const auto mesh = std::make_shared<const RoomMesh>(
-        makeShoeboxMesh({ 6.0f, 4.0f, 5.0f }, uniformMaterial(0.3f, 0.3f)));
-    SimulationSetup setup;
-    setup.source.position = { 1.5f, 1.2f, 1.0f };
-    setup.receiver.position = { 4.2f, 1.5f, 3.6f };
-    setup.rayCount = 512;
-    setup.rayBounces = 6;
+    EngineConfig config;
+    config.cpuThreads = 2;
+    config.device = DeviceId::cpu();
+    Engine engine(config);
+    engine.setScene(deviceTestRoom());
+    setDeviceTestEmitters(engine);
+    SimulationSettings settings;
+    settings.rays = 512;
+    settings.bounces = 6;
+    engine.setSettings(settings);
+    REQUIRE(engine.start());
 
-    std::atomic<int> irCount { 0 };
-    RaytracingWorker worker([&] { return setup; },
-                            [&](const ImpulseResponseSet&)
-                            {
-                                ++irCount;
-                                return true;
-                            },
-                            [&] { return mesh; });
-    worker.setCpuThreads(2);
-    worker.setDevice(DeviceId::cpu());
-    worker.start(48000.0);
-
-    auto waitReady = [&](int minimumIrs)
+    const auto waitReady = [&](std::uint64_t afterTraces)
     {
-        const auto deadline = std::chrono::steady_clock::now() + 60s;
-        while ((worker.getStatus() != SimulationStatus::Ready || irCount.load() < minimumIrs)
-               && worker.getStatus() != SimulationStatus::Failed
-               && std::chrono::steady_clock::now() < deadline)
-            std::this_thread::sleep_for(10ms);
-        return worker.getStatus() == SimulationStatus::Ready;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        for (;;)
+        {
+            const EngineStatus status = engine.status();
+            if (status.status == SimulationStatus::Ready && status.traces > afterTraces)
+                return true;
+            if (status.status == SimulationStatus::Failed || std::chrono::steady_clock::now() > deadline)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
     };
 
-    REQUIRE(waitReady(1));
-    REQUIRE(worker.getActiveDevice().has_value());
-    CHECK(worker.getActiveDevice()->kind == DeviceKind::Cpu);
-    CHECK_FALSE(worker.isFallbackActive()); // the CPU was chosen
+    REQUIRE(waitReady(0));
+    REQUIRE(engine.status().activeDevice.has_value());
+    CHECK(engine.status().activeDevice->kind == DeviceKind::Cpu);
+    CHECK_FALSE(engine.status().fallbackActive); // the CPU was chosen
 
+    const auto automatic = resolveDevice(DeviceId::automatic(), Engine::listDevices());
+    REQUIRE(automatic.has_value());
     // Switch several times while traces run; every switch recomputes on the new device.
     for (int round = 0; round < 3; ++round)
     {
-        const int before = irCount.load();
-        worker.setDevice(round % 2 == 0 ? DeviceId::automatic() : DeviceId::cpu());
-        REQUIRE(waitReady(before + 1));
-        const auto active = worker.getActiveDevice();
-        REQUIRE(active.has_value());
-        std::printf("round %d: active device %s, fallback %d\n", round, active->name.c_str(),
-                    worker.isFallbackActive() ? 1 : 0);
+        const std::uint64_t before = engine.status().traces;
+        engine.setDevice(round % 2 == 0 ? DeviceId::automatic() : DeviceId::cpu());
+        REQUIRE(waitReady(before));
+        const EngineStatus status = engine.status();
+        REQUIRE(status.activeDevice.has_value());
+        std::printf("round %d: active device %s, fallback %d\n", round, status.activeDevice->name.c_str(),
+                    status.fallbackActive ? 1 : 0);
         if (round % 2 == 0)
-            CHECK(worker.isFallbackActive() == (active->kind == DeviceKind::Cpu));
+            CHECK(status.activeDevice->id == automatic->id);
         else
-            CHECK(active->kind == DeviceKind::Cpu);
+            CHECK(status.activeDevice->kind == DeviceKind::Cpu);
+        CHECK_FALSE(status.fallbackActive);
     }
-    worker.stop();
-    CHECK_FALSE(worker.getActiveDevice().has_value());
+    CHECK(engine.stop());
 }

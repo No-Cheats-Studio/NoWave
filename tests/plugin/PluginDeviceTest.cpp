@@ -1,10 +1,12 @@
-// Device choice of the plugin (phase-1 P06): the list has the CPU, the device "cpu" computes,
-// the state stores the DeviceId and maps legacy device names, and without Vulkan drivers the
-// plugin falls back to the CPU (hidden test, own ctest entry with VK_LOADER_DRIVERS_DISABLE=*).
+// Device choice of the plugin (phase-1 P06, engine from P11): the list has the CPU, the device
+// "cpu" computes, the state stores the DeviceId and maps legacy device names, and without Vulkan
+// drivers the plugin computes on the CPU, which the automatic choice does not report as a
+// fallback (decision option B; hidden test, own ctest entry with VK_LOADER_DRIVERS_DISABLE=*).
 
 #include "PluginProcessor.h"
 
-#include <nowave/engine/RaytracingWorker.h>
+#include <nowave/engine/Engine.h>
+#include <nowave/juce/DeviceMenu.h>
 #include <nowave/scene/RoomPresets.h>
 #include <nowave/sim/Devices.h>
 
@@ -63,7 +65,7 @@ bool environmentSet(const char* name)
 
 TEST_CASE("Plugin device list contains the CPU as last entry", "[plugin][devices]")
 {
-    const auto devices = nowave::RaytracingWorker::listDevices();
+    const auto devices = nowave::Engine::listDevices();
     REQUIRE(!devices.empty());
     CHECK(devices.back().name == "CPU");
     CHECK(devices.back().id == nowave::DeviceId::cpu());
@@ -73,7 +75,7 @@ TEST_CASE("Plugin with device cpu computes the room on the CPU", "[plugin][devic
 {
     NoWaveAudioProcessor processor;
     processor.setDevice(nowave::DeviceId::cpu());
-    CHECK(processor.getPreferredGpu() == "cpu");
+    CHECK(processor.getDevice() == nowave::DeviceId::cpu());
     processor.setRoomMesh(nowave::RoomPresets::createMesh(nowave::RoomPresetId::Studio), "preset",
                           "studio");
     processor.setRateAndBufferSizeDetails(kSampleRate, kBlockSize);
@@ -110,7 +112,7 @@ TEST_CASE("Plugin state stores the DeviceId and maps legacy device names", "[plu
     }
     SECTION("legacy name of a GPU")
     {
-        const auto devices = nowave::RaytracingWorker::listDevices();
+        const auto devices = nowave::Engine::listDevices();
         if (devices.empty() || !devices.front().id.isGpu())
             SKIP("no Vulkan GPU listed");
         const auto state = stateWithDevice(juce::String::fromUTF8(devices.front().name.c_str()));
@@ -130,15 +132,6 @@ TEST_CASE("Plugin state stores the DeviceId and maps legacy device names", "[plu
             CHECK(storedDevice(restored) == "auto");
         }
     }
-    SECTION("editor string interface")
-    {
-        NoWaveAudioProcessor processor;
-        processor.setPreferredGpu("cpu");
-        CHECK(processor.getDevice() == nowave::DeviceId::cpu());
-        processor.setPreferredGpu({});
-        CHECK(processor.getDevice() == nowave::DeviceId::automatic());
-        CHECK(processor.getPreferredGpu() == "auto");
-    }
 }
 
 // Run by the ctest entry "plugin/devices: ... (VK_LOADER_DRIVERS_DISABLE=*)": the real Vulkan
@@ -147,7 +140,7 @@ TEST_CASE("Plugin without Vulkan drivers computes the room on the CPU", "[.no-vu
 {
     INFO("VK_LOADER_DRIVERS_DISABLE must be set (ctest entry)");
     REQUIRE((environmentSet("VK_LOADER_DRIVERS_DISABLE") || environmentSet("NOWAVE_FORCE_NO_VULKAN")));
-    const auto devices = nowave::RaytracingWorker::listDevices();
+    const auto devices = nowave::Engine::listDevices();
     REQUIRE(devices.size() == 1);
     CHECK(devices.front().id == nowave::DeviceId::cpu());
 
@@ -160,7 +153,9 @@ TEST_CASE("Plugin without Vulkan drivers computes the room on the CPU", "[.no-vu
 
     REQUIRE(waitForResult(processor) == nowave::SimulationStatus::Ready);
     CHECK(processor.getActiveDeviceName() == "CPU");
-    CHECK(processor.isDeviceFallbackActive());
+    // "auto" without a hardware GPU computes on the CPU by design: no fallback (option B).
+    CHECK_FALSE(processor.isDeviceFallbackActive());
+    CHECK(nowave::juce_adapter::describeStatus(processor.getEngineStatus()).text == "Ready | CPU");
 
     juce::AudioBuffer<float> buffer(2, kBlockSize);
     juce::MidiBuffer midi;

@@ -9,7 +9,6 @@
 
 #include <nowave/convolution/Convolver.h>
 #include <nowave/engine/Engine.h>
-#include <nowave/engine/RaytracingWorker.h>
 #include <nowave/nowave.hpp>
 #include <nowave/scene/RoomPresets.h>
 
@@ -716,52 +715,6 @@ TEST_CASE("prepare() with a new rate from a callback of simulate() synthesises a
     CHECK(engine.impulseResponses()->sampleRate == 96000.0);
     CHECK(engine.status().traces == 1);
     CHECK(engine.status().syntheses == 2);
-}
-
-// ----------------------------------------------------------- raytracing worker (review R1-W1)
-TEST_CASE("The raytracing worker survives an exception in a pass (std::bad_alloc from the IR sink)",
-          "[engine]")
-{
-    std::mutex setupMutex;
-    SimulationSetup setup;
-    setup.rayCount = 256;
-    setup.rayBounces = 6;
-    std::atomic<bool> throwing { true };
-    std::atomic<int> accepted { 0 };
-    LogSink log;
-    const auto mesh = studio();
-    RaytracingWorker worker(
-        [&]
-        {
-            const std::lock_guard<std::mutex> lock(setupMutex);
-            return setup;
-        },
-        [&](const ImpulseResponseSet& irs)
-        {
-            if (throwing.load())
-                throw std::bad_alloc();
-            if (!irs.empty())
-                ++accepted;
-            return true;
-        },
-        [&] { return mesh; }, log.callback());
-    worker.setDevice(DeviceId::cpu());
-    worker.setCpuThreads(kTestCpuThreads);
-    worker.start(48000.0);
-
-    REQUIRE(waitFor([&] { return worker.getStatus() == SimulationStatus::Failed; }, 30.0));
-    CHECK(log.contains("exception"));
-    CHECK(accepted == 0);
-
-    // The thread is still alive: the next change gives an IR again.
-    throwing = false;
-    {
-        const std::lock_guard<std::mutex> lock(setupMutex);
-        setup.source.position.x += 0.1f;
-    }
-    REQUIRE(waitFor([&] { return worker.getStatus() == SimulationStatus::Ready; }, 30.0));
-    CHECK(accepted >= 1);
-    worker.stop();
 }
 
 // ------------------------------------------------------------------------------------- GPU

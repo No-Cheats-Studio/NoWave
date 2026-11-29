@@ -1,9 +1,6 @@
 ﻿#include "ui/BottomControlBar.h"
-#include "PluginProcessor.h"
 #include "parameters/ParameterLayout.h"
 #include "ui/Palette.h"
-
-#include <nowave/engine/RaytracingWorker.h>
 
 #include <algorithm>
 #include <cmath>
@@ -130,11 +127,14 @@ void placeChoice(juce::Rectangle<int>& row, int width, juce::Label& label, juce:
 
 BottomControlBar::BottomControlBar(juce::AudioProcessorValueTreeState& apvts,
                                    std::function<void()> layoutChanged,
-                                   juce::String initialGpu,
-                                   std::function<void(const juce::String&)> gpuSelected)
+                                   std::vector<juce_adapter::DeviceMenuEntry> menu,
+                                   const DeviceId& initialDevice,
+                                   std::function<void(const DeviceId&)> deviceSelected,
+                                   std::function<EngineStatus()> status)
     : onLayoutChanged(std::move(layoutChanged)),
-      onGpuSelected(std::move(gpuSelected)),
-      processor(apvts.processor)
+      deviceMenu(std::move(menu)),
+      onDeviceSelected(std::move(deviceSelected)),
+      statusProvider(std::move(status))
 {
     configureGroupCaption(sourceGroupLabel, "SOURCE", *this);
     configureGroupCaption(listenerGroupLabel, "LISTENER", *this);
@@ -267,36 +267,23 @@ BottomControlBar::BottomControlBar(juce::AudioProcessorValueTreeState& apvts,
                     "Device used for the physical sound simulation: a graphics card or the CPU. "
                     "Automatic picks the fastest available GPU and uses the CPU without one.",
                     *this);
-    // Items: "Automatic", every GPU, "CPU" (P06). Duplicate names get a number.
-    const auto devices = RaytracingWorker::listDevices();
-    const DeviceId initialDevice = deviceIdFromSetting(initialGpu.toStdString(), devices);
-    deviceIds.push_back(DeviceId::automatic());
-    gpuBox.addItem("Automatic", 1);
-    int gpuSelection = 1;
-    juce::StringArray usedNames;
-    for (const auto& device : devices)
-    {
-        auto name = juce::String::fromUTF8(device.name.c_str());
-        for (int copy = 2; usedNames.contains(name); ++copy)
-            name = juce::String::fromUTF8(device.name.c_str()) + " (" + juce::String(copy) + ")";
-        usedNames.add(name);
-        deviceIds.push_back(device.id);
-        const int itemId = static_cast<int>(deviceIds.size());
-        gpuBox.addItem(name, itemId);
-        if (device.id == initialDevice)
-            gpuSelection = itemId;
-    }
-    gpuBox.setSelectedId(gpuSelection, juce::dontSendNotification);
+    // Items: "Automatic", every GPU, "CPU" (juce_adapter::makeDeviceMenu).
+    juce_adapter::fillDeviceMenu(gpuBox, deviceMenu, initialDevice);
     gpuBox.setExplicitFocusOrder(21);
     gpuBox.onChange = [this]
     {
         const int index = gpuBox.getSelectedId() - 1;
-        if (onGpuSelected && index >= 0 && index < static_cast<int>(deviceIds.size()))
-            onGpuSelected(juce::String(deviceIds[static_cast<size_t>(index)].str()));
-        updateDeviceStatus();
+        if (onDeviceSelected && index >= 0 && index < static_cast<int>(deviceMenu.size()))
+            onDeviceSelected(deviceMenu[static_cast<size_t>(index)].id);
+        updateStatusLine();
     };
-    updateDeviceStatus();
-    startTimerHz(2);
+
+    statusLabel.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+    statusLabel.setJustificationType(juce::Justification::centredRight);
+    statusLabel.setMinimumHorizontalScale(0.7f);
+    addAndMakeVisible(statusLabel);
+    updateStatusLine();
+    startTimerHz(10);
 
     initObjectPanel(sourcePanel,
                     apvts,
@@ -689,6 +676,13 @@ void BottomControlBar::resized()
         placeChoice(listenerRow, cellWidth, rightPatternLabel, rightPatternBox);
 
     auto raytracingRow = placeGroup(4, raytracingGroupLabel);
+    {
+        // The status line shares the caption row with "RAYTRACING", right of the caption text.
+        auto captionRow = raytracingGroupLabel.getBounds();
+        const int captionWidth = juce::jmin(captionRow.getWidth() / 3, 90);
+        raytracingGroupLabel.setBounds(captionRow.removeFromLeft(captionWidth));
+        statusLabel.setBounds(captionRow);
+    }
     placeChoice(raytracingRow, cellWidth, rayDensityLabel, rayDensitySlider);
     placeChoice(raytracingRow, cellWidth, rayBouncesLabel, rayBouncesSlider);
     placeChoice(raytracingRow, cellWidth * 2, gpuLabel, gpuBox);
@@ -748,28 +742,36 @@ void BottomControlBar::resized()
 
 void BottomControlBar::timerCallback()
 {
-    updateDeviceStatus();
+    updateStatusLine();
 }
 
-// Shows the CPU fallback and the active device. Interim until P11 (status display); the editor
-// does not pass a status source yet, so the processor is read directly.
-void BottomControlBar::updateDeviceStatus()
+// Status line from the engine status (P11): state, active device, CPU fallback, shortened IR.
+void BottomControlBar::updateStatusLine()
 {
-    const auto* owner = dynamic_cast<const NoWaveAudioProcessor*>(&processor);
-    const bool fallback = owner != nullptr && owner->isDeviceFallbackActive();
-    const auto active = owner != nullptr ? owner->getActiveDeviceName() : juce::String();
-    const auto status = juce::String(fallback ? "1" : "0") + active;
-    if (status == shownDeviceStatus)
+    const EngineStatus status = statusProvider ? statusProvider() : EngineStatus {};
+    const auto line = juce_adapter::describeStatus(status);
+    const auto key = line.text + "|" + juce::String(static_cast<int>(line.tone));
+    if (key == shownStatus)
         return;
-    shownDeviceStatus = status;
-    gpuLabel.setText(fallback ? "Device (CPU fallback)" : "Device", juce::dontSendNotification);
-    auto tooltip = juce::String("Device used for the physical sound simulation: a graphics card or "
-                                "the CPU. Automatic picks the fastest available GPU and uses the "
-                                "CPU without one.");
-    if (active.isNotEmpty())
-        tooltip << "\nActive: " << active;
-    if (fallback)
-        tooltip << "\nThe selected GPU is not usable; the CPU computes instead.";
+    shownStatus = key;
+
+    juce::Colour colour = palette::textMuted;
+    switch (line.tone)
+    {
+        case juce_adapter::StatusTone::Neutral: colour = palette::textMuted; break;
+        case juce_adapter::StatusTone::Busy: colour = palette::accentSky; break;
+        case juce_adapter::StatusTone::Good: colour = palette::levelColour(0.5f); break;    // green
+        case juce_adapter::StatusTone::Warning: colour = palette::levelColour(0.75f); break; // yellow
+        case juce_adapter::StatusTone::Error: colour = palette::error; break;
+    }
+    statusLabel.setText(line.text, juce::dontSendNotification);
+    statusLabel.setColour(juce::Label::textColourId, colour);
+    statusLabel.setTooltip(line.tooltip);
+    gpuLabel.setText(status.fallbackActive ? "Device (CPU fallback)" : "Device", juce::dontSendNotification);
+    const auto tooltip = juce::String("Device used for the physical sound simulation: a graphics card or "
+                                      "the CPU. Automatic picks the fastest available GPU and uses the "
+                                      "CPU without one.\n")
+                         + line.tooltip;
     gpuBox.setTooltip(tooltip);
     gpuLabel.setTooltip(tooltip);
 }

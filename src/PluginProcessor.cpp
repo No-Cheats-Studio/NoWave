@@ -4,8 +4,8 @@
 #include <nowave/scene/RoomPresets.h>
 #include <nowave/scene/SceneFileLoader.h>
 
+#include <algorithm>
 #include <array>
-#include <string_view>
 
 namespace
 {
@@ -56,18 +56,18 @@ NoWaveAudioProcessor::NoWaveAudioProcessor()
       apvts(*this, nullptr, "Parameters", nowave::createParameterLayout())
 {
     params.bind(apvts);
-    raytracingWorker = std::make_unique<nowave::RaytracingWorker>(
-        [this] { return nowave::makeSimulationSetup(params); },
-        [this](const nowave::ImpulseResponseSet& impulseResponses)
-        { return publishImpulseResponse(impulseResponses); },
-        [this] { return getRoomMesh(); },
-        [](nowave::LogLevel, std::string_view message)
-        {
-            juce::Logger::writeToLog(
-                juce::String::fromUTF8(message.data(), static_cast<int>(message.size())));
-        });
+    // Parameters -> emitters and raytracing settings of the engine (pushed now, then polled).
+    parameterBridge = std::make_unique<nowave::juce_adapter::ParameterBridge>(
+        bridge.engine(), [this] { return nowave::makeSimulationSetup(params); });
     apvts.state.setProperty(nowave::StateProps::roomSourceType, "none", nullptr);
     apvts.state.setProperty(nowave::StateProps::roomIdentifier, "", nullptr);
+    setLatencySamples(0);
+}
+
+NoWaveAudioProcessor::~NoWaveAudioProcessor()
+{
+    // The parameter thread first, then the simulation thread (the bridge member stops it).
+    parameterBridge.reset();
 }
 
 const juce::String NoWaveAudioProcessor::getName() const
@@ -81,8 +81,8 @@ bool NoWaveAudioProcessor::isMidiEffect() const { return false; }
 
 double NoWaveAudioProcessor::getTailLengthSeconds() const
 {
-    // Report tail length equal to the max IR length so the DAW doesn't cut off reverb tail.
-    return static_cast<double>(nowave::IRUpdateQueue::kMaxIRSamples) / 48000.0;
+    // Length of the current IR, the same in seconds at every sample rate (0 without one).
+    return bridge.engine().tailSeconds();
 }
 
 int NoWaveAudioProcessor::getNumPrograms() { return 1; }
@@ -93,31 +93,28 @@ void NoWaveAudioProcessor::changeProgramName(int index, const juce::String& newN
 
 void NoWaveAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    juce::dsp::ProcessSpec spec;
-    spec.sampleRate       = sampleRate;
-    spec.maximumBlockSize = static_cast<juce::uint32>(samplesPerBlock);
-    spec.numChannels      = static_cast<juce::uint32>(getTotalNumOutputChannels());
-
-    reverbEngine.prepare(spec);
-    if (raytracingWorker != nullptr)
-        raytracingWorker->start(sampleRate);
+    setLatencySamples(0); // zero-latency convolution (P03)
+    parameterBridge->push();
+    const int inputs = std::clamp(getTotalNumInputChannels(), 1, 2);
+    const int outputs = std::clamp(getTotalNumOutputChannels(), 1, 2);
+    // Prepares the engine (a new rate re-synthesises the IR without a new trace) and starts the
+    // simulation thread, which keeps running until the processor is destroyed.
+    if (!reverbEngine.prepare(sampleRate, samplesPerBlock, inputs, outputs))
+        juce::Logger::writeToLog("NoWave: The engine does not support " + juce::String(sampleRate)
+                                 + " Hz (44.1 to 192 kHz); only the dry signal passes.");
 }
 
 void NoWaveAudioProcessor::releaseResources()
 {
-    if (raytracingWorker != nullptr)
-        raytracingWorker->stop();
     reverbEngine.reset();
 }
 
+// Input and output independently mono or stereo (phase-1 P11).
 bool NoWaveAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
 {
-    const auto mainOutput = layouts.getMainOutputChannelSet();
-    if (mainOutput != juce::AudioChannelSet::mono() &&
-        mainOutput != juce::AudioChannelSet::stereo())
-        return false;
-
-    return layouts.getMainInputChannelSet() == mainOutput;
+    const auto supported = [](const juce::AudioChannelSet& set)
+    { return set == juce::AudioChannelSet::mono() || set == juce::AudioChannelSet::stereo(); };
+    return supported(layouts.getMainInputChannelSet()) && supported(layouts.getMainOutputChannelSet());
 }
 
 void NoWaveAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
@@ -167,8 +164,7 @@ void NoWaveAudioProcessor::setStateInformation(const void* data, int sizeInBytes
 void NoWaveAudioProcessor::setDevice(const nowave::DeviceId& device)
 {
     apvts.state.setProperty(nowave::StateProps::gpuDevice, juce::String(device.str()), nullptr);
-    if (raytracingWorker != nullptr)
-        raytracingWorker->setDevice(device);
+    bridge.engine().setDevice(device);
 }
 
 nowave::DeviceId NoWaveAudioProcessor::getDevice() const
@@ -177,61 +173,28 @@ nowave::DeviceId NoWaveAudioProcessor::getDevice() const
     if (stored.empty() || nowave::DeviceId::parse(stored))
         return nowave::deviceIdFromSetting(stored, {});
     // Legacy state (before P06) stored the GPU name: mapped by name, otherwise automatic.
-    return nowave::deviceIdFromSetting(stored, nowave::RaytracingWorker::listDevices());
+    return nowave::deviceIdFromSetting(stored, nowave::Engine::listDevices());
 }
 
-void NoWaveAudioProcessor::setPreferredGpu(const juce::String& deviceId)
+nowave::EngineStatus NoWaveAudioProcessor::getEngineStatus() const
 {
-    const auto text = deviceId.toStdString();
-    if (text.empty() || nowave::DeviceId::parse(text))
-        setDevice(nowave::deviceIdFromSetting(text, {}));
-    else
-        setDevice(nowave::deviceIdFromSetting(text, nowave::RaytracingWorker::listDevices()));
-}
-
-juce::String NoWaveAudioProcessor::getPreferredGpu() const
-{
-    return juce::String(getDevice().str());
+    return bridge.engine().status();
 }
 
 juce::String NoWaveAudioProcessor::getActiveDeviceName() const
 {
-    if (raytracingWorker == nullptr)
-        return {};
-    const auto active = raytracingWorker->getActiveDevice();
-    return active ? juce::String::fromUTF8(active->name.c_str()) : juce::String();
+    const auto status = getEngineStatus();
+    return status.activeDevice ? juce::String::fromUTF8(status.activeDevice->name.c_str()) : juce::String();
 }
 
-bool NoWaveAudioProcessor::isDeviceFallbackActive() const noexcept
+bool NoWaveAudioProcessor::isDeviceFallbackActive() const
 {
-    return raytracingWorker != nullptr && raytracingWorker->isFallbackActive();
+    return getEngineStatus().fallbackActive;
 }
 
-nowave::SimulationStatus NoWaveAudioProcessor::getSimulationStatus() const noexcept
+nowave::SimulationStatus NoWaveAudioProcessor::getSimulationStatus() const
 {
-    return raytracingWorker != nullptr ? raytracingWorker->getStatus()
-                                       : nowave::SimulationStatus::Idle;
-}
-
-// IR sink of the raytracing worker (worker thread, the only writer of the IR queue): copy the
-// broadband, normalised IRs into the free slot (all three band channels of each route, cut to
-// the slot capacity; interim until P11), prepare the JUCE convolution buffers there and publish
-// it to the audio thread.
-bool NoWaveAudioProcessor::publishImpulseResponse(const nowave::ImpulseResponseSet& impulseResponses)
-{
-    auto& queue = reverbEngine.getIRQueue();
-    nowave::IRBuffer* slot = queue.getWriteBuffer();
-    slot->assignBroadband(impulseResponses);
-
-    bool accepted = true;
-    if (!slot->isEmpty() && !slot->prepareConvolutionBuffers())
-    {
-        slot->clear();
-        accepted = false;
-        juce::Logger::writeToLog("NoWave: Failed to prepare convolution buffers for the generated IR.");
-    }
-    queue.publishWriteBuffer();
-    return accepted;
+    return getEngineStatus().status;
 }
 
 void NoWaveAudioProcessor::setRoomMesh(std::shared_ptr<const nowave::RoomMesh> mesh,
@@ -240,14 +203,21 @@ void NoWaveAudioProcessor::setRoomMesh(std::shared_ptr<const nowave::RoomMesh> m
 {
     saveCurrentRoomAudioSettings();
     restoreRoomAudioSettings(sourceType, identifier);
-
-    {
-        const std::lock_guard<std::mutex> lock(roomMeshMutex);
-        activeRoomMesh = std::move(mesh);
-    }
+    applyRoomMesh(std::move(mesh));
 
     apvts.state.setProperty(nowave::StateProps::roomSourceType, sourceType, nullptr);
     apvts.state.setProperty(nowave::StateProps::roomIdentifier, identifier, nullptr);
+}
+
+void NoWaveAudioProcessor::applyRoomMesh(std::shared_ptr<const nowave::RoomMesh> mesh)
+{
+    // The restored emitter positions reach the engine before the room, so the room is traced once.
+    parameterBridge->push();
+    {
+        const std::lock_guard<std::mutex> lock(roomMeshMutex);
+        activeRoomMesh = mesh;
+    }
+    bridge.engine().setScene(std::move(mesh));
 }
 
 void NoWaveAudioProcessor::saveCurrentRoomAudioSettings()
@@ -332,9 +302,7 @@ std::shared_ptr<const nowave::RoomMesh> NoWaveAudioProcessor::getRoomMesh() cons
 std::shared_ptr<const std::vector<nowave::RaySegment>>
 NoWaveAudioProcessor::getRayPathsSnapshot() const
 {
-    return raytracingWorker != nullptr
-               ? raytracingWorker->getRayPathsSnapshot()
-               : nullptr;
+    return bridge.engine().rayPaths();
 }
 
 void NoWaveAudioProcessor::restoreRoomFromState()
@@ -356,8 +324,7 @@ void NoWaveAudioProcessor::restoreRoomFromState()
     }
 
     restoreRoomAudioSettings(sourceType, identifier);
-    const std::lock_guard<std::mutex> lock(roomMeshMutex);
-    activeRoomMesh = std::move(restored);
+    applyRoomMesh(std::move(restored));
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

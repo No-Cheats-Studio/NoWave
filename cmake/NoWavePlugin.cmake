@@ -25,6 +25,9 @@ juce_add_plugin(NoWave
     PLUGIN_CODE Nwv1
     FORMATS VST3 Standalone
     PRODUCT_NAME "NoWave"
+    # The plugin version follows the only version source, project(NoWave VERSION ...) (P11 test
+    # "Plugin version equals the core version").
+    VERSION "${NoWave_VERSION}"
 )
 
 target_sources(NoWave
@@ -46,10 +49,6 @@ target_sources(NoWave
         src/ui/BottomControlBar.h
         src/audio/ChannelEQ.cpp
         src/audio/ChannelEQ.h
-        src/audio/IRBuffer.h
-        src/audio/IRUpdateQueue.h
-        src/audio/CrossfadeConvolver.cpp
-        src/audio/CrossfadeConvolver.h
         src/audio/ReverbEngine.cpp
         src/audio/ReverbEngine.h
 )
@@ -59,16 +58,18 @@ target_include_directories(NoWave
         "${NoWave_SOURCE_DIR}/src"
 )
 
-# The scene, the raytracer (shader included) and the worker come from the JUCE-free core.
-# PUBLIC: the plugin headers expose core types, so targets using them (plugin tests) need the core.
+# From P11 on the plugin reaches the JUCE-free core only through the JUCE adapter NoWave::juce
+# (engine, parameter bridge, device menu; it brings NoWave::core, juce_audio_utils, juce_dsp and
+# nowave_juce_defaults). PRIVATE like the JUCE modules, so its INTERFACE sources compile here only;
+# the plugin tests get the core link transitively and the include paths and definitions through
+# $<TARGET_PROPERTY:NoWave,...> (tests/plugin/CMakeLists.txt). nowave_juce_defaults stays PUBLIC:
+# the format wrappers (VST3, Standalone) compile JUCE code with the same configuration.
 target_link_libraries(NoWave
     PRIVATE
-        juce::juce_audio_utils
-        juce::juce_dsp
+        NoWave::juce
         juce::juce_opengl
         glm::glm
     PUBLIC
-        NoWave::core
         nowave_juce_defaults
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags

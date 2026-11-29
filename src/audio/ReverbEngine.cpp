@@ -1,139 +1,158 @@
 #include "audio/ReverbEngine.h"
 
+#include <nowave/types.h>
+
 #include <algorithm>
 #include <cmath>
 
 namespace nowave
 {
-void ReverbEngine::prepare(const juce::dsp::ProcessSpec& spec)
+namespace
 {
-    sampleRate = spec.sampleRate;
-
-    sourceEQ.prepare(spec);
-    listenerEQ.prepare(spec);
-    convolver.prepare(spec);
-
-    wetBuffer.setSize(static_cast<int>(spec.numChannels),
-                      static_cast<int>(spec.maximumBlockSize));
+float load(const std::atomic<float>* parameter, float fallback) noexcept
+{
+    return parameter != nullptr ? parameter->load(std::memory_order_relaxed) : fallback;
 }
 
-void ReverbEngine::reset()
+float trimGain(const std::atomic<float>* parameterDb) noexcept
+{
+    const float db = std::clamp(load(parameterDb, 0.0f), -120.0f, 120.0f);
+    return juce::Decibels::decibelsToGain(db, -120.0f);
+}
+
+void applyGain(float* const* channels, int numChannels, int numSamples, float gain) noexcept
+{
+    if (gain == 1.0f)
+        return;
+    for (int ch = 0; ch < numChannels; ++ch)
+        juce::FloatVectorOperations::multiply(channels[ch], gain, numSamples);
+}
+} // namespace
+
+ReverbEngine::ReverbEngine(juce_adapter::EngineAudioBridge& target) : bridge(target) {}
+
+bool ReverbEngine::prepare(double sampleRate, int maxBlockSize, int numInputs, int numOutputs)
+{
+    prepared = false;
+    if (numInputs < 1 || numInputs > juce_adapter::routing::kMaxHostChannels || numOutputs < 1
+        || numOutputs > juce_adapter::routing::kMaxHostChannels || !(sampleRate > 0.0))
+        return false;
+    const int block = std::clamp(maxBlockSize, kMinBlockSize, kMaxBlockSize);
+    engineReady = bridge.prepare(sampleRate, block, numInputs, numOutputs);
+
+    sourceEQ.prepare(sampleRate);
+    listenerEQ.prepare(sampleRate);
+    dryDownmix.prepare(sampleRate);
+    dryGain.reset(sampleRate, kMixRampSeconds);
+    wetGain.reset(sampleRate, kMixRampSeconds);
+    dryGain.setCurrentAndTargetValue(1.0f);
+    wetGain.setCurrentAndTargetValue(0.0f);
+
+    if (block != blockSize)
+    {
+        dryStorage.assign(static_cast<std::size_t>(juce_adapter::routing::kMaxHostChannels)
+                              * static_cast<std::size_t>(block),
+                          0.0f);
+        for (int ch = 0; ch < juce_adapter::routing::kMaxHostChannels; ++ch)
+            dryRows[ch] = dryStorage.data() + static_cast<std::size_t>(ch) * static_cast<std::size_t>(block);
+        blockSize = block;
+    }
+    inputs = numInputs;
+    outputs = numOutputs;
+    prepared = true;
+    return engineReady;
+}
+
+void ReverbEngine::reset() noexcept
 {
     sourceEQ.reset();
     listenerEQ.reset();
-    convolver.reset();
+    dryDownmix.reset();
+    bridge.reset();
 }
 
 void ReverbEngine::updateEQFromParams(const ParameterPointers& params) noexcept
 {
-    // Source EQ
-    const float srcLow  = params.srcEqLowGainDb  ? params.srcEqLowGainDb->load()  : 0.0f;
-    const float srcMid  = params.srcEqMidGainDb  ? params.srcEqMidGainDb->load()  : 0.0f;
-    const float srcMidF = params.srcEqMidFreqHz  ? params.srcEqMidFreqHz->load()  : 1000.0f;
-    const float srcHigh = params.srcEqHighGainDb ? params.srcEqHighGainDb->load() : 0.0f;
+    ChannelEQ::Settings source;
+    source.lowGainDb = load(params.srcEqLowGainDb, 0.0f);
+    source.midGainDb = load(params.srcEqMidGainDb, 0.0f);
+    source.midFreqHz = load(params.srcEqMidFreqHz, 1000.0f);
+    source.highGainDb = load(params.srcEqHighGainDb, 0.0f);
+    sourceEQ.setSettings(source);
 
-    if (srcLow != lastSrcLow || srcMidF != lastSrcMidF)
-    {
-        sourceEQ.setLowShelf(srcLow, 200.0f);
-        lastSrcLow = srcLow;
-    }
-    if (srcMid != lastSrcMid || srcMidF != lastSrcMidF)
-    {
-        sourceEQ.setMidPeak(srcMid, srcMidF);
-        lastSrcMid  = srcMid;
-        lastSrcMidF = srcMidF;
-    }
-    if (srcHigh != lastSrcHigh)
-    {
-        sourceEQ.setHighShelf(srcHigh, 8000.0f);
-        lastSrcHigh = srcHigh;
-    }
+    ChannelEQ::Settings listener;
+    listener.lowGainDb = load(params.dstEqLowGainDb, 0.0f);
+    listener.midGainDb = load(params.dstEqMidGainDb, 0.0f);
+    listener.midFreqHz = load(params.dstEqMidFreqHz, 1000.0f);
+    listener.highGainDb = load(params.dstEqHighGainDb, 0.0f);
+    listenerEQ.setSettings(listener);
+}
 
-    // Listener EQ
-    const float dstLow  = params.dstEqLowGainDb  ? params.dstEqLowGainDb->load()  : 0.0f;
-    const float dstMid  = params.dstEqMidGainDb  ? params.dstEqMidGainDb->load()  : 0.0f;
-    const float dstMidF = params.dstEqMidFreqHz  ? params.dstEqMidFreqHz->load()  : 1000.0f;
-    const float dstHigh = params.dstEqHighGainDb ? params.dstEqHighGainDb->load() : 0.0f;
+void ReverbEngine::processBlock(juce::AudioBuffer<float>& buffer, const ParameterPointers& params) noexcept
+{
+    const int numSamples = buffer.getNumSamples();
+    if (!prepared || buffer.getNumChannels() < std::max(inputs, outputs))
+    {
+        buffer.clear();
+        return;
+    }
+    updateEQFromParams(params);
 
-    if (dstLow != lastDstLow || dstMidF != lastDstMidF)
+    // Dry/wet targets of this block. Without an IR the dry signal passes at full level.
+    const float mix = std::clamp(load(params.dryWetPercent, 50.0f) * 0.01f, 0.0f, 1.0f);
+    const bool hasImpulseResponse = engineReady && bridge.engine().tailSeconds() > 0.0;
+    dryGain.setTargetValue(hasImpulseResponse ? 1.0f - mix : 1.0f);
+    wetGain.setTargetValue(mix);
+
+    const float inputGain = trimGain(params.inputGainDb);
+    const float outputGain = trimGain(params.gainDb);
+
+    float* channels[juce_adapter::routing::kMaxHostChannels] {};
+    for (int pos = 0; pos < numSamples; pos += blockSize)
     {
-        listenerEQ.setLowShelf(dstLow, 200.0f);
-        lastDstLow = dstLow;
-    }
-    if (dstMid != lastDstMid || dstMidF != lastDstMidF)
-    {
-        listenerEQ.setMidPeak(dstMid, dstMidF);
-        lastDstMid  = dstMid;
-        lastDstMidF = dstMidF;
-    }
-    if (dstHigh != lastDstHigh)
-    {
-        listenerEQ.setHighShelf(dstHigh, 8000.0f);
-        lastDstHigh = dstHigh;
+        const int n = std::min(blockSize, numSamples - pos);
+        for (int ch = 0; ch < std::max(inputs, outputs); ++ch)
+            channels[ch] = buffer.getWritePointer(ch, pos);
+        processPiece(channels, n, inputGain, outputGain);
     }
 }
 
-void ReverbEngine::processBlock(juce::AudioBuffer<float>& buffer,
-                                const ParameterPointers& params) noexcept
+void ReverbEngine::processPiece(float* const* channels, int n, float inputGain, float outputGain) noexcept
 {
-    // 1. Poll for a freshly-computed IR from the raytracing worker
-    if (IRBuffer* newIR = irQueue.consumeLatestBuffer())
-        convolver.loadIR(newIR);
+    // 1. Input gain and source EQ on the input channels.
+    applyGain(channels, inputs, n, inputGain);
+    sourceEQ.process(channels, inputs, n);
 
-    // 2. Update EQ coefficients (only when params changed)
-    updateEQFromParams(params);
+    // 2. Dry copy, routed to the output width.
+    juce_adapter::routing::dry(channels, inputs, dryRows, outputs, n, dryDownmix);
 
-    const int numSamples  = buffer.getNumSamples();
-    const int numChannels = buffer.getNumChannels();
+    // 3. Wet signal through the engine, written over the output channels (the bridge reads the
+    //    input of a piece before it writes the output), then the listener EQ.
+    if (engineReady)
+        bridge.process(channels, channels, n);
+    else
+        for (int ch = 0; ch < outputs; ++ch)
+            juce::FloatVectorOperations::clear(channels[ch], n);
+    listenerEQ.process(channels, outputs, n);
 
-    // 3. Input trim before the source EQ and convolution.
-    const float inputGainDb = params.inputGainDb
-                                  ? std::clamp(params.inputGainDb->load(), -120.0f, 120.0f)
-                                  : 0.0f;
-    const float inputGain = juce::Decibels::decibelsToGain(inputGainDb, -120.0f);
-    buffer.applyGain(inputGain);
-
-    // 4. Source EQ on the input
+    // 4. Dry/wet blend and output gain.
+    if (!dryGain.isSmoothing() && !wetGain.isSmoothing())
     {
-        juce::dsp::AudioBlock<float> block(buffer);
-        juce::dsp::ProcessContextReplacing<float> ctx(block);
-        sourceEQ.process(ctx);
+        const float dry = dryGain.getCurrentValue() * outputGain;
+        const float wet = wetGain.getCurrentValue() * outputGain;
+        for (int ch = 0; ch < outputs; ++ch)
+        {
+            juce::FloatVectorOperations::multiply(channels[ch], wet, n);
+            juce::FloatVectorOperations::addWithMultiply(channels[ch], dryRows[ch], dry, n);
+        }
+        return;
     }
-
-    // 5. If convolver is loaded, produce wet signal in scratch buffer
-    const float dryWetNorm = params.dryWetPercent ? (params.dryWetPercent->load() * 0.01f) : 0.5f;
-    const float wetGain    = dryWetNorm;
-    const float dryGain    = 1.0f - dryWetNorm;
-
-    if (convolver.isLoaded())
+    for (int i = 0; i < n; ++i)
     {
-        // Copy dry signal to wet buffer and convolve
-        wetBuffer.setSize(numChannels, numSamples, false, false, true);
-        for (int ch = 0; ch < numChannels; ++ch)
-            wetBuffer.copyFrom(ch, 0, buffer, ch, 0, numSamples);
-
-        convolver.process(wetBuffer);
-
-        // 6. Listener EQ on wet signal
-        {
-            juce::dsp::AudioBlock<float> block(wetBuffer);
-            juce::dsp::ProcessContextReplacing<float> ctx(block);
-            listenerEQ.process(ctx);
-        }
-
-        // 7. Dry/wet blend back into main buffer
-        for (int ch = 0; ch < numChannels; ++ch)
-        {
-            buffer.applyGain(ch, 0, numSamples, dryGain);
-            buffer.addFrom(ch, 0, wetBuffer, ch, 0, numSamples, wetGain);
-        }
+        const float dry = dryGain.getNextValue() * outputGain;
+        const float wet = wetGain.getNextValue() * outputGain;
+        for (int ch = 0; ch < outputs; ++ch)
+            channels[ch][i] = channels[ch][i] * wet + dryRows[ch][i] * dry;
     }
-
-    // 8. Output trim is applied last, after dry/wet blending.
-    const float outputGainDb = params.gainDb
-                                   ? std::clamp(params.gainDb->load(), -120.0f, 120.0f)
-                                   : 0.0f;
-    const float outputGain = juce::Decibels::decibelsToGain(outputGainDb, -120.0f);
-    buffer.applyGain(outputGain);
 }
 } // namespace nowave
