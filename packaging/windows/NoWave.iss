@@ -2,6 +2,7 @@
 #define AppVersion GetEnv("NOWAVE_RELEASE_TAG")
 #define BuildDir AddBackslash(SourcePath) + "..\..\build\release\NoWave_artefacts\Release"
 #define LicenseFile AddBackslash(SourcePath) + "..\..\build\release\_deps\ufbx-src\LICENSE"
+#define BundledLicenseDir AddBackslash(SourcePath) + "..\licenses"
 
 #if AppVersion == ""
   #error NOWAVE_RELEASE_TAG environment variable must be set
@@ -32,6 +33,8 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Source: "{#BuildDir}\Standalone\NoWave.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\VST3\NoWave.vst3\*"; DestDir: "{commoncf}\VST3\NoWave.vst3"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#LicenseFile}"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "ufbx-LICENSE.txt"; Flags: ignoreversion
+Source: "{#BundledLicenseDir}\PFFFT-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "PFFFT-LICENSE.txt"; Flags: ignoreversion
+Source: "{#BundledLicenseDir}\volk-LICENSE.md"; DestDir: "{app}\THIRD_PARTY_LICENSES"; DestName: "volk-LICENSE.md"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\NoWave"; Filename: "{app}\NoWave.exe"

@@ -21,7 +21,32 @@ permissions:
   contents: write
 
 jobs:
+  check-version:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check release tag against project version
+        env:
+          RELEASE_TAG: ${{ inputs.tag_name }}
+        run: |
+          tag_version="${RELEASE_TAG#v}"
+          tag_version="${tag_version%%-*}"
+          project_version="$(sed -nE 's/^[[:space:]]*project[[:space:]]*\([[:space:]]*NoWave[[:space:]]+VERSION[[:space:]]+([0-9]+(\.[0-9]+)*).*/\1/p' CMakeLists.txt | head -n 1)"
+          test -n "$project_version" || { echo "project(NoWave VERSION ...) was not found in CMakeLists.txt"; exit 1; }
+          if [ "$tag_version" != "$project_version" ]; then
+            echo "Release tag $RELEASE_TAG gives version '$tag_version', but CMakeLists.txt declares project(NoWave VERSION $project_version)"
+            exit 1
+          fi
+          echo "Release tag $RELEASE_TAG matches project(NoWave VERSION $project_version)"
+
   build-windows:
+    needs: check-version
     runs-on: windows-latest
     steps:
       - name: Check out source
@@ -35,10 +60,10 @@ jobs:
           cache: true
 
       - name: Configure
-        run: cmake --preset windows-release
+        run: cmake --preset windows-package
 
       - name: Build VST3 and Standalone
-        run: cmake --build --preset windows-release --parallel 2
+        run: cmake --build --preset windows-package --parallel 2
 
       - name: Package Windows artifacts
         shell: pwsh
@@ -50,6 +75,8 @@ jobs:
           $standalone = Join-Path $env:GITHUB_WORKSPACE "build\release\NoWave_artefacts\Release\Standalone\NoWave.exe"
           $vst3 = Join-Path $env:GITHUB_WORKSPACE "build\release\NoWave_artefacts\Release\VST3\NoWave.vst3"
           $ufbxLicense = Join-Path $env:GITHUB_WORKSPACE "build\release\_deps\ufbx-src\LICENSE"
+          $pffftLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\PFFFT-LICENSE.txt"
+          $volkLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\volk-LICENSE.md"
           $archive = Join-Path $env:GITHUB_WORKSPACE "NoWave-$safeTag-Windows.zip"
 
           if (!(Test-Path $standalone)) {
@@ -61,6 +88,12 @@ jobs:
           if (!(Test-Path $ufbxLicense)) {
             throw "ufbx license was not found: $ufbxLicense"
           }
+          if (!(Test-Path $pffftLicense)) {
+            throw "PFFFT license was not found: $pffftLicense"
+          }
+          if (!(Test-Path $volkLicense)) {
+            throw "volk license was not found: $volkLicense"
+          }
 
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item $standalone -Destination $stage
@@ -68,6 +101,8 @@ jobs:
           $licenseDirectory = Join-Path $stage "THIRD_PARTY_LICENSES"
           New-Item -ItemType Directory -Force -Path $licenseDirectory | Out-Null
           Copy-Item $ufbxLicense -Destination (Join-Path $licenseDirectory "ufbx-LICENSE.txt")
+          Copy-Item $pffftLicense -Destination (Join-Path $licenseDirectory "PFFFT-LICENSE.txt")
+          Copy-Item $volkLicense -Destination (Join-Path $licenseDirectory "volk-LICENSE.md")
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive -Force
 
       - name: Build Windows installer
@@ -102,6 +137,7 @@ jobs:
           if-no-files-found: error
 
   build-linux:
+    needs: check-version
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -119,10 +155,10 @@ jobs:
             libglu1-mesa-dev mesa-common-dev
 
       - name: Configure
-        run: cmake --preset linux-release
+        run: cmake --preset linux-package
 
       - name: Build VST3 and Standalone
-        run: cmake --build --preset linux-release --parallel 2
+        run: cmake --build --preset linux-package --parallel 2
 
       - name: Package Linux artifacts
         env:
@@ -133,17 +169,23 @@ jobs:
           standalone="$GITHUB_WORKSPACE/build/linux-release/NoWave_artefacts/Release/Standalone/NoWave"
           vst3="$GITHUB_WORKSPACE/build/linux-release/NoWave_artefacts/Release/VST3/NoWave.vst3"
           ufbx_license="$GITHUB_WORKSPACE/build/linux-release/_deps/ufbx-src/LICENSE"
+          pffft_license="$GITHUB_WORKSPACE/packaging/licenses/PFFFT-LICENSE.txt"
+          volk_license="$GITHUB_WORKSPACE/packaging/licenses/volk-LICENSE.md"
           archive="$GITHUB_WORKSPACE/NoWave-$safe_tag-Linux.tar.gz"
 
           test -x "$standalone" || { echo "Standalone executable was not produced: $standalone"; exit 1; }
           test -d "$vst3" || { echo "VST3 bundle was not produced: $vst3"; exit 1; }
           test -f "$ufbx_license" || { echo "ufbx license was not found: $ufbx_license"; exit 1; }
+          test -f "$pffft_license" || { echo "PFFFT license was not found: $pffft_license"; exit 1; }
+          test -f "$volk_license" || { echo "volk license was not found: $volk_license"; exit 1; }
 
           mkdir -p "$stage"
           cp "$standalone" "$stage/"
           cp -a "$vst3" "$stage/"
           mkdir -p "$stage/THIRD_PARTY_LICENSES"
           cp "$ufbx_license" "$stage/THIRD_PARTY_LICENSES/ufbx-LICENSE.txt"
+          cp "$pffft_license" "$stage/THIRD_PARTY_LICENSES/PFFFT-LICENSE.txt"
+          cp "$volk_license" "$stage/THIRD_PARTY_LICENSES/volk-LICENSE.md"
           tar -czf "$archive" -C "$stage" .
 
       - name: Build Linux installer
@@ -158,10 +200,14 @@ jobs:
           standalone="$GITHUB_WORKSPACE/build/linux-release/NoWave_artefacts/Release/Standalone/NoWave"
           vst3="$GITHUB_WORKSPACE/build/linux-release/NoWave_artefacts/Release/VST3/NoWave.vst3"
           ufbx_license="$GITHUB_WORKSPACE/build/linux-release/_deps/ufbx-src/LICENSE"
+          pffft_license="$GITHUB_WORKSPACE/packaging/licenses/PFFFT-LICENSE.txt"
+          volk_license="$GITHUB_WORKSPACE/packaging/licenses/volk-LICENSE.md"
 
           test -x "$standalone" || { echo "Standalone executable was not produced: $standalone"; exit 1; }
           test -d "$vst3" || { echo "VST3 bundle was not produced: $vst3"; exit 1; }
           test -f "$ufbx_license" || { echo "ufbx license was not found: $ufbx_license"; exit 1; }
+          test -f "$pffft_license" || { echo "PFFFT license was not found: $pffft_license"; exit 1; }
+          test -f "$volk_license" || { echo "volk license was not found: $volk_license"; exit 1; }
 
           mkdir -p "$package_root/DEBIAN" \
             "$package_root/usr/bin" \
@@ -173,6 +219,8 @@ jobs:
           cp -a "$vst3" "$package_root/usr/lib/vst3/"
           cp packaging/linux/nowave.desktop "$package_root/usr/share/applications/nowave.desktop"
           cp "$ufbx_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/ufbx-LICENSE.txt"
+          cp "$pffft_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/PFFFT-LICENSE.txt"
+          cp "$volk_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/volk-LICENSE.md"
           chmod 755 "$package_root/usr/bin/NoWave"
           dpkg-deb --build --root-owner-group "$package_root" "$installer"
           dpkg-deb --info "$installer"
