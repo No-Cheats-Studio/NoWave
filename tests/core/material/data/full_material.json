@@ -1,0 +1,37 @@
+{
+  "format": "nowave-material",
+  "version": 1,
+  "id": "brick_rough_mine",
+  "name": "Rough Brick (mine)",
+  "class": "masonry",
+  "absorption": [0.03, 0.03, 0.03, 0.04, 0.05, 0.07],
+  "scattering": [0.05, 0.08, 0.12, 0.17, 0.22, 0.28],
+  "surfaces": ["wall", "furniture"],
+  "viewportStyle": "brick",
+  "placement": {
+    "rule": "panels",
+    "heightFromM": 0.5,
+    "panelWidthM": 1.2,
+    "panelHeightM": 0.8,
+    "spacingM": 0.4,
+    "walls": [0, 2]
+  },
+  "texture": {
+    "source": "ambientCG",
+    "asset": "Bricks076",
+    "license": "CC0-1.0",
+    "url": "https://ambientcg.com/view?id=Bricks076",
+    "tileSizeM": 1.5
+  },
+  "keywords": ["brick", "rough brick"],
+  "matchPriority": 40,
+  "references": [
+    {
+      "source": "vorlaender2008",
+      "key": "brick_wall_rough",
+      "note": "via pyroomacoustics"
+    }
+  ],
+  "provenance": "literature",
+  "estimated": ["scattering"]
+}
