@@ -245,6 +245,28 @@ private:
     HANDLE handle_;
 };
 
+/**
+ * SEM_FAILCRITICALERRORS for the file system check of the current thread (P3-16, N4): an empty
+ * removable drive or a card reader without media then fails the call instead of showing the system
+ * dialog "There is no disk in the drive" (and blocking a headless run on it). Thread-local, unlike
+ * SetErrorMode: other threads of the host (a DAW) keep their error mode; the previous mode is
+ * restored, also when the check throws.
+ */
+class FailCriticalErrorsScope
+{
+public:
+    FailCriticalErrorsScope() noexcept : previous_(GetThreadErrorMode())
+    {
+        SetThreadErrorMode(previous_ | SEM_FAILCRITICALERRORS, nullptr);
+    }
+    ~FailCriticalErrorsScope() { SetThreadErrorMode(previous_, nullptr); }
+    FailCriticalErrorsScope(const FailCriticalErrorsScope&) = delete;
+    FailCriticalErrorsScope& operator=(const FailCriticalErrorsScope&) = delete;
+
+private:
+    DWORD previous_;
+};
+
 bool startsWithNoCase(std::wstring_view text, std::wstring_view prefix) noexcept
 {
     if (text.size() < prefix.size())
@@ -716,6 +738,7 @@ PathCheck checkForeignFilePath(const std::filesystem::path& path) noexcept
         result.problem = lexicalProblem(decodeUtf16(wide), PathStyle::Windows);
         if (result.problem != PathProblem::None)
             return result;
+        const FailCriticalErrorsScope noDiskDialogs;
         result.problem = checkWindowsPath(wide, links);
 #else
         const std::string& bytes = path.native();

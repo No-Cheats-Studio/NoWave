@@ -267,6 +267,27 @@ TEST_CASE("Path policy: a name outside the ANSI code page is allowed and returne
 }
 
 #if defined(_WIN32)
+TEST_CASE("Path policy: the file system check leaves the error mode of the thread as it was (no disk dialogs, P3-16)",
+          "[scene][paths]")
+{
+    // The check runs with SEM_FAILCRITICALERRORS (no "insert a disk" dialog for an empty drive); that
+    // cannot be provoked without such a drive, but the mode of the calling thread must be restored.
+    Scratch scratch;
+    const auto room = scratch.room();
+    for (const DWORD before : { DWORD { 0 }, DWORD { SEM_NOOPENFILEERRORBOX }, DWORD { SEM_FAILCRITICALERRORS } })
+    {
+        DWORD saved = 0;
+        REQUIRE(SetThreadErrorMode(before, &saved) != 0);
+        const bool allowed = checkForeignFilePath(room).allowed();
+        const bool refused = !checkForeignFilePath(scratch.path("missing.obj")).allowed();
+        const DWORD after = GetThreadErrorMode();
+        SetThreadErrorMode(saved, nullptr);
+        CHECK(allowed);
+        CHECK(refused);
+        CHECK(after == before);
+    }
+}
+
 TEST_CASE("Path policy: a junction to a local folder is followed and allowed", "[scene][paths]")
 {
     Scratch scratch;

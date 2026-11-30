@@ -38,14 +38,18 @@ State of phase 3:
 - **Up to 8 sources and 8 receivers** in the core and the C API. The plugin has a main input
   (mono or stereo) and up to three optional stereo **sidechain inputs**, each a separate source
   group in the room (8 input channels in total), and a stereo output.
-- **Impulse-response length** up to 10 s at 44.1 to 192 kHz, limited by a memory budget.
+- **Impulse-response length** up to 10 s at 44.1 to 192 kHz, limited by a memory budget. The budget
+  counts the sources that are actually in the room: with fewer emitters than configured source
+  channels (for example `num_sources = 8` in the C API with 2 emitters) the impulse response can be
+  longer than in 0.9.2, never shorter.
 - **Rooms**: six built-in presets (Treated Studio, Concert Hall, Glass Atrium, Living Room,
   Underground Garage, Classroom), generated rooms and your own `.obj` or `.fbx` files.
 - **Room generator**: a regular polygon with 3 to 32 walls, material shares in percent per
   surface with placement rules, furniture, all reproducible from seeds. The presets are scenes
   of this generator.
 - **Scenes**: a JSON format (`nowave-scene`) that stores the parameters of a room, never the
-  geometry.
+  geometry. In the plugin editor, **Open Scene...** loads a scene (`.json`) and uses it as the room;
+  the state embeds it.
 - **Materials**: 24 built-in acoustic materials in 18 classes with absorption and scattering per
   band, a JSON format (`nowave-material`), a user folder for your own materials and an estimate
   of the scattering from height or normal maps (PBR).
@@ -100,6 +104,8 @@ CMake options:
 | `NOWAVE_BUILD_PLUGIN` | JUCE plugin (VST3, Standalone). On when NoWave is the top-level project, off as a subproject. |
 | `NOWAVE_BUILD_TESTS` | Catch2 test programs, registered with CTest. Same default as the plugin. |
 | `NOWAVE_BUILD_C_API` | C API (`NoWave::c`, `NoWave::c_shared`). Always on by default. |
+| `NOWAVE_INSTALL` | Install rules and the CMake package of the SDK (`cmake --install`). On when NoWave is the top-level project, off as a subproject. |
+| `NOWAVE_BUNDLE_MOLTENVK` | macOS only: downloads the pinned MoltenVK 1.4.2 (checked by SHA256) and ships `libMoltenVK.dylib` in the bundles, next to `nowave-cli` and in `lib/` of the SDK. Off by default. |
 
 ## Tests
 
@@ -622,10 +628,14 @@ real systems.
 ## License
 
 NoWave is licensed under the **GNU Affero General Public License v3.0** (AGPL-3.0), see
-[`LICENSE`](LICENSE). The licence texts of the third-party libraries (ufbx, PFFFT, volk, glm,
-tinyobjloader, nlohmann/json) and the notice for the pyroomacoustics data (MIT) behind the
-built-in absorption values are shipped with the release packages; the texts kept in the repository are in
-`packaging/licenses/`.
+[`LICENSE`](LICENSE). Every component NoWave contains or ships, with its version, licence and the
+packages it is used in, is listed in [`packaging/THIRD_PARTY.txt`](packaging/THIRD_PARTY.txt): JUCE
+(AGPL-3.0) with the libraries bundled in it (VST3 SDK, AudioUnitSDK, zlib, libpng, libjpeg, HarfBuzz,
+SheenBidi, GLEW with Mesa and Khronos notices), MoltenVK with the components inside it (cereal,
+SPIRV-Cross, SPIRV-Tools, SPIRV-Headers), Vulkan-Headers, volk, PFFFT, glm, tinyobjloader, ufbx,
+nlohmann/json and the notice for the pyroomacoustics data (MIT) behind the built-in absorption
+values. Every release package carries `THIRD_PARTY.txt` and all licence texts; the texts kept in the
+repository are in `packaging/licenses/`.
 
 ## About
 

@@ -28,25 +28,26 @@ find_program(GLSLC_EXECUTABLE
 )
 
 # ---------------------------------------------------------------------------------------------
-# Scene loading and math (tags kept as before, see phase-1 plan A10)
+# Scene loading and math. Pinned by commit SHA, not by tag (P3-16: a moved tag would load other
+# sources unnoticed); the tag is kept as a comment. Check: git ls-remote <repo> refs/tags/<tag>^{}.
 FetchContent_Declare(
     tinyobjloader
     GIT_REPOSITORY https://github.com/tinyobjloader/tinyobjloader.git
-    GIT_TAG v2.0.0rc13
+    GIT_TAG 2945a967c5303b2c8c14174117c45f3302591150  # v2.0.0rc13
     GIT_SHALLOW TRUE
 )
 
 FetchContent_Declare(
     glm
     GIT_REPOSITORY https://github.com/g-truc/glm.git
-    GIT_TAG 1.0.1
+    GIT_TAG 0af55ccecd98d4e5a8d1fad7de25ba429d60e863  # 1.0.1
     GIT_SHALLOW TRUE
 )
 
 FetchContent_Declare(
     ufbx
     GIT_REPOSITORY https://github.com/ufbx/ufbx.git
-    GIT_TAG v0.23.0
+    GIT_TAG fcc5d6ba444cfd3eb80677dba5e37e493941abe5  # v0.23.0 (commit of the annotated tag)
     GIT_SHALLOW TRUE
 )
 
@@ -133,7 +134,7 @@ if(NOWAVE_BUILD_PLUGIN)
     FetchContent_Declare(
         JUCE
         GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-        GIT_TAG 8.0.6
+        GIT_TAG 51a8a6d7aeae7326956d747737ccf1575e61e209  # 8.0.6
         GIT_SHALLOW TRUE
     )
     FetchContent_MakeAvailable(JUCE)
