@@ -89,6 +89,10 @@ set(PFFFT_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(PFFFT_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(INSTALL_PFFFT OFF CACHE BOOL "" FORCE)
 set(VOLK_INSTALL OFF CACHE BOOL "" FORCE)
+# volk would otherwise put the absolute Vulkan SDK include path into its PUBLIC include directories
+# (VOLK_INCLUDES), and from there into the installed CMake package (P3-06). The Vulkan headers are
+# added PRIVATE below; NoWave's own sources get them from nowave_core_internal.
+set(VOLK_PULL_IN_VULKAN OFF CACHE BOOL "" FORCE)
 set(JSON_ImplicitConversions OFF CACHE BOOL "" FORCE)
 set(JSON_GlobalUDLs OFF CACHE BOOL "" FORCE)
 set(JSON_Install OFF CACHE BOOL "" FORCE)
@@ -97,16 +101,26 @@ set(JSON_MultipleHeaders OFF CACHE BOOL "" FORCE)
 
 FetchContent_MakeAvailable(tinyobjloader glm ufbx pffft volk nlohmann_json)
 
-# PFFFT and volk are only built once a NoWave target links them (convolution, sim).
+# PFFFT, volk and tinyobjloader are only built once a NoWave target links them (convolution, sim,
+# scene). A directory excluded from ALL also contributes no install rules: tinyobjloader would
+# otherwise install its own library, header and CMake package into the NoWave SDK prefix.
 set_property(DIRECTORY "${pffft_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 set_property(DIRECTORY "${volk_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
+set_property(DIRECTORY "${tinyobjloader_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
+
+# The static NoWave modules link these privately, so the SDK ships them as NoWave::dep_<name>
+# (cmake/NoWaveInstall.cmake). Their headers are build-only: no source or build path may reach the
+# installed package.
+target_link_libraries(volk PRIVATE $<BUILD_INTERFACE:Vulkan::Headers>)
 
 set_target_properties(tinyobjloader PROPERTIES
     POSITION_INDEPENDENT_CODE ON
+    # The SDK does not ship tiny_obj_loader.h (only nowave_scene includes it, privately).
+    INTERFACE_INCLUDE_DIRECTORIES "$<BUILD_INTERFACE:${tinyobjloader_SOURCE_DIR}>"
 )
 
 add_library(ufbx STATIC "${ufbx_SOURCE_DIR}/ufbx.c")
-target_include_directories(ufbx PUBLIC "${ufbx_SOURCE_DIR}")
+target_include_directories(ufbx PUBLIC "$<BUILD_INTERFACE:${ufbx_SOURCE_DIR}>")
 set_target_properties(ufbx PROPERTIES
     C_STANDARD 99
     C_STANDARD_REQUIRED ON

@@ -28,9 +28,9 @@ target_link_libraries(nowave_engine
         nowave_convolution
         Threads::Threads
     PRIVATE
-        nowave_core_internal
-        nowave_compile_options
-        nowave_warnings
+        $<BUILD_INTERFACE:nowave_core_internal>
+        $<BUILD_INTERFACE:nowave_compile_options>
+        $<BUILD_INTERFACE:nowave_warnings>
 )
 
 target_link_libraries(nowave_core INTERFACE nowave_engine)

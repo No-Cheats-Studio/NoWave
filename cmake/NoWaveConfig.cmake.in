@@ -1,0 +1,52 @@
+# NoWaveConfig.cmake: CMake package of the NoWave SDK (generated from cmake/NoWaveConfig.cmake.in).
+#
+#   find_package(NoWave CONFIG REQUIRED)
+#   target_link_libraries(app PRIVATE NoWave::core)      # C++20, static
+#   target_link_libraries(app PRIVATE NoWave::c)         # C API, static
+#   target_link_libraries(app PRIVATE NoWave::c_shared)  # C API, shared library
+#
+# glm: the C++ headers use glm. If the target glm::glm exists when find_package(NoWave) runs, NoWave
+# uses it; otherwise the glm headers bundled under include/nowave/third_party (glm 1.0.1, MIT).
+# Configurations: Release and, on Windows, Debug (postfix "d"); RelWithDebInfo and MinSizeRel use
+# Release unless MAP_IMPORTED_CONFIG_<CONFIG> or CMAKE_MAP_IMPORTED_CONFIG_<CONFIG> says otherwise.
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+if(NOT TARGET NoWave::glm)
+    add_library(NoWave::glm INTERFACE IMPORTED)
+    if(TARGET glm::glm)
+        set_target_properties(NoWave::glm PROPERTIES INTERFACE_LINK_LIBRARIES glm::glm)
+    else()
+        set_target_properties(NoWave::glm PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include/nowave/third_party")
+    endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/NoWaveTargets.cmake")
+
+# Without a mapping CMake would pick any installed configuration for RelWithDebInfo/MinSizeRel,
+# possibly Debug (MSVC runtime mismatch, LNK2038). Only mapped if Release is installed.
+foreach(_nowave_target IN ITEMS @NOWAVE_PACKAGE_TARGETS@)
+    if(NOT TARGET ${_nowave_target})
+        continue()
+    endif()
+    get_target_property(_nowave_configs ${_nowave_target} IMPORTED_CONFIGURATIONS)
+    if(NOT "RELEASE" IN_LIST _nowave_configs)
+        continue()
+    endif()
+    foreach(_nowave_config IN ITEMS RELWITHDEBINFO MINSIZEREL)
+        get_target_property(_nowave_mapped ${_nowave_target} MAP_IMPORTED_CONFIG_${_nowave_config})
+        if(NOT _nowave_mapped)
+            set_property(TARGET ${_nowave_target} PROPERTY MAP_IMPORTED_CONFIG_${_nowave_config} Release)
+        endif()
+    endforeach()
+endforeach()
+unset(_nowave_target)
+unset(_nowave_configs)
+unset(_nowave_config)
+unset(_nowave_mapped)
+
+check_required_components(NoWave)

@@ -18,15 +18,19 @@ add_library(nowave_scene STATIC
 )
 set_target_properties(nowave_scene PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# glm is public (glm::vec3 in RoomMesh.h, EmitterLayout.h). The installed package links the
+# placeholder NoWave::glm instead: NoWaveConfig.cmake points it at the consumer's glm::glm if that
+# target exists, otherwise at the headers bundled under include/nowave/third_party (A-4).
 target_link_libraries(nowave_scene
     PUBLIC
         nowave_headers
         nowave_material
-        glm::glm
+        $<BUILD_INTERFACE:glm::glm>
+        $<INSTALL_INTERFACE:NoWave::glm>
     PRIVATE
-        nowave_core_internal
-        nowave_compile_options
-        nowave_warnings
+        $<BUILD_INTERFACE:nowave_core_internal>
+        $<BUILD_INTERFACE:nowave_compile_options>
+        $<BUILD_INTERFACE:nowave_warnings>
         tinyobjloader
         ufbx
 )

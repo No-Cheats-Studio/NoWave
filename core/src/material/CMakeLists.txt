@@ -34,9 +34,9 @@ target_link_libraries(nowave_material
     PUBLIC
         nowave_headers
     PRIVATE
-        nowave_core_internal
-        nowave_compile_options
-        nowave_warnings
+        $<BUILD_INTERFACE:nowave_core_internal>
+        $<BUILD_INTERFACE:nowave_compile_options>
+        $<BUILD_INTERFACE:nowave_warnings>
         $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
         PFFFT
 )

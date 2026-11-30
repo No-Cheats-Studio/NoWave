@@ -55,16 +55,19 @@ set_target_properties(nowave_sim PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 target_include_directories(nowave_sim PRIVATE "${NOWAVE_SHADER_DIR}")
 # Vulkan headers and volk come with nowave_core_internal (core/CMakeLists.txt); std::thread for the
-# CPU raytracer needs the platform thread library.
+# CPU raytracer needs the platform thread library. volk is linked here once more on its own: the
+# internal target is build-only, and the static library must still pass the volk library on to
+# installed consumers (NoWave::dep_volk).
 find_package(Threads REQUIRED)
 target_link_libraries(nowave_sim
     PUBLIC
         nowave_scene
         Threads::Threads
     PRIVATE
-        nowave_core_internal
-        nowave_compile_options
-        nowave_warnings
+        $<BUILD_INTERFACE:nowave_core_internal>
+        $<BUILD_INTERFACE:nowave_compile_options>
+        $<BUILD_INTERFACE:nowave_warnings>
+        volk
 )
 
 # volk goes into the plugin (a shared library on Linux) and later into NoWave::c_shared.

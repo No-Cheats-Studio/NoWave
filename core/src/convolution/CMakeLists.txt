@@ -28,6 +28,6 @@ target_link_libraries(nowave_convolution
         nowave_headers
     PRIVATE
         PFFFT
-        nowave_compile_options
-        nowave_warnings
+        $<BUILD_INTERFACE:nowave_compile_options>
+        $<BUILD_INTERFACE:nowave_warnings>
 )

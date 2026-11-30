@@ -20,8 +20,8 @@ target_link_libraries(nowave_synthesis
     PUBLIC
         nowave_headers
     PRIVATE
-        nowave_compile_options
-        nowave_warnings
+        $<BUILD_INTERFACE:nowave_compile_options>
+        $<BUILD_INTERFACE:nowave_warnings>
 )
 
 target_link_libraries(nowave_core INTERFACE nowave_synthesis)

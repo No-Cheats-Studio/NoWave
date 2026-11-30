@@ -16,16 +16,18 @@ set(NOWAVE_C_SOURCES
 
 add_library(nowave_c STATIC ${NOWAVE_C_SOURCES})
 add_library(NoWave::c ALIAS nowave_c)
-target_include_directories(nowave_c PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+target_include_directories(nowave_c PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+                                           "$<INSTALL_INTERFACE:include>")
 target_compile_definitions(nowave_c PUBLIC NW_STATIC)
-target_link_libraries(nowave_c PRIVATE NoWave::core nowave_compile_options)
+target_link_libraries(nowave_c PRIVATE NoWave::core $<BUILD_INTERFACE:nowave_compile_options>)
 set_target_properties(nowave_c PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(nowave_c_shared SHARED ${NOWAVE_C_SOURCES})
 add_library(NoWave::c_shared ALIAS nowave_c_shared)
-target_include_directories(nowave_c_shared PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+target_include_directories(nowave_c_shared PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+                                                  "$<INSTALL_INTERFACE:include>")
 target_compile_definitions(nowave_c_shared PRIVATE NW_BUILDING_SHARED)
-target_link_libraries(nowave_c_shared PRIVATE NoWave::core nowave_compile_options)
+target_link_libraries(nowave_c_shared PRIVATE NoWave::core $<BUILD_INTERFACE:nowave_compile_options>)
 # Only the NW_API functions are visible: hidden by default for the own source, and on Linux the
 # symbols of the linked static core libraries are not re-exported either.
 set_target_properties(nowave_c_shared PROPERTIES
