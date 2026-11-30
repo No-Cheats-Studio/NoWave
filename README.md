@@ -565,6 +565,12 @@ source through `FetchContent` (see *Use the library*) **does**: it needs the Vul
 and `glslc`). The programs in `examples/` build against the SDK (`cpp`, `c`) or as a
 `FetchContent` subproject (`fetchcontent`); each prints the length of a simulated impulse response.
 
+On macOS, `NoWave::c_shared` finds `libMoltenVK.dylib` next to `libnowave_c_shared.dylib` in
+`<SDK>/lib`. If you link `NoWave::core` or `NoWave::c` statically, copy `libMoltenVK.dylib` from
+`<SDK>/lib` next to your program or into `Contents/Frameworks` of your app bundle: NoWave looks for
+it relative to the binary it is linked into, and without it (or a Vulkan loader on the system or
+from Homebrew) it runs on the CPU.
+
 ## Platform notes
 
 - **GPU on macOS 12 and newer, CPU below.** On macOS, Vulkan runs on Metal through MoltenVK
@@ -576,13 +582,13 @@ and `glslc`). The programs in `examples/` build against the SDK (`cpp`, `c`) or 
 - **macOS installation.** The macOS packages are not notarised and carry only an ad-hoc
   signature. After unpacking, remove the quarantine flag; `INSTALL-macOS.txt` in the package has
   the command and the folders.
-- **RAM per instance.** The convolution of the library needs about **10 MB at 48 kHz** and
-  **34 MB at 192 kHz** for a 10 s impulse response with the main input only, plus about **8 MB
-  (48 kHz) or 31 MB (192 kHz)** for each active sidechain (measured with `Convolver::prepare`,
-  MB = 10^6 bytes). The plugin of this version sizes the convolution for all three sidechains
-  whether the host enables them or not, so count **up to about 35 MB at 48 kHz and 126 MB at
-  192 kHz** per instance. Impulse responses and kernels come on top; their size depends on the
-  room and is limited by the memory budget.
+- **RAM per instance.** The convolution needs about **10 MB at 48 kHz** and **34 MB at
+  192 kHz** for a 10 s impulse response with the main input only, plus about **8 MB (48 kHz) or
+  31 MB (192 kHz)** for each active sidechain (measured with `Convolver::prepare` and in the
+  plugin, MB = 10^6 bytes). The plugin sizes the convolution by the buses the host enables: a
+  sidechain counts once its bus has channels, so with all three count about **35 MB at 48 kHz
+  and 126 MB at 192 kHz** per instance. Impulse responses and kernels come on top; their size
+  depends on the room and is limited by the memory budget.
 - **State.** The plugin state has a version (`stateFormat`, now 1) and embeds generated rooms.
   It reads states of NoWave 0.9.2, always saves format 1 and loads a state of a newer format as
   far as it understands it, with a warning in the log. Older versions may not read a state you

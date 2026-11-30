@@ -50,6 +50,19 @@ bool carriesSignal(const float* path, int length) noexcept
             return true;
     return false;
 }
+
+// Engine sources with an audio input: both slots of the main group and of every sidechain whose bus
+// has channels (review R4a-M1, decision F9 B: only they get the convolver's FFT delay lines).
+constexpr std::uint32_t kMainInputs = (1u << kSlotsPerGroup) - 1u;
+
+std::uint32_t activeInputsOf(const BusChannels& in) noexcept
+{
+    std::uint32_t inputs = kMainInputs;
+    for (int bus = 1; bus < routing::kMaxBuses; ++bus)
+        if (in.of(bus) > 0)
+            inputs |= kMainInputs << (kSlotsPerGroup * bus);
+    return inputs;
+}
 } // namespace
 
 void PowerPreservingDownmix::prepare(double sampleRate) noexcept
@@ -264,6 +277,24 @@ bool EngineAudioBridge::LayoutStore::find(std::uint64_t serial, RoutingLayout& l
     return false;
 }
 
+bool EngineAudioBridge::LayoutStore::newest(std::uint64_t& serial, RoutingLayout& layout) const noexcept
+{
+    // Serials grow with every published IR: the largest stored one is the newest pair.
+    std::uint64_t newestWord = 0;
+    for (const auto& place : places)
+    {
+        const std::uint64_t word = place.load(std::memory_order_acquire);
+        if ((word >> kSerialShift) > (newestWord >> kSerialShift))
+            newestWord = word;
+    }
+    if (newestWord == 0)
+        return false;
+    serial = newestWord >> kSerialShift;
+    layout.slotMask = static_cast<std::uint8_t>(newestWord & 0xff);
+    layout.twoReceivers = (newestWord & 0x100) != 0;
+    return true;
+}
+
 // --- EngineAudioBridge -------------------------------------------------------------------------
 
 EngineConfig EngineAudioBridge::defaultConfig()
@@ -273,6 +304,7 @@ EngineConfig EngineAudioBridge::defaultConfig()
     config.maxBlockSize = 512;
     config.numSources = kNumSources;
     config.numReceivers = kNumReceivers;
+    config.activeInputs = kMainInputs; // prepare() adds the sidechains whose bus has channels
     // maxIrSeconds, memoryBudgetBytes, normalization and cpuThreads keep the defaults of
     // decisions E2 (10 s, 1 GiB), E1 (per receiver, per source group P3-Q2) and E5 (half of the
     // cores).
@@ -303,6 +335,9 @@ EngineAudioBridge::EngineAudioBridge(EngineConfig config)
 {
     config.numSources = kNumSources;
     config.numReceivers = kNumReceivers;
+    // Until prepare() names the buses only the main input (no delay lines for 6 sidechain slots at
+    // construction, e.g. while a host loads a project with many instances).
+    config.activeInputs = kMainInputs;
     for (auto& g : gain)
         g.jump(1.0f);
     for (auto& g : requestedGain)
@@ -345,7 +380,8 @@ bool EngineAudioBridge::prepare(double sampleRate, int maxBlockSize, BusChannels
     if (!in.valid() || numOutputs < 1 || numOutputs > routing::kMaxHostChannels || maxBlockSize < kMinBlockSize
         || maxBlockSize > kMaxBlockSize)
         return false;
-    if (!engine_->prepare(sampleRate, maxBlockSize))
+    // Delay lines only for the buses with channels (F9 B); at the same rate the IR keeps playing.
+    if (!engine_->prepare(sampleRate, maxBlockSize, activeInputsOf(in)))
         return false;
     if (maxBlockSize != blockSize)
     {
@@ -367,13 +403,14 @@ bool EngineAudioBridge::prepare(double sampleRate, int maxBlockSize, BusChannels
     outputs = numOutputs;
 
     // Routing state: blends finish; the routing of the IR that plays now stays (a new sample rate
-    // plays silence until the resynthesised IR fades in, which then switches at once).
+    // plays silence until the resynthesised IR fades in, which then switches at once). New inputs
+    // end a running kernel switch at once (as reset()): then the routing of the new set applies.
     for (auto& ramp : split)
         ramp.jump(ramp.target);
     for (std::size_t g = 0; g < gain.size(); ++g)
         gain[g].jump(requestedGain[g].load(std::memory_order_relaxed));
     secondReceiver.jump(secondReceiver.target);
-    lastAudible = engine_->audibleIrSerial();
+    followAtOnce();
 
     prepared = true;
     engine_->start();
@@ -457,11 +494,34 @@ void EngineAudioBridge::followIrSerial() noexcept
     lastAudible = audible;
     if (audible == 0)
         return; // silence plays (new sample rate, failed pass): the routing does not matter
+    takeRouting(audible, fromSilence);
+}
+
+// Audio thread: the set that plays from now on took over without a crossfade (reset(), new
+// inputs in prepare()): its routing applies at once.
+void EngineAudioBridge::followAtOnce() noexcept
+{
+    const std::uint64_t audible = engine_->audibleIrSerial();
+    if (audible == lastAudible)
+        return;
+    lastAudible = audible;
+    if (audible != 0)
+        takeRouting(audible, true);
+}
+
+// The routing of the IR `audible`. Its pair can be gone (review R4a-M2): passes follow each other
+// at debounce plus trace time, and while a set warms up (up to Convolver::kMaxWarmUpSamples) the
+// IR callback may store kPlaces newer pairs. Then the newest pair applies: its IR is the one that
+// waits and plays next, so the routing is right at the latest when it becomes audible and never
+// stays on a layout older than every stored one.
+void EngineAudioBridge::takeRouting(std::uint64_t audible, bool atOnce) noexcept
+{
     RoutingLayout layout;
-    if (!layouts.find(audible, layout))
-        return; // overwritten by 4 newer IRs (cannot happen within the 40 ms debounce): keep
-    adopt(layout, fromSilence);
-    routedSerial.store(audible, std::memory_order_relaxed);
+    std::uint64_t serial = audible;
+    if (!layouts.find(audible, layout) && !layouts.newest(serial, layout))
+        return; // nothing stored yet: keep
+    adopt(layout, atOnce);
+    routedSerial.store(serial, std::memory_order_relaxed);
 }
 
 bool EngineAudioBridge::blending() const noexcept
@@ -603,16 +663,6 @@ void EngineAudioBridge::reset() noexcept
         ramp.jump(ramp.target);
     secondReceiver.jump(secondReceiver.target);
     // The set that plays from now on (it may have taken over without a crossfade).
-    const std::uint64_t audible = engine_->audibleIrSerial();
-    if (audible != lastAudible)
-    {
-        lastAudible = audible;
-        RoutingLayout layout;
-        if (audible != 0 && layouts.find(audible, layout))
-        {
-            adopt(layout, true);
-            routedSerial.store(audible, std::memory_order_relaxed);
-        }
-    }
+    followAtOnce();
 }
 } // namespace nowave::juce_adapter

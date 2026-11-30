@@ -1,13 +1,16 @@
 // Building blocks of the JUCE adapter NoWave::juce and the plugin's audio chain (phase-1 P11,
 // phase-3 P3-07): channel routing (plan 3.8 with the power-preserving downmix, one source group per
-// bus), the routing switch together with the IR (review R2-5a), the 4 input buses, the source gains,
-// the lifecycle of the parameter thread and of the engine thread (R2-5b, P3-Q12), the device menu,
-// the status line and the allocation-free EQ (same coefficients as juce::dsp::IIR).
+// bus), the routing switch together with the IR (review R2-5a, overwritten pairs R4a-M2), the 4
+// input buses and the convolver inputs sized by them (R4a-M1), the source gains, the lifecycle of
+// the parameter thread and of the engine thread (R2-5b, P3-Q12), the device menu, the status line
+// and the allocation-free EQ (same coefficients as juce::dsp::IIR).
 
 #include "MallocCounter.h"
 #include "audio/ChannelEQ.h"
 #include "support/AllocationCounter.h"
+#include "support/ProcessMemory.h"
 
+#include <nowave/convolution/Convolver.h>
 #include <nowave/juce/DeviceMenu.h>
 #include <nowave/juce/EngineAudioBridge.h>
 #include <nowave/juce/ParameterBridge.h>
@@ -18,12 +21,15 @@
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -848,6 +854,299 @@ TEST_CASE("EngineAudioBridge::release() stops the simulation thread, prepare() s
     while (bridge.engine().status().traces == traces && std::chrono::steady_clock::now() < again)
         std::this_thread::sleep_for(5ms);
     CHECK(bridge.engine().status().traces == traces + 1);
+}
+
+// --- Review R4a: overwritten routing pairs (M2) and convolver inputs sized by the buses (M1) ---
+
+namespace
+{
+// Waits (without audio, so a set that warms up stays in its warm-up) until an IR newer than the
+// current one is published.
+bool waitNewIr(const EngineAudioBridge& bridge, std::uint64_t before)
+{
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 60s;
+    while (bridge.engine().publishedIrSerial() == before)
+    {
+        if (std::chrono::steady_clock::now() > deadline)
+            return false;
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
+// Process memory in MB (1e6 bytes), nullopt if the system does not report it.
+std::optional<double> memoryMb()
+{
+    const auto bytes = test::processMemoryBytes();
+    if (!bytes)
+        return std::nullopt;
+    return static_cast<double>(*bytes) / 1.0e6;
+}
+
+// FFT delay lines of one source group (2 slots) for the longest IR: about 2 floats per IR sample.
+double sourceGroupMb(double sampleRate)
+{
+    return 2.0 * 2.0 * sizeof(float) * kMaxIrSeconds * sampleRate / 1.0e6;
+}
+
+// Waits until the first pass of the started thread has ended without a room (its compute device
+// exists from then on, so it does not count towards a later memory reading).
+bool waitNoRoom(const EngineAudioBridge& bridge)
+{
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    while (bridge.engine().status().status != SimulationStatus::NoRoom)
+    {
+        if (std::chrono::steady_clock::now() > deadline)
+            return false;
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+} // namespace
+
+TEST_CASE("Routing of an IR whose pair was overwritten while it warmed up: the newest pair applies, the right "
+          "channel does not stay silent (R4a-M2)",
+          "[plugin][serial]")
+{
+    std::mutex setupMutex;
+    SimulationSetup setup = setupOf(OutputType::Vocal, InputType::Ears);
+    EngineAudioBridge bridge;
+    bridge.engine().setDevice(DeviceId::cpu());
+    ParameterBridge params(bridge.engine(), [&]
+                           {
+                               const std::lock_guard<std::mutex> lock(setupMutex);
+                               return setup;
+                           });
+    bridge.engine().setScene(RoomPresets::createMesh(RoomPresetId::Studio));
+    REQUIRE(bridge.prepare(kRate, 512, 1, 2));
+
+    const auto input = noise(41u, 512 * 16);
+    std::array<std::vector<float>, 2> out { std::vector<float>(512), std::vector<float>(512) };
+    long long position = 0;
+    std::array<double, 2> energy {};
+    const auto play = [&](int n)
+    {
+        const auto offset = static_cast<std::size_t>(position % (512 * 15));
+        const float* in[1] { input.data() + offset };
+        float* o[2] { out[0].data(), out[1].data() };
+        bridge.process(in, o, n);
+        for (std::size_t ch = 0; ch < 2; ++ch)
+            energy[ch] += powerOf(out[ch].data(), 0, n) * n;
+        position += n;
+    };
+    const auto change = [&](auto edit)
+    {
+        const std::uint64_t before = bridge.engine().publishedIrSerial();
+        {
+            const std::lock_guard<std::mutex> lock(setupMutex);
+            edit(setup);
+        }
+        params.push();
+        return waitNewIr(bridge, before);
+    };
+
+    // T1: Ears (two receivers), played until no newer IR waits and the crossfade has ended.
+    REQUIRE(waitRouted(bridge, 0, [&] { play(512); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // a pass still due ends now
+    for (int i = 0; i < 400 && bridge.engine().audibleIrSerial() != bridge.engine().publishedIrSerial(); ++i)
+        play(512);
+    for (int i = 0; i < 20; ++i)
+        play(512);
+    const std::uint64_t ears = bridge.engine().audibleIrSerial();
+    REQUIRE(ears == bridge.engine().publishedIrSerial());
+    REQUIRE(bridge.routingSerial() == ears);
+
+    // T2: the microphone (one receiver). One tick picks it up; its warm-up starts.
+    REQUIRE(change([](SimulationSetup& s) { s.inputType = InputType::Microphone; }));
+    const std::uint64_t microphone = bridge.engine().publishedIrSerial();
+    play(EngineAudioBridge::kRoutingTickSamples);
+    REQUIRE(bridge.engine().audibleIrSerial() == ears);
+    // T3 .. T6 while T2 warms up (no audio, so the warm-up does not advance): with T2 these are 5
+    // IRs, one more than the 4 places of the routing store, so T2's pair is overwritten.
+    for (int k = 1; k <= 4; ++k)
+        REQUIRE(change([k](SimulationSetup& s) { s.source.position.z = 0.05f * static_cast<float>(k); }));
+    const std::uint64_t newest = bridge.engine().publishedIrSerial();
+    REQUIRE(newest >= microphone + 4);
+    REQUIRE(bridge.engine().audibleIrSerial() == ears);
+
+    // T2 becomes audible (its crossfade starts) ...
+    for (int i = 0; i < 4000 && bridge.engine().audibleIrSerial() == ears; ++i)
+        play(EngineAudioBridge::kRoutingTickSamples);
+    REQUIRE(bridge.engine().audibleIrSerial() == microphone);
+    // ... and plays alone after the crossfade and the receiver blend, while T6 warms up.
+    const int fade = static_cast<int>(std::lround(Convolver::kCrossfadeSeconds * kRate));
+    for (int done = 0; done < fade + 2 * EngineAudioBridge::kReceiverDropSamples;
+         done += EngineAudioBridge::kRoutingTickSamples)
+        play(EngineAudioBridge::kRoutingTickSamples);
+    energy = {};
+    for (int i = 0; i < 8; ++i)
+        play(EngineAudioBridge::kRoutingTickSamples);
+    REQUIRE(bridge.engine().audibleIrSerial() == microphone); // still T2 (T6 not yet audible)
+
+    std::printf("R4a-M2: T2 audible with T%llu's routing; left %+.2f dB, right %+.2f dB\n",
+                static_cast<unsigned long long>(bridge.routingSerial() - microphone + 2), db(energy[0] / 512.0),
+                db(energy[1] / 512.0));
+    INFO("routing serial " << bridge.routingSerial() << ", audible " << microphone << ", newest " << newest);
+    CHECK(bridge.routingSerial() == newest);
+    REQUIRE(energy[0] > 0.0);
+    // One receiver on a stereo output: the right channel repeats the left one, it is not the silent
+    // second receiver of the Ears routing.
+    CHECK(energy[1] == energy[0]);
+}
+
+TEST_CASE("Convolver inputs follow the buses: the main input alone holds one source group, sidechains with "
+          "channels add theirs (R4a-M1, F9 B)",
+          "[plugin][buses][memory]")
+{
+    if (!memoryMb())
+        SKIP("the system does not report the process memory");
+    BusChannels mainOnly;
+    mainOnly.main = 2;
+    BusChannels oneSidechain = mainOnly;
+    oneSidechain.sidechain = { 2, 0, 0 };
+    BusChannels allSidechains = mainOnly;
+    allSidechains.sidechain = { 2, 1, 2 };
+    for (const double rate : { 48000.0, 192000.0 })
+    {
+        INFO(rate << " Hz");
+        const double group = sourceGroupMb(rate);
+        {
+            // The first bridge of a process also pays one-time costs: on Windows about 18 MB at its
+            // first prepare() (which starts the simulation thread), still held after the bridge is
+            // destroyed, independent of the buses. A throwaway bridge pays them, with its steps
+            // printed; the bridge measured below then shows its own memory.
+            const double c0 = *memoryMb();
+            auto cold = std::make_unique<EngineAudioBridge>();
+            const double c1 = *memoryMb();
+            cold->engine().setDevice(DeviceId::cpu());
+            REQUIRE(cold->prepare(rate, 512, mainOnly, 2));
+            const double c2 = *memoryMb();
+            REQUIRE(waitNoRoom(*cold));
+            const double c3 = *memoryMb();
+            cold.reset();
+            std::printf("R4a-M1 throwaway bridge at %.0f Hz: constructed +%.1f MB, prepared +%.1f MB, after its first "
+                        "pass +%.1f MB, destroyed +%.1f MB\n",
+                        rate, c1 - c0, c2 - c0, c3 - c0, *memoryMb() - c0);
+        }
+        const double start = *memoryMb();
+        auto bridge = std::make_unique<EngineAudioBridge>();
+        bridge->engine().setDevice(DeviceId::cpu());
+        REQUIRE(bridge->prepare(rate, 512, mainOnly, 2));
+        REQUIRE(waitNoRoom(*bridge));
+        const double alone = *memoryMb() - start;
+        REQUIRE(bridge->prepare(rate, 512, oneSidechain, 2));
+        const double withOne = *memoryMb() - start;
+        REQUIRE(bridge->prepare(rate, 512, allSidechains, 2));
+        const double withAll = *memoryMb() - start;
+        REQUIRE(bridge->prepare(rate, 512, mainOnly, 2));
+        const double back = *memoryMb() - start;
+        bridge.reset();
+        std::printf("R4a-M1 bridge at %.0f Hz: main input %.1f MB, + sidechain 1 %.1f MB, + all 3 sidechains %.1f MB, "
+                    "back to the main input %.1f MB (one source group %.1f MB)\n",
+                    rate, alone, withOne, withAll, back, group);
+        WARN("R4a-M1 " << rate << " Hz: main " << alone << " MB, +SC1 " << withOne << " MB, all " << withAll
+                       << " MB, back " << back << " MB");
+        // The main group's delay lines plus the rest of the convolver (FFT outputs, ring); before
+        // F9 B all 4 groups, about 4 x group (35 MB at 48 kHz in the convolver test).
+        CHECK(alone <= 1.5 * group + 2.0);
+        CHECK(withOne >= alone + 0.7 * group);
+        CHECK(withOne <= alone + 1.3 * group);
+        CHECK(withAll >= alone + 2.6 * group);
+        CHECK(back <= alone + 0.5 * group + 2.0);
+    }
+}
+
+TEST_CASE("A sidechain bus gets channels: prepare at the same rate sizes the inputs, the IR plays on from the "
+          "first sample (R4a-M1, F9 B)",
+          "[plugin][buses][memory]")
+{
+    const ParameterBridge::Setup setup = withSidechain(OutputType::Vocal, 1, true, OutputType::Vocal);
+    EngineAudioBridge bridge;
+    bridge.engine().setDevice(DeviceId::cpu());
+    ParameterBridge params(bridge.engine(), [&] { return setup; });
+    bridge.engine().setScene(RoomPresets::createMesh(RoomPresetId::Studio));
+    BusChannels buses;
+    buses.main = 1; // the sidechain bus has no channels yet: its slots get no input
+    REQUIRE(bridge.prepare(kRate, 512, buses, 2));
+
+    constexpr int kLength = 512 * 8;
+    const auto mainIn = noise(31u, kLength);
+    const auto sideIn = noise(32u, kLength);
+    std::array<std::vector<float>, 2> out { std::vector<float>(kLength), std::vector<float>(kLength) };
+    const auto play = [&](bool sidechain)
+    {
+        for (int pos = 0; pos < kLength; pos += 512)
+        {
+            const float* mainBus[1] { mainIn.data() + pos };
+            const float* sideBus[1] { sideIn.data() + pos };
+            const float* const* busIn[4] { mainBus, sidechain ? sideBus : nullptr, nullptr, nullptr };
+            float* o[2] { out[0].data() + pos, out[1].data() + pos };
+            bridge.process(busIn, o, 512);
+        }
+    };
+    REQUIRE(waitRouted(bridge, 0, [&] { play(false); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // a pass still due ends now
+    for (int i = 0; i < 100 && bridge.engine().audibleIrSerial() != bridge.engine().publishedIrSerial(); ++i)
+        play(false);
+    play(false); // past the crossfade
+    const auto irs = bridge.engine().impulseResponses();
+    REQUIRE(irs != nullptr);
+    const std::uint64_t audible = bridge.engine().audibleIrSerial();
+    REQUIRE(audible == bridge.engine().publishedIrSerial());
+    const std::uint64_t routed = bridge.routingSerial();
+    REQUIRE(EngineAudioBridge::routingOf(*irs).slotMask == 0x05); // main: slot 0, sidechain 1: slot 2
+
+    // The host changes the buses while inactive (releaseResources: release() and reset()).
+    bridge.release();
+    bridge.reset();
+    const auto before = memoryMb(); // the stopped thread has freed its compute device
+    buses.sidechain[0] = 1;
+    REQUIRE(bridge.prepare(kRate, 512, buses, 2));
+    const auto after = memoryMb();
+    play(true);
+
+    // No resynthesis, no new kernel set: the same IR plays with the same routing.
+    CHECK(bridge.engine().impulseResponses() == irs);
+    CHECK(bridge.engine().audibleIrSerial() == audible);
+    CHECK(bridge.routingSerial() == routed);
+    if (before && after)
+    {
+        std::printf("R4a-M1: sidechain 1 gets channels: +%.1f MB (one source group %.1f MB)\n", *after - *before,
+                    sourceGroupMb(kRate));
+        CHECK(*after - *before >= 0.7 * sourceGroupMb(kRate));
+        CHECK(*after - *before <= 1.3 * sourceGroupMb(kRate) + 1.0);
+    }
+
+    // From the first sample on: the direct convolution of the new inputs (both slots of a group get
+    // the mono bus) with the playing IR; nothing of the old delay lines, no gap, no jump.
+    const auto reference = [&](int n)
+    {
+        double sum = 0.0;
+        for (int s = 0; s < 4; ++s)
+        {
+            const float* x = s < 2 ? mainIn.data() : sideIn.data();
+            const float* h = irs->path(0, s);
+            for (int k = 0; k <= n && k < irs->length; ++k)
+                sum += static_cast<double>(h[k]) * x[n - k];
+        }
+        return sum;
+    };
+    double peak = 0.0;
+    double worst = 0.0;
+    for (int n = 0; n < kLength; ++n)
+    {
+        const double expected = reference(n);
+        peak = std::max(peak, std::abs(expected));
+        worst = std::max(worst, std::abs(expected - out[0][static_cast<std::size_t>(n)]));
+    }
+    std::printf("R4a-M1: after the new prepare the output differs from the direct convolution by %.1f dB of its "
+                "peak\n",
+                db(worst * worst / (peak * peak)));
+    REQUIRE(peak > 0.0);
+    CHECK(worst <= 1.0e-3 * peak);
+    CHECK(out[1] == out[0]); // one receiver on a stereo output
 }
 
 TEST_CASE("Device menu: Automatic first, every device, numbered duplicates", "[plugin][devices]")

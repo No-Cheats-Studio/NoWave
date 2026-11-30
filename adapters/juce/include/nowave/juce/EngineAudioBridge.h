@@ -131,7 +131,14 @@ void dry(const float* const* in, int inputs, float* const* out, int outputs, int
  * crossfade (until then it is still fading in), equal-power on a stereo output; a receiver that
  * goes away at once within kReceiverDropSamples, while it still fades out. Coming from silence (no IR played) the routing
  * switches at once. While a new IR is pending or a blend runs, the engine is called in pieces of at
- * most kRoutingTickSamples, so a crossfade start is seen within that many samples.
+ * most kRoutingTickSamples, so a crossfade start is seen within that many samples. If the pair of
+ * the IR that becomes audible was overwritten (more than 4 IRs published while one warms up,
+ * review R4a-M2), the newest stored pair applies: its IR plays next.
+ *
+ * Inputs (review R4a-M1, decision F9 B): only the slots of the main bus and of the sidechains with
+ * channels get an engine input and with it the convolver's FFT delay lines (about 3.8 MB per slot
+ * at 48 kHz with 10-s IRs); prepare() sizes them from BusChannels, the constructor for the main
+ * bus only. A sidechain without channels is silent anyway.
  *
  * Source gains (sidechains, P3-08): setSourceGain() from any thread; the audio thread ramps to
  * the new gain linearly over kCrossfadeSeconds. The main input (group 0) has the gain 1.
@@ -150,10 +157,16 @@ public:
     /** Blend length when a receiver goes away (it fades out with the old IR). */
     static constexpr int kReceiverDropSamples = 64;
 
-    /** Engine configuration of the plugin: 8 x 2 paths, 48 kHz, 512 samples, decisions E1, E2, E5. */
+    /**
+     * Engine configuration of the plugin: 8 x 2 paths, inputs of the main bus, 48 kHz, 512
+     * samples, decisions E1, E2, E5.
+     */
     static EngineConfig defaultConfig();
 
-    /** Throws std::invalid_argument if the engine rejects the configuration. */
+    /**
+     * numSources, numReceivers and activeInputs (main bus) are set by the bridge. Throws
+     * std::invalid_argument if the engine rejects the configuration.
+     */
     explicit EngineAudioBridge(EngineConfig config = defaultConfig());
     ~EngineAudioBridge();
 
@@ -167,7 +180,9 @@ public:
      * Not real-time. Prepares the engine (a new sample rate synthesises the IR again, without a
      * new trace), allocates the buffers for maxBlockSize samples and starts the simulation thread
      * (again after release()). `in` are the input bus widths, numOutputs the output width (1 or 2).
-     * False for values out of range.
+     * Engine inputs exist for the main bus and the sidechains with channels; other widths at the
+     * same rate re-size the delay lines and forget the input history as reset() does, while the IR
+     * keeps playing (no resynthesis). False for values out of range. May throw std::bad_alloc.
      */
     bool prepare(double sampleRate, int maxBlockSize, BusChannels in, int numOutputs);
     /** prepare() with the main input only (numInputs channels, no sidechains). */
@@ -258,6 +273,8 @@ private:
         static constexpr int kPlaces = 4;
         void push(std::uint64_t serial, RoutingLayout layout) noexcept;
         bool find(std::uint64_t serial, RoutingLayout& layout) const noexcept;
+        /** The stored pair with the largest serial; false while the store is empty. */
+        bool newest(std::uint64_t& serial, RoutingLayout& layout) const noexcept;
         std::uint64_t latest() const noexcept { return latestSerial.load(std::memory_order_acquire); }
 
     private:
@@ -267,6 +284,8 @@ private:
     };
 
     void followIrSerial() noexcept;
+    void followAtOnce() noexcept;
+    void takeRouting(std::uint64_t audible, bool atOnce) noexcept;
     void adopt(RoutingLayout layout, bool atOnce) noexcept;
     bool blending() const noexcept;
     void routeInputs(const float* const* const* busIn, int pos, int numSamples) noexcept;
