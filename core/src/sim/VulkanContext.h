@@ -16,6 +16,11 @@ namespace nowave
  * Loads the Vulkan loader once per process (volkInitialize). Returns false if no loader is
  * installed or the test hook NOWAVE_FORCE_NO_VULKAN=1 is set; then there are no GPU devices.
  * Thread-safe. Not for the audio thread.
+ *
+ * macOS: Vulkan runs on Metal through MoltenVK (bundled version 1.4.2), which needs macOS 12 or
+ * newer. NoWave itself targets macOS 11; there, or if no loader or MoltenVK can be loaded
+ * (a library or SDK without MoltenVK next to it and without a system Vulkan loader), this
+ * returns false or no device is found and the simulation falls back to the CPU raytracer.
  */
 bool loadVulkanLoader() noexcept;
 

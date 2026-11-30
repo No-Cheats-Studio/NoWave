@@ -10,13 +10,14 @@ it, without adding latency. It is a product of [No Cheats](https://no-cheats.de)
 
 It comes in three forms from one code base:
 
-- **Plugin**: VST3 and Standalone application (JUCE).
+- **Plugin**: VST3, Audio Unit (macOS) and a Standalone application (JUCE), plus the command-line
+  renderer `nowave-cli`.
 - **`NoWave::core`**: a C++20 library without any plugin framework (scene, simulation,
   synthesis, convolution, engine).
 - **`NoWave::c` / `NoWave::c_shared`**: a C API (`nw_` prefix) over the engine, as a static and
   a shared library.
 
-> **Status: 0.9.x, on the way to 1.0.** The current version is 0.9.2 (end of phase 2 of the
+> **Status: 0.9.x, on the way to 1.0.** The current version is 0.9.3 (end of phase 3 of the
 > 1.0 roadmap). Interfaces may still change; the C API makes no ABI or API promise before 2.0.
 > Build and tests are verified on Windows. Linux and macOS are set up in CI and in the presets
 > but are not yet verified on real systems. Anything not listed under *Features* is not
@@ -24,7 +25,7 @@ It comes in three forms from one code base:
 
 ## Features
 
-State of phase 2:
+State of phase 3:
 
 - **Raytracing** of the room on a Vulkan GPU or on the CPU. NoWave has its own CPU raytracer
   that mirrors the compute shader, so it also runs on machines without a usable GPU. Vulkan is
@@ -34,8 +35,9 @@ State of phase 2:
 - **Zero-latency convolution** (partitioned FFT with PFFFT) with a lock-free handover of new
   impulse responses and a 25 ms crossfade.
 - **Level-neutral output**: the impulse response is normalised per receiver.
-- **Up to 8 sources and 8 receivers** in the core and the C API. The plugin works with mono or
-  stereo in and out.
+- **Up to 8 sources and 8 receivers** in the core and the C API. The plugin has a main input
+  (mono or stereo) and up to three optional stereo **sidechain inputs**, each a separate source
+  group in the room (8 input channels in total), and a stereo output.
 - **Impulse-response length** up to 10 s at 44.1 to 192 kHz, limited by a memory budget.
 - **Rooms**: six built-in presets (Treated Studio, Concert Hall, Glass Atrium, Living Room,
   Underground Garage, Classroom), generated rooms and your own `.obj` or `.fbx` files.
@@ -50,7 +52,12 @@ State of phase 2:
 - **Device choice**: automatic, a specific GPU or the CPU; a status line shows what ran.
 - **Plugin**: 3D room view with optional ray display, ray density and bounce settings,
   per-channel EQ, input and output gain, dry/wet.
+- **Standalone** with its own audio host, a routing matrix and level meters, see below.
+- **`nowave-cli`**: renders audio files through a room without a window, see below.
+- **Versioned plugin state** (format 1) that embeds generated rooms and still reads 0.9.2 states.
 - **C API** with a C11 round-trip test.
+- **Library SDK**: an installable CMake package (`find_package(NoWave)`) for Windows, Linux and
+  macOS, see below.
 - **CI** on Windows, Linux and macOS (`.github/workflows/ci.yml`).
 
 ## Build
@@ -69,7 +76,7 @@ downloaded by CMake (`FetchContent`) on the first configure.
 |---|---|---|
 | Windows (Visual Studio, Vulkan SDK with `VK_SDK_PATH`) | `cmake --preset windows-release` | `cmake --build --preset windows-release` |
 | Linux | `cmake --preset linux-release` | `cmake --build --preset linux-release --parallel 2` |
-| macOS (Apple Silicon, arm64) | `cmake --preset macos-release` | `cmake --build --preset macos-release` |
+| macOS (universal, arm64 and x86_64, target 11.0) | `cmake --preset macos-release` | `cmake --build --preset macos-release` |
 
 `build.bat` runs the Windows steps. `test.bat` starts the Standalone and builds it first if
 needed. Further presets: `windows-debug`, and `ci-windows`, `ci-linux`, `ci-macos` (plugin, C API
@@ -482,13 +489,129 @@ Without a room, or until the first impulse response is ready, the dry signal pas
 the plugin reports the longest possible tail (10 s) to the host, so hosts that ask only once do
 not cut the reverb.
 
+## Sidechains and hosts
+
+The plugin has a main input and three optional stereo sidechain inputs. Each enabled sidechain
+(`sc1_enabled` to `sc3_enabled`, off by default) is a source group of its own with its own pose
+in the room, so the main signal and up to three more signals sound in the same room. A sidechain
+the host does not enable stays silent.
+
+> **Not tested in real hosts yet.** The bus layouts are tested in-process, and `auval` runs in CI
+> on macOS. The optional sidechains have not been tried in real DAWs, so expect to check them
+> yourself:
+>
+> - **Logic Pro (Audio Unit):** Logic offers only one sidechain input to an Audio Unit, so only
+>   sidechain 1 can be reached there.
+> - **Reaper:** the sidechain channels are channels 3 to 8 of the track; give the track enough
+>   channels and route the sources to them.
+> - **Cubase and others:** enable the sidechain input of the plugin in the host first; without
+>   that the host gives the plugin no signal on that bus.
+
+## Standalone
+
+The Standalone application has its own audio host (not the generic JUCE wrapper) with a menu
+bar:
+
+- **Audio**: audio settings, a **routing matrix** from the device inputs to the plugin's 8 input
+  channels (main input and sidechains) and from the plugin to the device outputs, and **level
+  meters** at the device inputs, the 8 source channels and the outputs.
+- **File**: render an audio file or a batch of files through the current room, save and load
+  state files, reset to the default state.
+- **Inputs are muted at start** (menu item *Mute Audio Input*, on by default) so that a
+  microphone and speakers cannot feed back. Switch it off to hear the live input.
+- **ASIO is not supported.** NoWave does not include the ASIO SDK.
+- `NoWave --smoke` starts the host without a window or a device and exits (used by the tests).
+
+The Standalone is functional but not designed yet; the interface follows in a later phase.
+
+## Command line: `nowave-cli`
+
+`nowave-cli` renders files through a room without a window. It is part of the Windows, Linux and
+macOS packages.
+
+```
+nowave-cli render --in <main.wav|aiff> [--sc1 <file>] [--sc2 <file>] [--sc3 <file>] --out <file>
+                  [--state <file> | --preset <key> | --scene <scene.json>]
+                  [--device auto|cpu|gpu:<uuid>]
+                  [--tail auto|<seconds>] [--format wav24|wav32f|aiff24]
+                  [--timeout <seconds>] [--overwrite]
+nowave-cli batch  --in <file>... --out-dir <folder> [same options without --out and --sc1..3]
+nowave-cli list-presets | list-devices | --version | --help
+```
+
+- Reads and writes WAV and AIFF only. Without `--state`, `--preset` and `--scene` the preset
+  `studio` is used; the three exclude each other.
+- A `--sc<n>` file switches sidechain *n* on.
+- `--device` overrides the device stored in a state file (unless that says `auto`).
+- Exit codes: **0** ok, **1** usage error, **2** file or format error, **3** simulation error or
+  timeout, **4** cancelled (Ctrl+C).
+- Without a usable GPU, and without a display on Linux, it renders on the CPU.
+
+## Library SDK
+
+The release has an SDK package per system (Windows: Release and Debug in one folder; Linux and
+macOS: Release, macOS universal) with the headers, the libraries, a CMake package, the examples
+and the licence texts. Use it with `find_package`:
+
+```cmake
+find_package(NoWave CONFIG REQUIRED)        # -DCMAKE_PREFIX_PATH=<SDK folder>
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE NoWave::core)   # or NoWave::c / NoWave::c_shared
+```
+
+On Windows the Debug libraries carry a `d` postfix (`nowave_c_sharedd.dll`); CMake picks the
+configuration of your project. The ready-made SDK needs no Vulkan SDK. Building NoWave from
+source through `FetchContent` (see *Use the library*) **does**: it needs the Vulkan SDK (headers
+and `glslc`). The programs in `examples/` build against the SDK (`cpp`, `c`) or as a
+`FetchContent` subproject (`fetchcontent`); each prints the length of a simulated impulse response.
+
+## Platform notes
+
+- **GPU on macOS 12 and newer, CPU below.** On macOS, Vulkan runs on Metal through MoltenVK
+  (1.4.2), which needs macOS 12. NoWave itself targets macOS 11 and uses the CPU raytracer there,
+  and whenever no Vulkan driver can be loaded. The plugin, Standalone and CLI packages bring
+  MoltenVK with them, and so does the macOS SDK (`libMoltenVK.dylib`, universal). A library you
+  build yourself needs a Vulkan loader or MoltenVK it can find (for example from Homebrew),
+  otherwise it runs on the CPU: the same simulation, only slower.
+- **macOS installation.** The macOS packages are not notarised and carry only an ad-hoc
+  signature. After unpacking, remove the quarantine flag; `INSTALL-macOS.txt` in the package has
+  the command and the folders.
+- **RAM per instance.** The convolution of the library needs about **10 MB at 48 kHz** and
+  **34 MB at 192 kHz** for a 10 s impulse response with the main input only, plus about **8 MB
+  (48 kHz) or 31 MB (192 kHz)** for each active sidechain (measured with `Convolver::prepare`,
+  MB = 10^6 bytes). The plugin of this version sizes the convolution for all three sidechains
+  whether the host enables them or not, so count **up to about 35 MB at 48 kHz and 126 MB at
+  192 kHz** per instance. Impulse responses and kernels come on top; their size depends on the
+  room and is limited by the memory budget.
+- **State.** The plugin state has a version (`stateFormat`, now 1) and embeds generated rooms.
+  It reads states of NoWave 0.9.2, always saves format 1 and loads a state of a newer format as
+  far as it understands it, with a warning in the log. Older versions may not read a state you
+  saved with 0.9.3.
+
+## Security notes
+
+A plugin state or a preset from someone else can name a room file (`.obj`, `.fbx`) and its
+material and texture files. NoWave opens such files only from **local drives, by absolute
+path**. Network paths (`\\server\...`, `//`), `\\?\` and `\\.\` paths, device names (`CON`,
+`NUL`, ...), alternate data streams and links that point outside are rejected, so opening a
+foreign preset does not start a network connection. A rejected material file leaves the default
+material; the editor does not show a warning for it yet. State files are checked for size and
+structure before they are parsed.
+
 ## Releases
 
-*Actions, Build and publish release, Run workflow* builds VST3 and Standalone for Windows and
-Linux. The tag (for example `v0.9.2`) must match the project version in `CMakeLists.txt`. The
-workflow publishes a ZIP and an installer (`.exe`) for Windows and a TAR.GZ and a Debian package
-(`.deb`) for Linux. Every package carries the licence texts of the bundled third-party libraries
-in `THIRD_PARTY_LICENSES/`. The Linux packages are not yet verified on a Linux system.
+*Actions, Build and publish release, Run workflow* builds for Windows, Linux and macOS. The tag
+(for example `v0.9.3`, also `v0.9.3-rc1`) must match the project version in `CMakeLists.txt`.
+The workflow publishes:
+
+- Windows: a ZIP, an installer (`.exe`) and an SDK ZIP.
+- Linux: a TAR.GZ, a Debian package (`.deb`) and an SDK TAR.GZ.
+- macOS: a ZIP (VST3, Audio Unit, Standalone, CLI, `INSTALL-macOS.txt`) and an SDK TAR.GZ.
+
+Every package carries `LICENSE.txt`, `THIRD_PARTY.txt` and the licence texts of the bundled
+third-party libraries (`THIRD_PARTY_LICENSES/`). The tests of the CLI and the packaging check run
+before packing. The Linux and macOS packages and the release run itself are not yet verified on
+real systems.
 
 ## License
 
