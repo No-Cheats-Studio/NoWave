@@ -1,5 +1,7 @@
 #include <nowave/juce/EngineAudioBridge.h>
 
+#include <nowave/convolution/Convolver.h>
+
 #include <juce_core/juce_core.h>
 
 #include <string_view>
@@ -14,10 +16,15 @@ namespace
 {
 constexpr double kInvSqrt2 = 0.70710678118654752440;
 constexpr double kHalf = 0.5;
-// Mono input into two sources (see routing in the header): unscaled.
-constexpr float kMonoToTwoSourcesGain = 1.0f;
+constexpr float kHalfPi = 1.57079632679489661923f;
+// Mono input into two slots (see routing in the header): unscaled.
+constexpr float kMonoToTwoSlotsGain = 1.0f;
 // Below this smoothed power (about -150 dBFS) the gain is kept: silence carries no correlation.
 constexpr double kSilentPower = 1.0e-15;
+
+// LayoutStore word: bits 0-7 slot mask, bit 8 two receivers, bits 9-63 the IR serial.
+constexpr int kSerialShift = 9;
+constexpr std::uint64_t kSerialMask = ~std::uint64_t { 0 } >> kSerialShift;
 
 void copy(float* destination, const float* source, int numSamples) noexcept
 {
@@ -97,34 +104,47 @@ void PowerPreservingDownmix::process(const float* a, const float* b, float* out,
     currentGain = static_cast<float>(gain);
 }
 
+int BusChannels::of(int bus) const noexcept
+{
+    if (bus == 0)
+        return main;
+    if (bus >= 1 && bus <= static_cast<int>(sidechain.size()))
+        return sidechain[static_cast<std::size_t>(bus - 1)];
+    return 0;
+}
+
+bool BusChannels::valid() const noexcept
+{
+    if (main < 1 || main > routing::kMaxHostChannels)
+        return false;
+    return std::all_of(sidechain.begin(), sidechain.end(),
+                       [](int channels) { return channels >= 0 && channels <= routing::kMaxHostChannels; });
+}
+
 namespace routing
 {
-void toSources(const float* const* host, int hostChannels, float* const* sources, int activeSources,
+void toSources(const float* const* host, int hostChannels, float* const* slots, GroupRouting mode,
                int numSamples, PowerPreservingDownmix& downmix) noexcept
 {
     if (numSamples <= 0)
         return;
-    const bool stereo = hostChannels >= 2;
-    if (activeSources >= 2)
+    if (hostChannels <= 0)
     {
-        if (stereo)
-        {
-            copy(sources[0], host[0], numSamples);
-            copy(sources[1], host[1], numSamples);
-        }
-        else
-        {
-            scaled(sources[0], host[0], kMonoToTwoSourcesGain, numSamples);
-            scaled(sources[1], host[0], kMonoToTwoSourcesGain, numSamples);
-        }
+        clear(slots[0], numSamples);
+        clear(slots[1], numSamples);
         return;
     }
-    if (stereo)
-        downmix.process(host[0], host[1], sources[0], numSamples);
+    if (hostChannels == 1)
+    {
+        scaled(slots[0], host[0], kMonoToTwoSlotsGain, numSamples);
+        scaled(slots[1], host[0], kMonoToTwoSlotsGain, numSamples);
+        return;
+    }
+    if (mode == GroupRouting::Split)
+        copy(slots[0], host[0], numSamples);
     else
-        copy(sources[0], host[0], numSamples);
-    for (int s = 1; s < kMaxEmitters; ++s)
-        clear(sources[s], numSamples);
+        downmix.process(host[0], host[1], slots[0], numSamples);
+    copy(slots[1], host[1], numSamples);
 }
 
 void toHost(const float* const* receivers, int activeReceivers, float* const* host, int hostChannels,
@@ -162,6 +182,90 @@ void dry(const float* const* in, int inputs, float* const* out, int outputs, int
 }
 } // namespace routing
 
+// --- Ramp --------------------------------------------------------------------------------------
+
+void EngineAudioBridge::Ramp::jump(float to) noexcept
+{
+    value = to;
+    target = to;
+    step = 0.0f;
+    remaining = 0;
+    delay = 0;
+}
+
+void EngineAudioBridge::Ramp::moveTo(float to, int samples, int after) noexcept
+{
+    after = std::max(after, 0);
+    if (to == value && after == 0)
+    {
+        jump(to);
+        return;
+    }
+    // The value is held during the delay, so the step can be fixed now.
+    samples = std::max(samples, 1);
+    target = to;
+    step = (to - value) / static_cast<float>(samples);
+    remaining = samples;
+    delay = after;
+}
+
+float EngineAudioBridge::Ramp::next() noexcept
+{
+    if (delay > 0)
+        --delay;
+    else if (remaining > 0)
+        value = --remaining == 0 ? target : value + step;
+    return value;
+}
+
+void EngineAudioBridge::Ramp::advance(int samples) noexcept
+{
+    const int held = std::min(std::max(delay, 0), std::max(samples, 0));
+    delay -= held;
+    samples -= held;
+    if (remaining <= 0 || samples <= 0)
+        return;
+    if (samples >= remaining)
+    {
+        jump(target);
+        return;
+    }
+    value += step * static_cast<float>(samples);
+    remaining -= samples;
+}
+
+// --- LayoutStore -------------------------------------------------------------------------------
+
+void EngineAudioBridge::LayoutStore::push(std::uint64_t serial, RoutingLayout layout) noexcept
+{
+    if (serial == 0)
+        return; // 0 means "no IR" and is never a published serial
+    const std::uint64_t word = ((serial & kSerialMask) << kSerialShift)
+                               | (layout.twoReceivers ? std::uint64_t { 0x100 } : std::uint64_t { 0 })
+                               | layout.slotMask;
+    const std::uint32_t place = nextPlace.fetch_add(1, std::memory_order_relaxed) % kPlaces;
+    places[place].store(word, std::memory_order_release); // overwrites the oldest pair
+    latestSerial.store(serial, std::memory_order_release);
+}
+
+bool EngineAudioBridge::LayoutStore::find(std::uint64_t serial, RoutingLayout& layout) const noexcept
+{
+    const std::uint64_t key = serial & kSerialMask;
+    for (const auto& place : places)
+    {
+        const std::uint64_t word = place.load(std::memory_order_acquire);
+        if (word != 0 && (word >> kSerialShift) == key)
+        {
+            layout.slotMask = static_cast<std::uint8_t>(word & 0xff);
+            layout.twoReceivers = (word & 0x100) != 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+// --- EngineAudioBridge -------------------------------------------------------------------------
+
 EngineConfig EngineAudioBridge::defaultConfig()
 {
     EngineConfig config;
@@ -170,21 +274,46 @@ EngineConfig EngineAudioBridge::defaultConfig()
     config.numSources = kNumSources;
     config.numReceivers = kNumReceivers;
     // maxIrSeconds, memoryBudgetBytes, normalization and cpuThreads keep the defaults of
-    // decisions E2 (10 s, 1 GiB), E1 (per receiver) and E5 (half of the cores).
+    // decisions E2 (10 s, 1 GiB), E1 (per receiver, per source group P3-Q2) and E5 (half of the
+    // cores).
     config.log = [](LogLevel, std::string_view message)
     { juce::Logger::writeToLog(juce::String::fromUTF8(message.data(), static_cast<int>(message.size()))); };
     return config;
+}
+
+EngineAudioBridge::RoutingLayout EngineAudioBridge::routingOf(const ImpulseResponseSet& irs) noexcept
+{
+    RoutingLayout layout;
+    const int receivers = std::min(irs.numReceivers, kNumReceivers);
+    const int sources = std::min(irs.numSources, kNumSources);
+    if (irs.length <= 0 || irs.data.size() < static_cast<std::size_t>(irs.numPaths()) * static_cast<std::size_t>(irs.length))
+        return layout;
+    for (int r = 0; r < receivers; ++r)
+        for (int s = 0; s < sources; ++s)
+            if (carriesSignal(irs.path(r, s), irs.length))
+            {
+                layout.slotMask = static_cast<std::uint8_t>(layout.slotMask | (1u << s));
+                if (r >= 1)
+                    layout.twoReceivers = true;
+            }
+    return layout;
 }
 
 EngineAudioBridge::EngineAudioBridge(EngineConfig config)
 {
     config.numSources = kNumSources;
     config.numReceivers = kNumReceivers;
+    for (auto& g : gain)
+        g.jump(1.0f);
+    for (auto& g : requestedGain)
+        g.store(1.0f, std::memory_order_relaxed);
     engine_ = std::make_unique<Engine>(std::move(config));
+    // Simulation thread: the serial of the IR passed in is publishedIrSerial() (P3-05); once
+    // audibleIrSerial() reports it, this pair is already stored (the release follows the callback).
     engine_->setCallbacks({}, [this](std::shared_ptr<const ImpulseResponseSet> irs)
                           {
                               if (irs != nullptr)
-                                  takeLayoutFrom(*irs);
+                                  layouts.push(engine_->publishedIrSerial(), routingOf(*irs));
                           });
 }
 
@@ -196,31 +325,218 @@ EngineAudioBridge::~EngineAudioBridge()
 
 bool EngineAudioBridge::prepare(double sampleRate, int maxBlockSize, int numInputs, int numOutputs)
 {
-    if (numInputs < 1 || numInputs > routing::kMaxHostChannels || numOutputs < 1
-        || numOutputs > routing::kMaxHostChannels || maxBlockSize < kMinBlockSize || maxBlockSize > kMaxBlockSize)
+    BusChannels in;
+    in.main = numInputs;
+    return prepare(sampleRate, maxBlockSize, in, numOutputs);
+}
+
+bool EngineAudioBridge::prepare(double sampleRate, int maxBlockSize, BusChannels in, int numOutputs)
+{
+    if (!in.valid() || numOutputs < 1 || numOutputs > routing::kMaxHostChannels || maxBlockSize < kMinBlockSize
+        || maxBlockSize > kMaxBlockSize)
         return false;
     if (!engine_->prepare(sampleRate, maxBlockSize))
         return false;
     if (maxBlockSize != blockSize)
     {
-        scratch.assign(static_cast<std::size_t>(kNumSources + kNumReceivers) * static_cast<std::size_t>(maxBlockSize),
-                       0.0f);
+        constexpr int rows = kNumSources + kNumReceivers + 1;
+        scratch.assign(static_cast<std::size_t>(rows) * static_cast<std::size_t>(maxBlockSize), 0.0f);
+        const auto row = [&](int index) { return scratch.data() + static_cast<std::size_t>(index) * static_cast<std::size_t>(maxBlockSize); };
         for (int s = 0; s < kNumSources; ++s)
-            sourceRows[s] = scratch.data() + static_cast<std::size_t>(s) * static_cast<std::size_t>(maxBlockSize);
+            sourceRows[s] = row(s);
         for (int r = 0; r < kNumReceivers; ++r)
-            receiverRows[r] = scratch.data() + static_cast<std::size_t>(kNumSources + r) * static_cast<std::size_t>(maxBlockSize);
+            receiverRows[r] = row(kNumSources + r);
+        mixRow = row(kNumSources + kNumReceivers);
         blockSize = maxBlockSize;
     }
-    sourceDownmix.prepare(sampleRate);
+    for (auto& downmix : sourceDownmix)
+        downmix.prepare(sampleRate);
     receiverDownmix.prepare(sampleRate);
-    inputs = numInputs;
+    fadeLength = std::max(1, static_cast<int>(std::lround(Convolver::kCrossfadeSeconds * sampleRate)));
+    buses = in;
     outputs = numOutputs;
+
+    // Routing state: blends finish; the routing of the IR that plays now stays (a new sample rate
+    // plays silence until the resynthesised IR fades in, which then switches at once).
+    for (auto& ramp : split)
+        ramp.jump(ramp.target);
+    for (std::size_t g = 0; g < gain.size(); ++g)
+        gain[g].jump(requestedGain[g].load(std::memory_order_relaxed));
+    secondReceiver.jump(secondReceiver.target);
+    lastAudible = engine_->audibleIrSerial();
+
     prepared = true;
     engine_->start();
     return true;
 }
 
+void EngineAudioBridge::release()
+{
+    engine_->stop();
+}
+
+bool EngineAudioBridge::setSourceGain(int group, float value) noexcept
+{
+    if (group < 1 || group >= routing::kMaxBuses || !std::isfinite(value) || value < 0.0f)
+        return false;
+    requestedGain[static_cast<std::size_t>(group)].store(value, std::memory_order_relaxed);
+    return true;
+}
+
+void EngineAudioBridge::adopt(RoutingLayout layout, bool atOnce) noexcept
+{
+    for (int g = 0; g < routing::kMaxBuses; ++g)
+    {
+        const unsigned slots = (layout.slotMask >> (kSlotsPerGroup * g)) & 0x3u;
+        if (slots == 0)
+            continue; // the group is silent in this IR: its routing does not matter, keep it
+        const float target = slots == 0x1u ? 0.0f : 1.0f; // only the first slot: one emitter
+        Ramp& ramp = split[static_cast<std::size_t>(g)];
+        if (atOnce)
+            ramp.jump(target);
+        else if (target != ramp.target)
+            // After the kernel crossfade: both routings feed the same source with the same power,
+            // but blending them dips the level a little (correlated, not identical signals), and
+            // so does the linear kernel crossfade; one after the other the dips do not add up.
+            ramp.moveTo(target, fadeLength, fadeLength);
+    }
+
+    const float receivers = layout.twoReceivers ? 1.0f : 0.0f;
+    if (atOnce)
+        secondReceiver.jump(receivers);
+    else if (receivers > 0.0f)
+    {
+        // A new receiver fades in with the new kernels: blend it in after the crossfade.
+        if (secondReceiver.target < 1.0f)
+            secondReceiver.moveTo(1.0f, fadeLength, fadeLength);
+    }
+    else if (secondReceiver.target > 0.0f)
+    {
+        // A receiver that goes away fades out with the old kernels: leave it at once.
+        secondReceiver.moveTo(0.0f, kReceiverDropSamples);
+    }
+}
+
+// Audio thread: takes the routing over when the kernel crossfade to its IR starts.
+void EngineAudioBridge::followIrSerial() noexcept
+{
+    const std::uint64_t audible = engine_->audibleIrSerial();
+    if (audible == lastAudible)
+        return;
+    const bool fromSilence = lastAudible == 0; // nothing played: nothing to blend from
+    lastAudible = audible;
+    if (audible == 0)
+        return; // silence plays (new sample rate, failed pass): the routing does not matter
+    RoutingLayout layout;
+    if (!layouts.find(audible, layout))
+        return; // overwritten by 4 newer IRs (cannot happen within the 40 ms debounce): keep
+    adopt(layout, fromSilence);
+    routedSerial.store(audible, std::memory_order_relaxed);
+}
+
+bool EngineAudioBridge::blending() const noexcept
+{
+    if (secondReceiver.active())
+        return true;
+    for (const auto& ramp : split)
+        if (ramp.active())
+            return true;
+    for (const auto& ramp : gain)
+        if (ramp.active())
+            return true;
+    const std::uint64_t latest = layouts.latest();
+    return latest != 0 && latest != lastAudible; // a newer IR may start its crossfade any moment
+}
+
+void EngineAudioBridge::routeInputs(const float* const* const* busIn, int pos, int n) noexcept
+{
+    const float* host[routing::kMaxHostChannels] {};
+    for (int g = 0; g < routing::kMaxBuses; ++g)
+    {
+        float* slots[routing::kMaxEmitters] { sourceRows[kSlotsPerGroup * g], sourceRows[kSlotsPerGroup * g + 1] };
+        const int channels = busIn[g] != nullptr ? buses.of(g) : 0;
+        for (int ch = 0; ch < channels; ++ch)
+            host[ch] = busIn[g][ch] + pos;
+        Ramp& mode = split[static_cast<std::size_t>(g)];
+        PowerPreservingDownmix& downmix = sourceDownmix[static_cast<std::size_t>(g)];
+        if (!mode.active())
+        {
+            routing::toSources(host, channels, slots, mode.value >= 0.5f ? routing::GroupRouting::Split
+                                                                          : routing::GroupRouting::Mono,
+                               n, downmix);
+        }
+        else
+        {
+            // Blend of the first slot: the power-preserving sum -> L (or back). Mono buses and
+            // the second slot are the same in both modes.
+            routing::toSources(host, channels, slots, routing::GroupRouting::Mono, n, downmix);
+            if (channels >= 2)
+                for (int i = 0; i < n; ++i)
+                {
+                    const float w = mode.next();
+                    slots[0][i] = w >= 1.0f ? host[0][i] : slots[0][i] + w * (host[0][i] - slots[0][i]);
+                }
+            else
+                mode.advance(n);
+        }
+
+        Ramp& level = gain[static_cast<std::size_t>(g)];
+        const float wanted = g == 0 ? 1.0f : requestedGain[static_cast<std::size_t>(g)].load(std::memory_order_relaxed);
+        if (wanted != level.target)
+            level.moveTo(wanted, fadeLength);
+        if (level.active())
+            for (int i = 0; i < n; ++i)
+            {
+                const float v = level.next();
+                slots[0][i] *= v;
+                slots[1][i] *= v;
+            }
+        else if (level.value != 1.0f)
+            for (float* slot : slots)
+                for (int i = 0; i < n; ++i)
+                    slot[i] *= level.value;
+    }
+}
+
+void EngineAudioBridge::routeOutputs(float* const* out, int pos, int n) noexcept
+{
+    float* piece[routing::kMaxHostChannels] {};
+    for (int ch = 0; ch < outputs; ++ch)
+        piece[ch] = out[ch] + pos;
+    if (!secondReceiver.active())
+    {
+        routing::toHost(receiverRows, secondReceiver.value >= 0.5f ? 2 : 1, piece, outputs, n, receiverDownmix);
+        return;
+    }
+    // Blend between one and two receivers (the left output is receiver 0 in both).
+    const float* r0 = receiverRows[0];
+    const float* r1 = receiverRows[1];
+    if (outputs >= 2)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            const float c = secondReceiver.next() * kHalfPi; // equal power: r0 and r1 are uncorrelated
+            const float right = std::cos(c) * r0[i] + std::sin(c) * r1[i];
+            piece[0][i] = r0[i];
+            piece[1][i] = right;
+        }
+        return;
+    }
+    receiverDownmix.process(r0, r1, mixRow, n); // r0 + r1 power-preserving, correlated with r0
+    for (int i = 0; i < n; ++i)
+    {
+        const float c = secondReceiver.next();
+        piece[0][i] = r0[i] + c * (mixRow[i] - r0[i]);
+    }
+}
+
 void EngineAudioBridge::process(const float* const* in, float* const* out, int numSamples) noexcept
+{
+    const float* const* busIn[routing::kMaxBuses] { in, nullptr, nullptr, nullptr };
+    process(busIn, out, numSamples);
+}
+
+void EngineAudioBridge::process(const float* const* const* busIn, float* const* out, int numSamples) noexcept
 {
     if (numSamples <= 0)
         return;
@@ -230,45 +546,43 @@ void EngineAudioBridge::process(const float* const* in, float* const* out, int n
             clear(out[ch], numSamples);
         return;
     }
-    const int activeIn = activeSources();
-    const int activeOut = activeReceivers();
-    const float* inPiece[routing::kMaxHostChannels] {};
-    float* outPiece[routing::kMaxHostChannels] {};
-    for (int pos = 0; pos < numSamples; pos += blockSize)
+    for (int pos = 0; pos < numSamples;)
     {
-        const int n = std::min(blockSize, numSamples - pos);
-        for (int ch = 0; ch < inputs; ++ch)
-            inPiece[ch] = in[ch] + pos;
-        for (int ch = 0; ch < outputs; ++ch)
-            outPiece[ch] = out[ch] + pos;
+        followIrSerial();
+        const int limit = blending() ? kRoutingTickSamples : blockSize;
+        const int n = std::min(limit, numSamples - pos);
         // The piece of the input is read completely before the same piece of the output is
-        // written, so out may alias in.
-        routing::toSources(inPiece, inputs, sourceRows, activeIn, n, sourceDownmix);
+        // written, so out may alias input channels.
+        routeInputs(busIn, pos, n);
         engine_->process(sourceRows, receiverRows, n);
-        routing::toHost(receiverRows, activeOut, outPiece, outputs, n, receiverDownmix);
+        routeOutputs(out, pos, n);
+        pos += n;
     }
 }
 
 void EngineAudioBridge::reset() noexcept
 {
     engine_->reset();
-    sourceDownmix.reset();
+    for (auto& downmix : sourceDownmix)
+        downmix.reset();
     receiverDownmix.reset();
-}
-
-// Simulation thread (IR callback): sources and receivers whose paths carry a signal.
-void EngineAudioBridge::takeLayoutFrom(const ImpulseResponseSet& irs) noexcept
-{
-    int lastSource = 0;
-    int lastReceiver = 0;
-    for (int r = 0; r < irs.numReceivers; ++r)
-        for (int s = 0; s < irs.numSources; ++s)
-            if (carriesSignal(irs.path(r, s), irs.length))
-            {
-                lastSource = std::max(lastSource, s);
-                lastReceiver = std::max(lastReceiver, r);
-            }
-    sources.store(std::clamp(lastSource + 1, 1, kNumSources), std::memory_order_release);
-    receivers.store(std::clamp(lastReceiver + 1, 1, kNumReceivers), std::memory_order_release);
+    // The convolver finished a running crossfade at once: so do the blends.
+    for (auto& ramp : split)
+        ramp.jump(ramp.target);
+    for (auto& ramp : gain)
+        ramp.jump(ramp.target);
+    secondReceiver.jump(secondReceiver.target);
+    // The set that plays from now on (it may have taken over without a crossfade).
+    const std::uint64_t audible = engine_->audibleIrSerial();
+    if (audible != lastAudible)
+    {
+        lastAudible = audible;
+        RoutingLayout layout;
+        if (audible != 0 && layouts.find(audible, layout))
+        {
+            adopt(layout, true);
+            routedSerial.store(audible, std::memory_order_relaxed);
+        }
+    }
 }
 } // namespace nowave::juce_adapter

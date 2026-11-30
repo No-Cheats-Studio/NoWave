@@ -60,6 +60,7 @@ NoWaveAudioProcessor::NoWaveAudioProcessor()
     // Parameters -> emitters and raytracing settings of the engine (pushed now, then polled).
     parameterBridge = std::make_unique<nowave::juce_adapter::ParameterBridge>(
         bridge.engine(), [this] { return nowave::makeSimulationSetup(params); });
+    parameterBridge->start(); // P3-07: no thread in the constructor any more; P3-08 ties it to prepare/release
     apvts.state.setProperty(nowave::StateProps::roomSourceType, "none", nullptr);
     apvts.state.setProperty(nowave::StateProps::roomIdentifier, "", nullptr);
     setLatencySamples(0);

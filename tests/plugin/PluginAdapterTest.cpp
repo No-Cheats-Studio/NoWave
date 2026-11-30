@@ -1,21 +1,32 @@
-// Building blocks of the JUCE adapter NoWave::juce and the plugin's audio chain (phase-1 P11):
-// channel routing (plan 3.8 with the power-preserving downmix), the device menu, the status line
-// and the allocation-free EQ (same coefficients as juce::dsp::IIR).
+// Building blocks of the JUCE adapter NoWave::juce and the plugin's audio chain (phase-1 P11,
+// phase-3 P3-07): channel routing (plan 3.8 with the power-preserving downmix, one source group per
+// bus), the routing switch together with the IR (review R2-5a), the 4 input buses, the source gains,
+// the lifecycle of the parameter thread and of the engine thread (R2-5b, P3-Q12), the device menu,
+// the status line and the allocation-free EQ (same coefficients as juce::dsp::IIR).
 
+#include "MallocCounter.h"
 #include "audio/ChannelEQ.h"
+#include "support/AllocationCounter.h"
 
 #include <nowave/juce/DeviceMenu.h>
 #include <nowave/juce/EngineAudioBridge.h>
+#include <nowave/juce/ParameterBridge.h>
+#include <nowave/scene/RoomPresets.h>
 
 #include <juce_dsp/juce_dsp.h>
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
+#include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace nowave;
@@ -114,7 +125,7 @@ TEST_CASE("Power-preserving downmix: uncorrelated, identical, opposite, silence 
     }
 }
 
-TEST_CASE("Routing host channels <-> emitters follows plan 3.8 (mono into two sources unscaled)", "[plugin]")
+TEST_CASE("Routing a bus into its two slots and receivers to the host (mono into two slots unscaled)", "[plugin]")
 {
     constexpr int n = 8;
     const float left[n] { 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -123,43 +134,50 @@ TEST_CASE("Routing host channels <-> emitters follows plan 3.8 (mono into two so
     const float* mono[1] { left };
     float e0[n] {};
     float e1[n] {};
-    float* emitters[2] { e0, e1 };
+    float* slots[2] { e0, e1 };
     PowerPreservingDownmix downmix;
     downmix.prepare(kRate);
+    using routing::GroupRouting;
 
-    SECTION("stereo -> 2 sources: L, R")
+    SECTION("stereo, two emitters: L, R")
     {
-        routing::toSources(stereo, 2, emitters, 2, n, downmix);
+        routing::toSources(stereo, 2, slots, GroupRouting::Split, n, downmix);
         for (int i = 0; i < n; ++i)
         {
             CHECK(e0[i] == left[i]);
             CHECK(e1[i] == right[i]);
         }
     }
-    SECTION("mono -> 2 sources: x into both, unscaled (E1, uncorrelated paths)")
+    SECTION("mono, either mode: x into both slots, unscaled (E1, uncorrelated paths)")
     {
-        routing::toSources(mono, 1, emitters, 2, n, downmix);
-        for (int i = 0; i < n; ++i)
+        for (const auto mode : { GroupRouting::Split, GroupRouting::Mono })
         {
-            CHECK(e0[i] == left[i]);
-            CHECK(e1[i] == left[i]);
+            std::fill(e0, e0 + n, 9.0f);
+            std::fill(e1, e1 + n, 9.0f);
+            routing::toSources(mono, 1, slots, mode, n, downmix);
+            for (int i = 0; i < n; ++i)
+            {
+                CHECK(e0[i] == left[i]);
+                CHECK(e1[i] == left[i]);
+            }
         }
     }
-    SECTION("mono -> 1 source: x; the unused source is cleared")
+    SECTION("stereo, one emitter: the power-preserving sum (opposite channels cancel); R stays on slot 2g + 1")
     {
-        std::fill(e1, e1 + n, 9.0f);
-        routing::toSources(mono, 1, emitters, 1, n, downmix);
+        routing::toSources(stereo, 2, slots, GroupRouting::Mono, n, downmix);
         for (int i = 0; i < n; ++i)
         {
-            CHECK(e0[i] == left[i]);
-            CHECK(e1[i] == 0.0f);
-        }
-    }
-    SECTION("stereo -> 1 source: the power-preserving sum (opposite channels cancel)")
-    {
-        routing::toSources(stereo, 2, emitters, 1, n, downmix);
-        for (int i = 0; i < n; ++i)
             CHECK(e0[i] == 0.0f);
+            CHECK(e1[i] == right[i]); // complete input history for a later two-emitter IR (R2-5a)
+        }
+    }
+    SECTION("a bus without channels: both slots silent")
+    {
+        std::fill(e0, e0 + n, 9.0f);
+        std::fill(e1, e1 + n, 9.0f);
+        routing::toSources(nullptr, 0, slots, GroupRouting::Split, n, downmix);
+        for (int i = 0; i < n; ++i)
+            CHECK((e0[i] == 0.0f && e1[i] == 0.0f));
     }
     SECTION("receivers -> host")
     {
@@ -201,6 +219,635 @@ TEST_CASE("Routing host channels <-> emitters follows plan 3.8 (mono into two so
         routing::dry(same, 2, out, 1, n, downmix);
         CHECK(std::abs(l[n - 1] - left[n - 1]) < 1.0e-5f); // L = R stays at its level in mono
     }
+}
+
+TEST_CASE("Routing layout of an IR set: slots and receivers with a non-zero sample", "[plugin][serial]")
+{
+    ImpulseResponseSet irs;
+    irs.sampleRate = kRate;
+    irs.resize(2, EngineAudioBridge::kNumSources, 16);
+    CHECK(EngineAudioBridge::routingOf(irs) == EngineAudioBridge::RoutingLayout {});
+    irs.path(0, 0)[15] = 0.5f;  // main input, one emitter, one receiver
+    irs.path(0, 3)[0] = -1.0f;  // sidechain 1, second slot
+    CHECK(EngineAudioBridge::routingOf(irs) == EngineAudioBridge::RoutingLayout { 0x09, false });
+    irs.path(1, 6)[7] = 1.0e-30f; // sidechain 3, first slot, second receiver
+    CHECK(EngineAudioBridge::routingOf(irs) == EngineAudioBridge::RoutingLayout { 0x49, true });
+    irs.path(1, 6)[7] = -0.0f; // -0 is silent
+    CHECK(EngineAudioBridge::routingOf(irs) == EngineAudioBridge::RoutingLayout { 0x09, false });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review R2-5a: routing and IR switch without a jump. Uses only the main-input API, so the same
+// test runs against the adapter before P3-07 (counter-check).
+// ---------------------------------------------------------------------------------------------
+namespace
+{
+constexpr int kJumpBlock = 512;
+constexpr int kWindow = 240;      // 5 ms at 48 kHz = one period of the test signal
+constexpr int kTones = 100;       // 200 Hz ... 20 kHz
+constexpr int kLevelWindows = 20; // 100 ms for the steady old and new levels
+constexpr double kMaxDipDb = 1.0;
+
+// One period (5 ms) of a sum of constant sines at k x 200 Hz with fixed random phases. Every 5-ms
+// window holds whole periods of every tone, so a steady output has the same RMS in each window;
+// the 100 tones average the room's frequency response (a single sine would measure one random
+// peak or notch of it).
+std::vector<float> multiTone(std::uint32_t seed)
+{
+    std::mt19937 random(seed);
+    std::uniform_real_distribution<double> phase(0.0, 2.0 * 3.14159265358979323846);
+    std::vector<double> sum(static_cast<std::size_t>(kWindow), 0.0);
+    for (int k = 1; k <= kTones; ++k)
+    {
+        const double p = phase(random);
+        for (int i = 0; i < kWindow; ++i)
+            sum[static_cast<std::size_t>(i)] += std::sin(2.0 * 3.14159265358979323846 * k * i / kWindow + p);
+    }
+    double power = 0.0;
+    for (const double x : sum)
+        power += x * x;
+    const double scale = 0.25 / std::sqrt(power / kWindow);
+    std::vector<float> table(sum.size());
+    for (std::size_t i = 0; i < sum.size(); ++i)
+        table[i] = static_cast<float>(scale * sum[i]);
+    return table;
+}
+
+enum class Feed
+{
+    Mono,            // mono bus
+    StereoSame,      // stereo bus, L = R
+    StereoDifferent  // stereo bus, L and R with other phases
+};
+
+SimulationSetup setupOf(OutputType output, InputType input)
+{
+    SimulationSetup setup;
+    setup.outputType = output;
+    setup.inputType = input;
+    return setup;
+}
+
+struct TransitionResult
+{
+    std::array<double, 2> oldLevel {};
+    std::array<double, 2> newLevel {};
+    std::array<double, 2> worstDb {}; // lowest window during the switch relative to min(old, new)
+    bool published = false;
+    bool audible = false;
+};
+
+// The bridge with a parameter bridge on the studio room, fed with the multi-tone; records the
+// output power per channel and 5-ms window.
+class SwitchRig
+{
+public:
+    SwitchRig(Feed feed, int outputs, const SimulationSetup& start)
+        : feed(feed), outputs(outputs), current(start), left(multiTone(11u)),
+          right(feed == Feed::StereoDifferent ? multiTone(29u) : left)
+    {
+        bridge.engine().setDevice(DeviceId::cpu());
+        params = std::make_unique<ParameterBridge>(bridge.engine(), [this]
+                                                   {
+                                                       const std::lock_guard<std::mutex> lock(setupMutex);
+                                                       return current;
+                                                   });
+        bridge.engine().setScene(RoomPresets::createMesh(RoomPresetId::Studio));
+        prepared = bridge.prepare(kRate, kJumpBlock, inputs(), outputs);
+        in.assign(2, std::vector<float>(kJumpBlock));
+        out.assign(2, std::vector<float>(kJumpBlock));
+    }
+
+    int inputs() const noexcept { return feed == Feed::Mono ? 1 : 2; }
+
+    /** Waits for the first IR and plays until the output is steady. */
+    bool settle()
+    {
+        if (!prepared || !waitPublished(0))
+            return false;
+        playUntilAudible(bridge.engine().publishedIrSerial());
+        play(steadySamples());
+        return true;
+    }
+
+    TransitionResult switchTo(const SimulationSetup& to)
+    {
+        TransitionResult result;
+        const std::size_t before = windows[0].size();
+        const std::uint64_t oldSerial = bridge.engine().publishedIrSerial();
+        {
+            const std::lock_guard<std::mutex> lock(setupMutex);
+            current = to;
+        }
+        params->push();
+        const std::size_t first = windows[0].size(); // the first window that may see the switch
+        result.published = waitPublished(oldSerial);
+        if (!result.published)
+            return result;
+        result.audible = playUntilAudible(bridge.engine().publishedIrSerial());
+        play(steadySamples());
+        const std::size_t end = windows[0].size();
+        for (int ch = 0; ch < outputs; ++ch)
+        {
+            const auto& w = windows[static_cast<std::size_t>(ch)];
+            const auto mean = [&](std::size_t from, std::size_t to)
+            {
+                double sum = 0.0;
+                for (std::size_t i = from; i < to; ++i)
+                    sum += w[i];
+                return sum / static_cast<double>(to - from);
+            };
+            const double oldLevel = mean(before - kLevelWindows, before);
+            const double newLevel = mean(end - kLevelWindows, end);
+            double worst = std::numeric_limits<double>::infinity();
+            for (std::size_t i = first; i < end - kLevelWindows; ++i)
+                worst = std::min(worst, w[i]);
+            result.oldLevel[static_cast<std::size_t>(ch)] = oldLevel;
+            result.newLevel[static_cast<std::size_t>(ch)] = newLevel;
+            result.worstDb[static_cast<std::size_t>(ch)] = db(worst / std::min(oldLevel, newLevel));
+        }
+        return result;
+    }
+
+    EngineAudioBridge& audioBridge() noexcept { return bridge; }
+
+private:
+    int steadySamples() const
+    {
+        return static_cast<int>((bridge.engine().tailSeconds() + 0.3) * kRate);
+    }
+
+    void block()
+    {
+        for (int i = 0; i < kJumpBlock; ++i)
+        {
+            const auto t = static_cast<std::size_t>((position + i) % kWindow);
+            in[0][static_cast<std::size_t>(i)] = left[t];
+            in[1][static_cast<std::size_t>(i)] = right[t];
+        }
+        const float* inPtr[2] { in[0].data(), in[1].data() };
+        float* outPtr[2] { out[0].data(), out[1].data() };
+        bridge.process(inPtr, outPtr, kJumpBlock);
+        for (int i = 0; i < kJumpBlock; ++i)
+        {
+            for (int ch = 0; ch < outputs; ++ch)
+            {
+                const double x = out[static_cast<std::size_t>(ch)][static_cast<std::size_t>(i)];
+                sums[static_cast<std::size_t>(ch)] += x * x;
+            }
+            if (++inWindow == kWindow)
+            {
+                for (int ch = 0; ch < outputs; ++ch)
+                {
+                    windows[static_cast<std::size_t>(ch)].push_back(sums[static_cast<std::size_t>(ch)] / kWindow);
+                    sums[static_cast<std::size_t>(ch)] = 0.0;
+                }
+                inWindow = 0;
+            }
+        }
+        position += kJumpBlock;
+    }
+
+    void play(int samples)
+    {
+        for (int done = 0; done < samples; done += kJumpBlock)
+            block();
+    }
+
+    // Plays (paced, so the simulation thread runs) until an IR newer than `oldSerial` is published.
+    bool waitPublished(std::uint64_t oldSerial)
+    {
+        using namespace std::chrono_literals;
+        const auto deadline = std::chrono::steady_clock::now() + 60s;
+        while (bridge.engine().publishedIrSerial() == oldSerial)
+        {
+            if (std::chrono::steady_clock::now() > deadline
+                || bridge.engine().status().status == SimulationStatus::Failed)
+                return false;
+            block();
+            std::this_thread::sleep_for(1ms);
+        }
+        return true;
+    }
+
+    // Plays until the IR `serial` is audible (warm-up and crossfade start), at most 5 s of audio.
+    bool playUntilAudible(std::uint64_t serial)
+    {
+        for (int done = 0; done < static_cast<int>(5.0 * kRate); done += kJumpBlock)
+        {
+            if (bridge.engine().audibleIrSerial() >= serial)
+                return true;
+            block();
+        }
+        return bridge.engine().audibleIrSerial() >= serial;
+    }
+
+    const Feed feed;
+    const int outputs;
+    std::mutex setupMutex;
+    SimulationSetup current;
+    const std::vector<float> left;
+    const std::vector<float> right;
+    EngineAudioBridge bridge;
+    std::unique_ptr<ParameterBridge> params;
+    bool prepared = false;
+    std::vector<std::vector<float>> in;
+    std::vector<std::vector<float>> out;
+    std::array<std::vector<double>, 2> windows;
+    std::array<double, 2> sums {};
+    long long position = 0;
+    int inWindow = 0;
+};
+
+const char* feedName(Feed feed)
+{
+    switch (feed)
+    {
+    case Feed::Mono: return "mono";
+    case Feed::StereoSame: return "stereo L = R";
+    case Feed::StereoDifferent: return "stereo L != R";
+    }
+    return "?";
+}
+} // namespace
+
+TEST_CASE("Switching Vocal <-> SpeakerBox and Microphone <-> Ears: no 5-ms window falls more than 1 dB "
+          "below the old and the new level (R2-5a)",
+          "[plugin][serial]")
+{
+    struct Step
+    {
+        OutputType output;
+        InputType input;
+        const char* name;
+    };
+    struct Case
+    {
+        Feed feed;
+        int outputs;
+        std::vector<Step> steps; // steps[0] is the start
+    };
+    const std::vector<Case> cases {
+        { Feed::Mono, 2,
+          { { OutputType::Vocal, InputType::Microphone, "Vocal/Microphone" },
+            { OutputType::SpeakerBox, InputType::Microphone, "SpeakerBox/Microphone" },
+            { OutputType::Vocal, InputType::Microphone, "Vocal/Microphone" },
+            { OutputType::Vocal, InputType::Ears, "Vocal/Ears" },
+            { OutputType::Vocal, InputType::Microphone, "Vocal/Microphone" } } },
+        { Feed::StereoSame, 2,
+          { { OutputType::Vocal, InputType::Microphone, "Vocal/Microphone" },
+            { OutputType::SpeakerBox, InputType::Microphone, "SpeakerBox/Microphone" },
+            { OutputType::Vocal, InputType::Microphone, "Vocal/Microphone" } } },
+        { Feed::StereoDifferent, 2,
+          { { OutputType::Vocal, InputType::Microphone, "Vocal/Microphone" },
+            { OutputType::SpeakerBox, InputType::Microphone, "SpeakerBox/Microphone" },
+            { OutputType::Vocal, InputType::Microphone, "Vocal/Microphone" } } },
+        { Feed::Mono, 1,
+          { { OutputType::Vocal, InputType::Microphone, "Vocal/Microphone" },
+            { OutputType::Vocal, InputType::Ears, "Vocal/Ears" },
+            { OutputType::Vocal, InputType::Microphone, "Vocal/Microphone" } } },
+    };
+
+    int failures = 0;
+    for (const Case& c : cases)
+    {
+        SwitchRig rig(c.feed, c.outputs, setupOf(c.steps[0].output, c.steps[0].input));
+        REQUIRE(rig.settle());
+        for (std::size_t s = 1; s < c.steps.size(); ++s)
+        {
+            const Step& from = c.steps[s - 1];
+            const Step& to = c.steps[s];
+            INFO(feedName(c.feed) << " in, " << c.outputs << " out: " << from.name << " -> " << to.name);
+            const TransitionResult result = rig.switchTo(setupOf(to.output, to.input));
+            REQUIRE(result.published);
+            REQUIRE(result.audible);
+            for (int ch = 0; ch < c.outputs; ++ch)
+            {
+                const auto k = static_cast<std::size_t>(ch);
+                std::printf("R2-5a %-13s %d out %-22s -> %-22s ch %d: old %+6.2f dB new %+6.2f dB, lowest window "
+                            "%+7.2f dB below min\n",
+                            feedName(c.feed), c.outputs, from.name, to.name, ch, db(result.oldLevel[k]),
+                            db(result.newLevel[k]), result.worstDb[k]);
+                INFO("channel " << ch << ": lowest 5-ms window " << result.worstDb[k] << " dB relative to min(old "
+                                << db(result.oldLevel[k]) << " dB, new " << db(result.newLevel[k]) << " dB)");
+                CHECK(result.oldLevel[k] > 0.0);
+                CHECK(result.newLevel[k] > 0.0);
+                CHECK(result.worstDb[k] >= -kMaxDipDb);
+                if (!(result.worstDb[k] >= -kMaxDipDb))
+                    ++failures;
+            }
+        }
+    }
+    std::printf("R2-5a: %d channel transitions with a dip below -%.1f dB\n", failures, kMaxDipDb);
+}
+// --- end of the R2-5a test ---------------------------------------------------------------------
+
+namespace
+{
+// Waits (paced) until the engine has published an IR newer than `before` and the bridge routes it.
+template <typename Play>
+bool waitRouted(EngineAudioBridge& bridge, std::uint64_t before, Play play)
+{
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 60s;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        play();
+        const std::uint64_t published = bridge.engine().publishedIrSerial();
+        if (published > before && bridge.routingSerial() >= published)
+            return true;
+        if (published == before)
+            std::this_thread::sleep_for(1ms);
+    }
+    return false;
+}
+
+ParameterBridge::Setup withSidechain(OutputType mainType, int group, bool enabled, OutputType type)
+{
+    ParameterBridge::Setup setup;
+    setup.main.outputType = mainType;
+    setup.main.inputType = InputType::Microphone;
+    auto& sidechain = setup.groups[static_cast<std::size_t>(group)];
+    sidechain.enabled = enabled;
+    sidechain.type = type;
+    sidechain.pose.position = { 0.5f, 1.5f, -1.0f }; // apart from the main source
+    sidechain.pose.yawDegrees = 45.0f;
+    return setup;
+}
+} // namespace
+
+TEST_CASE("4 input buses with 0 to 2 channels: allocation-free through IR handovers, blends and gain changes",
+          "[plugin][buses]")
+{
+#if defined(_WIN32)
+    REQUIRE(test::mallocCountingAvailable()); // otherwise the C heap would not be checked
+#endif
+    std::mutex setupMutex;
+    ParameterBridge::Setup setup = withSidechain(OutputType::Vocal, 1, false, OutputType::Vocal);
+    EngineAudioBridge bridge;
+    bridge.engine().setDevice(DeviceId::cpu());
+    ParameterBridge params(bridge.engine(), [&]
+                           {
+                               const std::lock_guard<std::mutex> lock(setupMutex);
+                               return setup;
+                           });
+    bridge.engine().setScene(RoomPresets::createMesh(RoomPresetId::Studio));
+
+    constexpr int kMaxBlock = 4096;
+    std::array<std::vector<float>, 8> inputs;
+    for (std::size_t k = 0; k < inputs.size(); ++k)
+        inputs[k] = noise(100u + static_cast<std::uint32_t>(k), kMaxBlock);
+    std::array<std::vector<float>, 2> outputs { std::vector<float>(kMaxBlock), std::vector<float>(kMaxBlock) };
+
+    std::size_t allocations = 0;
+    long long blocks = 0;
+    const auto counted = [&](int n)
+    {
+        const float* channels[4][2] {};
+        const float* const* busIn[4] {};
+        const BusChannels buses = bridge.busChannels();
+        for (int b = 0; b < 4; ++b)
+        {
+            for (int ch = 0; ch < buses.of(b); ++ch)
+                channels[b][ch] = inputs[static_cast<std::size_t>(2 * b + ch)].data();
+            busIn[b] = buses.of(b) > 0 ? channels[b] : nullptr;
+        }
+        float* out[2] { outputs[0].data(), outputs[1].data() };
+        const test::ScopedAllocationCounter heap;
+        const test::ScopedMallocCounter cHeap;
+        bridge.process(busIn, out, n);
+        allocations += heap.allocations() + heap.deallocations() + cHeap.allocations() + cHeap.deallocations();
+        ++blocks;
+    };
+    const auto change = [&](const ParameterBridge::Setup& next)
+    {
+        const std::uint64_t before = bridge.engine().publishedIrSerial();
+        {
+            const std::lock_guard<std::mutex> lock(setupMutex);
+            setup = next;
+        }
+        params.push();
+        return waitRouted(bridge, before, [&] { counted(512); });
+    };
+
+    struct Layout
+    {
+        BusChannels buses;
+        int outputs;
+    };
+    const Layout layouts[] { { { 1, { 0, 0, 0 } }, 1 }, { { 2, { 2, 2, 2 } }, 2 }, { { 2, { 1, 0, 2 } }, 1 },
+                             { { 1, { 2, 1, 0 } }, 2 } };
+    int round = 0;
+    for (const Layout& layout : layouts)
+    {
+        INFO("main " << layout.buses.main << ", sidechains " << layout.buses.sidechain[0] << "/"
+                     << layout.buses.sidechain[1] << "/" << layout.buses.sidechain[2] << ", " << layout.outputs
+                     << " out");
+        REQUIRE(bridge.prepare(kRate, 512, layout.buses, layout.outputs));
+        if (round == 0)
+            REQUIRE(waitRouted(bridge, 0, [&] { counted(512); }));
+        for (const int n : { 1, 64, 512, kMaxBlock })
+            for (int b = 0; b < (n == 1 ? 64 : 8); ++b)
+                counted(n);
+        // Blends while the audio runs: sidechain 1 on as SpeakerBox with the main input as
+        // SpeakerBox (a group switches to two emitters, a second receiver), then back.
+        auto next = withSidechain(round % 2 == 0 ? OutputType::SpeakerBox : OutputType::Vocal, 1, round % 2 == 0,
+                                  OutputType::SpeakerBox);
+        next.main.inputType = round % 2 == 0 ? InputType::Ears : InputType::Microphone;
+        CHECK(change(next));
+        CHECK(bridge.setSourceGain(1, round % 2 == 0 ? 0.25f : 1.0f));
+        CHECK(bridge.setSourceGain(3, 2.0f));
+        for (int b = 0; b < 40; ++b)
+            counted(b % 3 == 0 ? 37 : 512);
+        ++round;
+    }
+    INFO(blocks << " blocks");
+    CHECK(allocations == 0);
+    CHECK_FALSE(bridge.setSourceGain(0, 0.5f)); // the main input keeps the gain 1
+    CHECK_FALSE(bridge.setSourceGain(4, 0.5f));
+    CHECK_FALSE(bridge.setSourceGain(1, -1.0f));
+    CHECK_FALSE(bridge.setSourceGain(2, std::numeric_limits<float>::quiet_NaN()));
+    BusChannels invalid;
+    invalid.sidechain[1] = 3;
+    CHECK_FALSE(bridge.prepare(kRate, 512, invalid, 2));
+    invalid = BusChannels {};
+    invalid.main = 0;
+    CHECK_FALSE(bridge.prepare(kRate, 512, invalid, 2));
+}
+
+TEST_CASE("A sidechain source does not change the level of the main input (P3-Q2, +-0.2 dB)", "[plugin][sources]")
+{
+    std::mutex setupMutex;
+    ParameterBridge::Setup setup = withSidechain(OutputType::Vocal, 1, false, OutputType::Vocal);
+    EngineAudioBridge bridge;
+    bridge.engine().setDevice(DeviceId::cpu());
+    ParameterBridge params(bridge.engine(), [&]
+                           {
+                               const std::lock_guard<std::mutex> lock(setupMutex);
+                               return setup;
+                           });
+    bridge.engine().setScene(RoomPresets::createMesh(RoomPresetId::Studio));
+    BusChannels buses;
+    buses.main = 2;
+    buses.sidechain = { 2, 0, 0 };
+    REQUIRE(bridge.prepare(kRate, 512, buses, 2));
+
+    // Uncorrelated stereo noise on the main input, a silent sidechain bus.
+    const auto mainL = noise(7u, 512 * 16);
+    const auto mainR = noise(8u, 512 * 16);
+    const std::vector<float> silence(512, 0.0f);
+    std::array<std::vector<float>, 2> outputs { std::vector<float>(512), std::vector<float>(512) };
+    long long position = 0;
+    const auto block = [&]() -> double
+    {
+        const auto offset = static_cast<std::size_t>(position % (512 * 16));
+        const float* mainBus[2] { mainL.data() + offset, mainR.data() + offset };
+        const float* sideBus[2] { silence.data(), silence.data() };
+        const float* const* busIn[4] { mainBus, sideBus, nullptr, nullptr };
+        float* out[2] { outputs[0].data(), outputs[1].data() };
+        bridge.process(busIn, out, 512);
+        position += 512;
+        return powerOf(outputs[0].data(), 0, 512) + powerOf(outputs[1].data(), 0, 512);
+    };
+    const auto level = [&]()
+    {
+        const int settle = static_cast<int>((bridge.engine().tailSeconds() + 0.5) * kRate / 512);
+        for (int b = 0; b < settle; ++b)
+            block();
+        double sum = 0.0;
+        const int measured = static_cast<int>(2.0 * kRate / 512);
+        for (int b = 0; b < measured; ++b)
+            sum += block();
+        return sum / measured;
+    };
+
+    REQUIRE(waitRouted(bridge, 0, [&] { block(); }));
+    const double alone = level();
+    const auto withType = [&](OutputType type)
+    {
+        const std::uint64_t before = bridge.engine().publishedIrSerial();
+        {
+            const std::lock_guard<std::mutex> lock(setupMutex);
+            setup = withSidechain(OutputType::Vocal, 1, true, type);
+        }
+        params.push();
+        REQUIRE(waitRouted(bridge, before, [&] { block(); }));
+        return level();
+    };
+    const double withVocal = withType(OutputType::Vocal);
+    const double withSpeakerBox = withType(OutputType::SpeakerBox);
+    std::printf("P3-Q2 main input alone %+.3f dB, with sidechain Vocal %+.3f dB, SpeakerBox %+.3f dB\n", db(alone),
+                db(withVocal), db(withSpeakerBox));
+    CHECK(std::abs(db(withVocal / alone)) <= 0.2);
+    CHECK(std::abs(db(withSpeakerBox / alone)) <= 0.2);
+    // The sidechain is traced (its slots carry paths) and its gain reaches it.
+    const auto irs = bridge.engine().impulseResponses();
+    REQUIRE(irs != nullptr);
+    CHECK(EngineAudioBridge::routingOf(*irs).slotMask == 0x0d); // main: slot 0, sidechain 1: slots 2 and 3
+}
+
+TEST_CASE("ParameterBridge: no thread before start(), none after stop(), idle polling throttled",
+          "[plugin][idle][lifecycle]")
+{
+    using namespace std::chrono_literals;
+    Engine engine(EngineAudioBridge::defaultConfig());
+    std::atomic<int> provided { 0 };
+    ParameterBridge params(engine, [&]
+                           {
+                               provided.fetch_add(1);
+                               return SimulationSetup {};
+                           });
+    CHECK(provided.load() == 1); // pushed once on construction
+    CHECK_FALSE(params.isRunning());
+    std::this_thread::sleep_for(100ms);
+    CHECK(params.wakeups() == 0);
+    CHECK(provided.load() == 1);
+
+    params.start();
+    params.start(); // idempotent: one thread
+    CHECK(params.isRunning());
+    // The first second polls every 20 ms (the push on construction counts as a change) ...
+    std::this_thread::sleep_for(ParameterBridge::kIdleAfter + 200ms);
+    const std::uint64_t busy = params.wakeups();
+    CHECK(busy >= 20);
+    // ... then every 100 ms: at most 25 wake-ups in 2 s of idle (instead of 100).
+    const std::uint64_t before = params.wakeups();
+    std::this_thread::sleep_for(2s);
+    const std::uint64_t idle = params.wakeups() - before;
+    std::printf("ParameterBridge: %llu wake-ups in the first 1.2 s, %llu in 2 s idle\n",
+                static_cast<unsigned long long>(busy), static_cast<unsigned long long>(idle));
+    CHECK(idle <= 25);
+    CHECK(idle >= 10);
+
+    params.stop();
+    params.stop(); // idempotent
+    CHECK_FALSE(params.isRunning());
+    const std::uint64_t stopped = params.wakeups();
+    const int providedStopped = provided.load();
+    std::this_thread::sleep_for(300ms);
+    CHECK(params.wakeups() == stopped); // no thread polls any more
+    CHECK(provided.load() == providedStopped);
+
+    params.start(); // again after stop()
+    std::this_thread::sleep_for(200ms);
+    CHECK(params.wakeups() > stopped);
+    params.stop();
+    CHECK_FALSE(params.isRunning());
+}
+
+TEST_CASE("ParameterBridge pushes the 8 slots: the main input in group 0, sidechains in their groups",
+          "[plugin][sources]")
+{
+    const auto main = ParameterBridge::emittersOf(SimulationSetup {});
+    REQUIRE(main.sources.size() == static_cast<std::size_t>(kMaxSources));
+    REQUIRE(main.slots.size() == static_cast<std::size_t>(kMaxSources));
+    CHECK(main.slots[0] == SourceSlot { true, 0 });
+    CHECK_FALSE(main.slots[1].active); // Vocal: one emitter
+    for (int s = 2; s < kMaxSources; ++s)
+        CHECK_FALSE(main.slots[static_cast<std::size_t>(s)].active);
+    // Slot 0 and the receivers equal the phase-1 layout.
+    const auto phase1 = makeEmitterLayout(SimulationSetup {});
+    CHECK(main.sources[0].position == phase1.sources[0].position);
+    CHECK(main.receivers.size() == phase1.receivers.size());
+
+    const auto both = ParameterBridge::emittersOf(withSidechain(OutputType::SpeakerBox, 2, true, OutputType::SpeakerBox));
+    CHECK(both.slots[0] == SourceSlot { true, 0 });
+    CHECK(both.slots[1] == SourceSlot { true, 0 });
+    CHECK(both.slots[4] == SourceSlot { true, 2 });
+    CHECK(both.slots[5] == SourceSlot { true, 2 });
+    CHECK_FALSE(both.slots[2].active);
+}
+
+TEST_CASE("EngineAudioBridge::release() stops the simulation thread, prepare() starts it again (P3-Q12)",
+          "[plugin][lifecycle]")
+{
+    using namespace std::chrono_literals;
+    EngineAudioBridge bridge;
+    bridge.engine().setDevice(DeviceId::cpu());
+    ParameterBridge params(bridge.engine(), [] { return SimulationSetup {}; });
+    bridge.engine().setScene(RoomPresets::createMesh(RoomPresetId::Studio));
+    REQUIRE(bridge.prepare(kRate, 512, 2, 2));
+    const auto deadline = std::chrono::steady_clock::now() + 60s;
+    while (bridge.engine().status().status != SimulationStatus::Ready && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(5ms);
+    REQUIRE(bridge.engine().status().status == SimulationStatus::Ready);
+    const auto traces = bridge.engine().status().traces;
+    const double tail = bridge.engine().tailSeconds();
+    REQUIRE(tail > 0.0);
+
+    bridge.release();
+    // A changed room while released: nothing is traced (no thread), the IR stays.
+    bridge.engine().setScene(RoomPresets::createMesh(RoomPresetId::LivingRoom));
+    std::this_thread::sleep_for(300ms);
+    CHECK(bridge.engine().status().traces == traces);
+    CHECK(bridge.engine().tailSeconds() == tail);
+
+    // prepare() starts the thread again and the pending change is traced.
+    REQUIRE(bridge.prepare(kRate, 512, 2, 2));
+    const auto again = std::chrono::steady_clock::now() + 60s;
+    while (bridge.engine().status().traces == traces && std::chrono::steady_clock::now() < again)
+        std::this_thread::sleep_for(5ms);
+    CHECK(bridge.engine().status().traces == traces + 1);
 }
 
 TEST_CASE("Device menu: Automatic first, every device, numbered duplicates", "[plugin][devices]")

@@ -1,10 +1,12 @@
-// JUCE adapter (NoWave::juce, phase-1 P11): the NoWave engine on the audio thread of a plugin with
-// mono or stereo buses.
+// JUCE adapter (NoWave::juce): the NoWave engine on the audio thread of a plugin with a main input
+// bus, up to three sidechain buses and a mono or stereo output (phase-1 P11, phase-3 P3-07).
 #pragma once
 
 #include <nowave/engine/Engine.h>
 
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -40,20 +42,41 @@ private:
 };
 
 /**
- * Host channels <-> emitters (phase-1 plan 3.8, power-equal summation). Real-time safe: no
- * allocation, no locks. Host buses have 1 (mono) or 2 (stereo) channels, the plugin types 1 or 2
- * sources and receivers.
+ * Channels of the host's input buses (phase 3, Q29): the main input with 1 or 2 channels and the
+ * sidechains 1..3 with 0 (off), 1 or 2 channels each. Bus b feeds source group b.
+ */
+struct BusChannels
+{
+    int main = 2;
+    std::array<int, 3> sidechain { 0, 0, 0 };
+
+    /** Channels of bus b (0 = main, 1..3 = sidechains); 0 out of range. */
+    int of(int bus) const noexcept;
+    /** main in 1..2, every sidechain in 0..2. */
+    bool valid() const noexcept;
+};
+
+/**
+ * Host channels <-> engine slots and receivers (phase-1 plan 3.8, power-equal summation; phase 3:
+ * one source group per bus with the fixed slots 2g and 2g + 1). Real-time safe: no allocation, no
+ * locks.
  *
- * Inputs to sources:
- *   stereo -> 1 source:  (L + R) power-preserving (PowerPreservingDownmix)
- *   stereo -> 2 sources: L -> source 0, R -> source 1
- *   mono   -> 1 source:  x
- *   mono   -> 2 sources: x -> both sources, unscaled. The normalisation (decision E1) gives every
- *                        receiver the energy 1 summed over the sources and the paths of the two
- *                        sources are uncorrelated, so x reaches the receiver with its own power.
- *                        (Plan 3.8 says x / sqrt(2) each, which assumes fully correlated paths and
- *                        is 3 dB too quiet; ENTSCHEIDUNGEN.md P11.)
- * Receivers to outputs:
+ * Bus of a source group to its two slots (toSources):
+ *   GroupRouting::Mono (the group's IR has one emitter, slot 2g; Vocal):
+ *     stereo: slot 2g = (L + R) power-preserving (PowerPreservingDownmix), slot 2g + 1 = R
+ *     mono:   x into both slots
+ *   GroupRouting::Split (two emitters; SpeakerBox, PA):
+ *     stereo: L -> slot 2g, R -> slot 2g + 1
+ *     mono:   x into both slots, unscaled. The normalisation (decision E1, per group P3-Q2) gives
+ *             every receiver the energy 1 summed over the group's sources, and the paths of the two
+ *             sources are uncorrelated, so x reaches the receiver with its own power. (Plan 3.8
+ *             says x / sqrt(2) each, which assumes fully correlated paths and is 3 dB too quiet;
+ *             ENTSCHEIDUNGEN.md P11.)
+ *   no channels: both slots silent.
+ *   The second slot carries R (or x) in both modes although a one-emitter IR has no path for it:
+ *   its input history is then complete when a two-emitter IR fades in, and the paths of a fading
+ *   two-emitter IR keep their input until the crossfade ends (review R2-5a, ENTSCHEIDUNGEN P3-07).
+ * Receivers to outputs (toHost):
  *   1 receiver  -> stereo: the receiver on both channels
  *   2 receivers -> stereo: receiver 0 -> L, receiver 1 -> R
  *   1 receiver  -> mono:   the receiver
@@ -63,14 +86,24 @@ private:
  */
 namespace routing
 {
+/** Channels per host bus. */
 inline constexpr int kMaxHostChannels = 2;
-inline constexpr int kMaxEmitters = 2;
+/** Engine slots per source group (bus). */
+inline constexpr int kMaxEmitters = kSlotsPerGroup;
+/** Host input buses: the main input and 3 sidechains, one source group each. */
+inline constexpr int kMaxBuses = kMaxSourceGroups;
+
+enum class GroupRouting
+{
+    Mono, // the group's IR has one emitter
+    Split // two emitters
+};
 
 /**
- * hostChannels (1..2) input channels -> kMaxEmitters emitter channels; emitters beyond
- * activeSources (1..2) are cleared. `downmix` sums stereo into one source.
+ * hostChannels (0..2) channels of one bus -> the kMaxEmitters slots of its group (see above).
+ * `downmix` sums stereo for GroupRouting::Mono.
  */
-void toSources(const float* const* host, int hostChannels, float* const* sources, int activeSources,
+void toSources(const float* const* host, int hostChannels, float* const* slots, GroupRouting mode,
                int numSamples, PowerPreservingDownmix& downmix) noexcept;
 /** activeReceivers (1..2) receiver channels -> hostChannels (1..2) output channels. */
 void toHost(const float* const* receivers, int activeReceivers, float* const* host, int hostChannels,
@@ -81,21 +114,40 @@ void dry(const float* const* in, int inputs, float* const* out, int outputs, int
 } // namespace routing
 
 /**
- * Owns a nowave::Engine with 2 sources and 2 receivers (the plugin types need at most 2 x 2) and
- * maps the host buses onto it (see routing). The number of sources and receivers in use is read
- * from each new impulse-response set (paths of unused emitters are exactly zero), so the routing
- * always matches the IR that was handed to the convolver last.
+ * Owns a nowave::Engine with kMaxSources (8) slots and 2 receivers and maps the host buses onto it:
+ * bus b (0 = main, 1..3 = sidechains) feeds the slots 2b and 2b + 1 (see routing), the receivers
+ * feed the output. The routing of a group (one or two emitters) and the number of receivers are
+ * read from each new impulse-response set (paths of unused slots and receivers are exactly zero).
  *
- * Threads: prepare() on the control thread (never concurrently with process()); process() and
- * reset() on the audio thread (allocation- and lock-free); engine() for everything else.
+ * Routing and IR switch together (review R2-5a): the IR callback stores the pair (IR serial,
+ * routing) in a lock-free store with 4 places (the oldest is overwritten). The audio thread takes
+ * a routing over when Engine::audibleIrSerial() reaches its serial, i.e. when the kernel crossfade
+ * to that IR starts, and blends the routing after it: a group's first slot (downmix <-> L)
+ * linearly over one crossfade length (Convolver::kCrossfadeSeconds) once the kernel crossfade has
+ * ended, so the small dips of the two blends do not add up; a second receiver likewise after the
+ * crossfade (until then it is still fading in), equal-power on a stereo output; a receiver that
+ * goes away at once within kReceiverDropSamples, while it still fades out. Coming from silence (no IR played) the routing
+ * switches at once. While a new IR is pending or a blend runs, the engine is called in pieces of at
+ * most kRoutingTickSamples, so a crossfade start is seen within that many samples.
+ *
+ * Source gains (sidechains, P3-08): setSourceGain() from any thread; the audio thread ramps to
+ * the new gain linearly over kCrossfadeSeconds. The main input (group 0) has the gain 1.
+ *
+ * Threads: prepare() and release() on the control thread (never concurrently with process());
+ * process() and reset() on the audio thread (allocation- and lock-free); setSourceGain() and the
+ * getters from any thread; engine() for everything else.
  */
 class EngineAudioBridge
 {
 public:
-    static constexpr int kNumSources = 2;
+    static constexpr int kNumSources = kMaxSources; // 4 source groups x 2 slots
     static constexpr int kNumReceivers = 2;
+    /** Longest engine call while a new IR is pending or the routing blends (one convolver tick). */
+    static constexpr int kRoutingTickSamples = 64;
+    /** Blend length when a receiver goes away (it fades out with the old IR). */
+    static constexpr int kReceiverDropSamples = 64;
 
-    /** Engine configuration of the plugin: 2 x 2 paths, 48 kHz, 512 samples, decisions E1, E2, E5. */
+    /** Engine configuration of the plugin: 8 x 2 paths, 48 kHz, 512 samples, decisions E1, E2, E5. */
     static EngineConfig defaultConfig();
 
     /** Throws std::invalid_argument if the engine rejects the configuration. */
@@ -110,41 +162,118 @@ public:
 
     /**
      * Not real-time. Prepares the engine (a new sample rate synthesises the IR again, without a
-     * new trace), allocates the buffers for maxBlockSize samples and starts the simulation thread.
-     * numInputs and numOutputs are the host bus widths (1 or 2). False for values out of range.
+     * new trace), allocates the buffers for maxBlockSize samples and starts the simulation thread
+     * (again after release()). `in` are the input bus widths, numOutputs the output width (1 or 2).
+     * False for values out of range.
      */
+    bool prepare(double sampleRate, int maxBlockSize, BusChannels in, int numOutputs);
+    /** prepare() with the main input only (numInputs channels, no sidechains). */
     bool prepare(double sampleRate, int maxBlockSize, int numInputs, int numOutputs);
+    /**
+     * Not real-time. Stops the simulation thread (P3-Q12: no wake-ups while the host does not
+     * process); the IR stays and keeps playing if process() is called. prepare() starts it again.
+     */
+    void release();
 
     /**
-     * Real-time: the wet signal. in has numInputs channels, out numOutputs channels; any
-     * numSamples >= 0 (longer blocks than prepared are split). out may alias in. Silent without
-     * an IR or before prepare().
+     * Real-time: the wet signal. busIn[b] holds BusChannels::of(b) channels (busIn[b] may be
+     * nullptr for a bus without channels), out numOutputs channels; any numSamples >= 0 (longer
+     * blocks than prepared are split). out may alias input channels. Silent without an IR or
+     * before prepare().
      */
+    void process(const float* const* const* busIn, float* const* out, int numSamples) noexcept;
+    /** Real-time: process() with the main input only (numInputs channels). */
     void process(const float* const* in, float* const* out, int numSamples) noexcept;
     /** Real-time: forgets the input history of the convolution and of the downmixes. */
     void reset() noexcept;
 
-    int numInputs() const noexcept { return inputs; }
+    /**
+     * Linear gain of sidechain `group` (1..3), finite and >= 0; false (unchanged) otherwise or
+     * for group 0, whose gain is 1. Any thread, lock-free.
+     */
+    bool setSourceGain(int group, float gain) noexcept;
+
+    BusChannels busChannels() const noexcept { return buses; }
+    int numInputs() const noexcept { return buses.main; }
     int numOutputs() const noexcept { return outputs; }
     int maxBlockSize() const noexcept { return blockSize; }
-    /** Sources and receivers of the IR handed over last (1 or 2 each). */
-    int activeSources() const noexcept { return sources.load(std::memory_order_acquire); }
-    int activeReceivers() const noexcept { return receivers.load(std::memory_order_acquire); }
+    /** IR serial whose routing the audio thread uses (0 before the first). Any thread. */
+    std::uint64_t routingSerial() const noexcept { return routedSerial.load(std::memory_order_relaxed); }
+
+    /** Routing of one IR set: active slots (bit s = slot s carries a path) and receivers. */
+    struct RoutingLayout
+    {
+        std::uint8_t slotMask = 0;
+        bool twoReceivers = false;
+
+        friend bool operator==(const RoutingLayout&, const RoutingLayout&) = default;
+    };
+    /** Routing of an IR set (slots and receivers with at least one non-zero sample). */
+    static RoutingLayout routingOf(const ImpulseResponseSet& irs) noexcept;
 
 private:
-    void takeLayoutFrom(const ImpulseResponseSet& irs) noexcept;
+    /** Linear ramp of a weight, advanced per sample on the audio thread; it may start delayed. */
+    struct Ramp
+    {
+        float value = 0.0f;
+        float target = 0.0f;
+        float step = 0.0f;
+        int remaining = 0;
+        int delay = 0; // samples before the ramp starts (value holds)
+
+        void jump(float to) noexcept;
+        /** Ramps to `to` over `samples` after holding the value for `after` samples. */
+        void moveTo(float to, int samples, int after = 0) noexcept;
+        bool active() const noexcept { return remaining > 0 || delay > 0; }
+        float next() noexcept;
+        void advance(int samples) noexcept;
+    };
+
+    /**
+     * Pairs (IR serial, routing), written by the IR callback (the engine runs its callbacks one at
+     * a time) and read by the audio thread. Each place is one atomic word, so no read is torn.
+     */
+    class LayoutStore
+    {
+    public:
+        static constexpr int kPlaces = 4;
+        void push(std::uint64_t serial, RoutingLayout layout) noexcept;
+        bool find(std::uint64_t serial, RoutingLayout& layout) const noexcept;
+        std::uint64_t latest() const noexcept { return latestSerial.load(std::memory_order_acquire); }
+
+    private:
+        std::array<std::atomic<std::uint64_t>, kPlaces> places {};
+        std::atomic<std::uint32_t> nextPlace { 0 };
+        std::atomic<std::uint64_t> latestSerial { 0 };
+    };
+
+    void followIrSerial() noexcept;
+    void adopt(RoutingLayout layout, bool atOnce) noexcept;
+    bool blending() const noexcept;
+    void routeInputs(const float* const* const* busIn, int pos, int numSamples) noexcept;
+    void routeOutputs(float* const* out, int pos, int numSamples) noexcept;
 
     std::unique_ptr<Engine> engine_;
-    PowerPreservingDownmix sourceDownmix;   // stereo input -> one source
-    PowerPreservingDownmix receiverDownmix; // two receivers -> mono output
-    std::vector<float> scratch; // kNumSources + kNumReceivers rows of blockSize samples
+    LayoutStore layouts;
+    std::array<PowerPreservingDownmix, routing::kMaxBuses> sourceDownmix; // stereo bus -> one slot
+    PowerPreservingDownmix receiverDownmix;                                // two receivers -> mono
+    std::vector<float> scratch; // kNumSources + kNumReceivers + 1 rows of blockSize samples
     float* sourceRows[kNumSources] {};
     float* receiverRows[kNumReceivers] {};
+    float* mixRow = nullptr;
     bool prepared = false;
-    int inputs = 2;
+    BusChannels buses;
     int outputs = 2;
     int blockSize = 0;
-    std::atomic<int> sources { 1 };
-    std::atomic<int> receivers { 1 };
+    int fadeLength = 1200; // Convolver::crossfadeLength() at the prepared rate
+
+    // Audio thread only (prepare() resets them).
+    std::uint64_t lastAudible = 0;
+    std::array<Ramp, routing::kMaxBuses> split {};   // 0 = GroupRouting::Mono, 1 = Split
+    std::array<Ramp, routing::kMaxBuses> gain {};
+    Ramp secondReceiver;                              // 0 = one receiver, 1 = two
+
+    std::array<std::atomic<float>, routing::kMaxBuses> requestedGain {};
+    std::atomic<std::uint64_t> routedSerial { 0 };
 };
 } // namespace nowave::juce_adapter
