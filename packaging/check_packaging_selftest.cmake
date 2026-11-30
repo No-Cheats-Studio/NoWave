@@ -1,0 +1,188 @@
+# packaging/check_packaging_selftest.cmake -- self-test of packaging/check_packaging.cmake (P3-14).
+# Run with: cmake -DNOWAVE_WORK_DIR=<empty scratch dir> -P packaging/check_packaging_selftest.cmake
+# ctest packaging/consistency-selftest (label packaging) and the CI job "packaging" run it.
+#
+# Copies the files the check reads into <work dir>/<case>, breaks one thing per case and expects
+# the check to fail with a message that names the broken file and the affected licence text, step
+# or field. The unbroken copy must pass first, so a case can only fail for its own change. Every
+# change must alter its file; a change that no longer applies stops the self-test.
+
+cmake_minimum_required(VERSION 3.25)
+
+if(NOT NOWAVE_WORK_DIR)
+    message(FATAL_ERROR "check_packaging_selftest: -DNOWAVE_WORK_DIR=<scratch dir> is required")
+endif()
+get_filename_component(source_dir "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+set(checker "${CMAKE_CURRENT_LIST_DIR}/check_packaging.cmake")
+file(REMOVE_RECURSE "${NOWAVE_WORK_DIR}")
+
+set(copied_files
+    CMakeLists.txt
+    LICENSE
+    cmake/NoWavePlugin.cmake
+    cmake/NoWaveInstall.cmake
+    .github/workflows/release.yml
+    .github/workflows/ci.yml
+    packaging/THIRD_PARTY.txt
+    packaging/windows/NoWave.iss
+    packaging/linux/control
+    packaging/macos/INSTALL-macOS.txt)
+
+function(make_copy case out)
+    set(copy "${NOWAVE_WORK_DIR}/${case}")
+    foreach(file IN LISTS copied_files)
+        get_filename_component(directory "${copy}/${file}" DIRECTORY)
+        file(COPY "${source_dir}/${file}" DESTINATION "${directory}")
+    endforeach()
+    file(COPY "${source_dir}/packaging/licenses" DESTINATION "${copy}/packaging")
+    set(${out} "${copy}" PARENT_SCOPE)
+endfunction()
+
+# Replaces the first <old> after the first <anchor> in <copy>/<file> by <new>.
+function(change_file copy file anchor old new)
+    file(READ "${copy}/${file}" text)
+    string(REPLACE "\r" "" text "${text}")
+    string(FIND "${text}" "${anchor}" start)
+    if(start EQUAL -1)
+        message(FATAL_ERROR "self-test: anchor '${anchor}' not found in ${file}")
+    endif()
+    string(SUBSTRING "${text}" 0 ${start} head)
+    string(SUBSTRING "${text}" ${start} -1 tail)
+    string(FIND "${tail}" "${old}" position)
+    if(position EQUAL -1)
+        message(FATAL_ERROR "self-test: '${old}' not found after '${anchor}' in ${file}, the change no longer applies")
+    endif()
+    string(LENGTH "${old}" old_length)
+    string(SUBSTRING "${tail}" 0 ${position} before)
+    math(EXPR after_start "${position} + ${old_length}")
+    string(SUBSTRING "${tail}" ${after_start} -1 after)
+    file(WRITE "${copy}/${file}" "${head}${before}${new}${after}")
+endfunction()
+
+function(run_check copy result output)
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" "-DNOWAVE_SOURCE_DIR=${copy}" -P "${checker}"
+        RESULT_VARIABLE rc
+        OUTPUT_VARIABLE out
+        ERROR_VARIABLE err)
+    set(${result} "${rc}" PARENT_SCOPE)
+    set(${output} "${out}${err}" PARENT_SCOPE)
+endfunction()
+
+set(failures "")
+set(case_count 0)
+
+# The check must reject <copy> and name every string of ARGN.
+function(expect_rejected case copy)
+    run_check("${copy}" rc output)
+    math(EXPR count "${case_count} + 1")
+    set(case_count ${count} PARENT_SCOPE)
+    if(rc EQUAL 0)
+        set(failures ${failures} "${case}: the check passed" PARENT_SCOPE)
+        message(STATUS "FAIL ${case}: the check passed a broken copy")
+        return()
+    endif()
+    foreach(expected IN LISTS ARGN)
+        string(FIND "${output}" "${expected}" position)
+        if(position EQUAL -1)
+            set(failures ${failures} "${case}: '${expected}' not reported" PARENT_SCOPE)
+            message(STATUS "FAIL ${case}: rejected, but '${expected}' is not in the message:\n${output}")
+            return()
+        endif()
+    endforeach()
+    message(STATUS "ok   ${case}: rejected (exit ${rc})")
+endfunction()
+
+# 0. The unbroken copy passes (otherwise every case below would fail for the wrong reason).
+make_copy(baseline copy)
+run_check("${copy}" rc output)
+if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "self-test: the unbroken copy does not pass:\n${output}")
+endif()
+message(STATUS "ok   baseline: the unbroken copy passes")
+
+# 1. A licence text missing from the Windows zip (the counter-check of plan P3-14).
+make_copy(windows-zip copy)
+change_file("${copy}" .github/workflows/release.yml "- name: Package Windows artifacts"
+    "            'volk-LICENSE.md'\n" "")
+expect_rejected(windows-zip "${copy}" "Package Windows artifacts" "volk-LICENSE.md")
+
+# 2. A licence text missing from the .deb.
+make_copy(deb copy)
+change_file("${copy}" .github/workflows/release.yml "- name: Build Linux installer"
+    "            ufbx-LICENSE.txt\n" "")
+expect_rejected(deb "${copy}" "Build Linux installer" "ufbx-LICENSE.txt")
+
+# 3. A licence text missing from the macOS SDK.
+make_copy(macos-sdk copy)
+change_file("${copy}" .github/workflows/release.yml "- name: Package macOS SDK"
+    "            MoltenVK-LICENSE.txt\n" "")
+expect_rejected(macos-sdk "${copy}" "Package macOS SDK" "MoltenVK-LICENSE.txt")
+
+# 4. A licence text missing from the installer script.
+make_copy(iss copy)
+change_file("${copy}" packaging/windows/NoWave.iss "[Files]"
+    "Source: \"{#BundledLicenseDir}\\JUCE-LICENSE.md\"; DestDir: \"{app}\\THIRD_PARTY_LICENSES\"; Flags: ignoreversion\n" "")
+expect_rejected(iss "${copy}" "NoWave.iss" "JUCE-LICENSE.md")
+
+# 5. A new licence text that no package names.
+make_copy(new-text copy)
+file(WRITE "${copy}/packaging/licenses/extra-LICENSE.txt" "text\n")
+expect_rejected(new-text "${copy}" "extra-LICENSE.txt" "Package Linux SDK" "NoWave.iss" "THIRD_PARTY.txt")
+
+# 6. THIRD_PARTY.txt names a file that does not exist (and misses the real one).
+make_copy(third-party-file copy)
+change_file("${copy}" packaging/THIRD_PARTY.txt "Component: zlib"
+    "File:      zlib-README.txt" "File:      zlib-LICENSE.txt")
+expect_rejected(third-party-file "${copy}" "THIRD_PARTY.txt" "zlib-README.txt" "zlib-LICENSE.txt")
+
+# 7. A THIRD_PARTY.txt entry without a version.
+make_copy(third-party-version copy)
+change_file("${copy}" packaging/THIRD_PARTY.txt "Component: HarfBuzz" "Version:   10.1.0\n" "")
+expect_rejected(third-party-version "${copy}" "THIRD_PARTY.txt" "HarfBuzz" "Version")
+
+# 8. A literal version in control that differs from CMakeLists.txt.
+make_copy(control-version copy)
+change_file("${copy}" packaging/linux/control "Version:" "@VERSION@" "9.9.9")
+expect_rejected(control-version "${copy}" "packaging/linux/control" "9.9.9")
+
+# 9. Another vendor in the installer.
+make_copy(publisher copy)
+change_file("${copy}" packaging/windows/NoWave.iss "#define AppPublisher" "\"No Cheats\"" "\"NoWave\"")
+expect_rejected(publisher "${copy}" "NoWave.iss" "AppPublisher")
+
+# 10. An action pinned by a tag instead of a commit SHA.
+make_copy(unpinned copy)
+change_file("${copy}" .github/workflows/ci.yml "uses: actions/checkout@"
+    "3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1" "v7")
+expect_rejected(unpinned "${copy}" "ci.yml" "actions/checkout@v7" "not pinned")
+
+# 11. Write access for every job.
+make_copy(permissions copy)
+change_file("${copy}" .github/workflows/release.yml "\npermissions:" "contents: read" "contents: write")
+expect_rejected(permissions "${copy}" "release.yml" "permissions")
+
+# 12. NoWave's own licence left out of the Linux tarball.
+make_copy(own-licence copy)
+change_file("${copy}" .github/workflows/release.yml "- name: Package Linux artifacts"
+    "nowave_license=\"$GITHUB_WORKSPACE/LICENSE\"" "nowave_license=\"$GITHUB_WORKSPACE/COPYING\"")
+expect_rejected(own-licence "${copy}" "Package Linux artifacts" "LICENSE")
+
+# 13. The macOS package step renamed (not found any more).
+make_copy(macos-step copy)
+change_file("${copy}" .github/workflows/release.yml "- name: Package macOS artifacts"
+    "Package macOS artifacts" "Package macOS files")
+expect_rejected(macos-step "${copy}" "Package macOS artifacts" "step not found")
+
+# 14. The SDK no longer installs THIRD_PARTY.txt.
+make_copy(sdk-third-party copy)
+change_file("${copy}" cmake/NoWaveInstall.cmake "install(FILES"
+    "\"\${NoWave_SOURCE_DIR}/packaging/THIRD_PARTY.txt\"" "\"\${NoWave_SOURCE_DIR}/packaging/OTHER.txt\"")
+expect_rejected(sdk-third-party "${copy}" "NoWaveInstall.cmake" "THIRD_PARTY.txt")
+
+list(LENGTH failures failure_count)
+if(failure_count GREATER 0)
+    list(JOIN failures "\n  - " text)
+    message(FATAL_ERROR "packaging self-test: ${failure_count} of ${case_count} cases failed\n  - ${text}")
+endif()
+message(STATUS "packaging self-test: OK (baseline passes, ${case_count} broken copies rejected)")

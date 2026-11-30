@@ -7,7 +7,13 @@ name: CI
 # GPU tests ([gpu]): Windows has no Vulkan device and reports them as skipped, Linux runs them
 # on lavapipe (mesa-vulkan-drivers). On macOS the test programs find the Homebrew loader in
 # /opt/homebrew/lib (load order P3-Q5, step 3) and skip the tests if MoltenVK offers no device.
-# Security: read-only token, no secrets, pull_request (never pull_request_target).
+# The test step runs every label except bench, among them (P3-14): cli and golden (nowave-cli, golden
+# files, start without a display, CPU fallback when no Vulkan library loads, phase-3 F8), packaging,
+# paths (P3-11b/c), standalone;smoke (P3-13), install and install-fetch (SDK, P3-06); a step before
+# it fails if one of these labels has no test. Linux runs ctest under xvfb-run.
+# The job "packaging" checks licences, release.yml, NoWave.iss and pins without building.
+# Security: read-only token, no secrets, pull_request (never pull_request_target), actions pinned by
+# commit SHA (packaging/check_packaging.cmake checks this).
 
 on:
   push:
@@ -28,7 +34,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -37,7 +43,7 @@ jobs:
       # time, so device enumeration goes through the real loader. The runner has no GPU: [gpu]
       # tests report skipped.
       - name: Install Vulkan SDK and runtime
-        uses: jakoch/install-vulkan-sdk-action@v1
+        uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
         with:
           vulkan_version: 1.4.341.1
           install_runtime: true
@@ -51,12 +57,25 @@ jobs:
       - name: Build
         run: cmake --build --preset ci-windows --parallel 2
 
+      # A lost test registration would otherwise pass silently.
+      - name: Check that the release labels have tests
+        shell: bash
+        run: |
+          for label in cli golden packaging paths smoke install; do
+            count="$(ctest --test-dir build/ci-windows -C Release -N -L "^${label}\$" | sed -nE 's/^Total Tests: ([0-9]+).*/\1/p')"
+            echo "label ${label}: ${count:-0} tests"
+            if [ "${count:-0}" -eq 0 ]; then
+              echo "::error::no test carries the ctest label ${label}"
+              exit 1
+            fi
+          done
+
       - name: Test
         run: ctest --preset ci-windows
 
       - name: Upload test logs
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-logs-windows
           path: |
@@ -71,7 +90,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -96,12 +115,26 @@ jobs:
       - name: Build
         run: cmake --build --preset ci-linux --parallel 4
 
+      # A lost test registration would otherwise pass silently. Listing starts the JUCE test
+      # programs, hence xvfb-run.
+      - name: Check that the release labels have tests
+        shell: bash
+        run: |
+          for label in cli golden packaging paths smoke install; do
+            count="$(xvfb-run -a ctest --test-dir build/ci-linux -N -L "^${label}\$" | sed -nE 's/^Total Tests: ([0-9]+).*/\1/p')"
+            echo "label ${label}: ${count:-0} tests"
+            if [ "${count:-0}" -eq 0 ]; then
+              echo "::error::no test carries the ctest label ${label}"
+              exit 1
+            fi
+          done
+
       - name: Test
         run: xvfb-run -a ctest --preset ci-linux
 
       - name: Upload test logs
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-logs-linux
           path: |
@@ -117,7 +150,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -173,12 +206,25 @@ jobs:
           killall -9 AudioComponentRegistrar || true
           auval -v aufx Nwv1 Nwve
 
+      # A lost test registration would otherwise pass silently.
+      - name: Check that the release labels have tests
+        shell: bash
+        run: |
+          for label in cli golden packaging paths smoke install; do
+            count="$(ctest --test-dir build/ci-macos -N -L "^${label}\$" | sed -nE 's/^Total Tests: ([0-9]+).*/\1/p')"
+            echo "label ${label}: ${count:-0} tests"
+            if [ "${count:-0}" -eq 0 ]; then
+              echo "::error::no test carries the ctest label ${label}"
+              exit 1
+            fi
+          done
+
       - name: Test
         run: ctest --preset ci-macos
 
       - name: Upload test logs
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-logs-macos
           path: |
@@ -186,3 +232,23 @@ jobs:
             build/ci-macos/CMakeFiles/CMakeConfigureLog.yaml
           if-no-files-found: ignore
           retention-days: 14
+
+  # No build: licence texts, THIRD_PARTY.txt, release.yml, NoWave.iss, control, install rules and
+  # action pins (packaging/check_packaging.cmake), then its self-test on broken copies.
+  packaging:
+    name: Packaging consistency
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check packaging consistency
+        run: |
+          cmake --version
+          cmake -P packaging/check_packaging.cmake
+
+      - name: Self-test of the packaging check
+        run: cmake "-DNOWAVE_WORK_DIR=$RUNNER_TEMP/packaging-selftest" -P packaging/check_packaging_selftest.cmake

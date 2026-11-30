@@ -1,0 +1,35 @@
+NoWave for macOS - installation
+===============================
+
+This archive contains universal binaries (Apple silicon and Intel), macOS 11 or later:
+
+  NoWave.vst3        VST3 plugin
+  NoWave.component   Audio Unit plugin (effect, manufacturer code Nwve, subtype Nwv1)
+  NoWave.app         standalone application
+  CLI/nowave-cli     command-line renderer (keep libMoltenVK.dylib next to it)
+  LICENSE.txt        NoWave licence (GNU AGPLv3)
+  THIRD_PARTY.txt    third-party components; their licence texts are in THIRD_PARTY_LICENSES/
+
+1. Remove the download quarantine
+   The binaries are signed ad hoc, not notarized. After unpacking, run once in Terminal, in the
+   folder of this file:
+
+     xattr -dr com.apple.quarantine NoWave.vst3 NoWave.component NoWave.app CLI
+
+2. Copy the plugins and the application
+     NoWave.vst3       ->  ~/Library/Audio/Plug-Ins/VST3/
+     NoWave.component  ->  ~/Library/Audio/Plug-Ins/Components/
+     NoWave.app        ->  /Applications/
+   (or the same folders under /Library for all users).
+
+   If a host does not list the Audio Unit at once, log out and in again, or run:
+     killall -9 AudioComponentRegistrar
+
+3. Command-line renderer (optional)
+   Copy the folder CLI anywhere, for example to ~/bin/nowave, and start it from there:
+     ~/bin/nowave/nowave-cli --help
+
+GPU acceleration
+   NoWave computes room responses on the GPU through the bundled MoltenVK (Vulkan on Metal), which
+   needs macOS 12 or later. On macOS 11 NoWave uses its CPU raytracer instead (same features, the
+   room simulation takes longer).

@@ -1,0 +1,137 @@
+NoWave - third-party components
+===============================
+
+NoWave is free software under the GNU Affero General Public License, version 3 (file LICENSE.txt;
+in the SDK share/licenses/nowave/NoWave-LICENSE.txt). The complete corresponding source code of a
+release is published with that release on GitHub (source archives of its tag).
+
+NoWave contains the third-party components listed below. Their licence texts are in the folder
+THIRD_PARTY_LICENSES of the plugin and application packages (Windows: installation folder,
+Linux .deb: /usr/share/doc/nowave/THIRD_PARTY_LICENSES) and in share/licenses/nowave of the SDK.
+Every package carries every text; "Used in" names where a component is actually compiled in or
+shipped.
+
+Component: JUCE
+Version:   8.0.6
+License:   AGPL-3.0-only (JUCE is dual-licensed; NoWave uses it under the AGPLv3)
+File:      JUCE-LICENSE.md
+Used in:   plugin, standalone application, nowave-cli (all platforms); not in the SDK
+
+Component: VST3 SDK (Steinberg, bundled with JUCE 8.0.6)
+Version:   3.7.12
+License:   GPL-3.0 (option b of the dual licence; alternatively the proprietary Steinberg VST3 License)
+File:      VST3_SDK-LICENSE.txt
+Used in:   VST3 plugin (all platforms)
+
+Component: AudioUnitSDK (Apple, bundled with JUCE 8.0.6)
+Version:   as bundled with JUCE 8.0.6
+License:   Apache-2.0
+File:      AudioUnitSDK-LICENSE.txt
+Used in:   Audio Unit plugin (macOS only)
+
+Component: zlib (bundled with JUCE 8.0.6)
+Version:   1.2.3
+License:   Zlib
+File:      zlib-README.txt
+Used in:   plugin, standalone application, nowave-cli (all platforms)
+
+Component: libpng (bundled with JUCE 8.0.6)
+Version:   1.6.37
+License:   libpng-2.0 (PNG Reference Library License version 2)
+File:      libpng-LICENSE.txt
+Used in:   plugin, standalone application, nowave-cli (all platforms)
+
+Component: libjpeg (Independent JPEG Group, bundled with JUCE 8.0.6)
+Version:   6b
+License:   IJG
+File:      jpeglib-README.txt
+Used in:   plugin, standalone application, nowave-cli (all platforms)
+Notice:    This software is based in part on the work of the Independent JPEG Group.
+
+Component: HarfBuzz (bundled with JUCE 8.0.6)
+Version:   10.1.0
+License:   MIT-Modern-Variant ("Old MIT")
+File:      HarfBuzz-COPYING.txt
+Used in:   plugin, standalone application, nowave-cli (all platforms)
+
+Component: SheenBidi (bundled with JUCE 8.0.6)
+Version:   as bundled with JUCE 8.0.6
+License:   Apache-2.0
+File:      SheenBidi-LICENSE.txt
+Used in:   plugin, standalone application, nowave-cli (all platforms)
+
+Component: GLEW, with Mesa and Khronos notices (OpenGL loader in JUCE 8.0.6, juce_gl.h)
+Version:   as bundled with JUCE 8.0.6 (Mesa portion: 7.0)
+License:   BSD-3-Clause (GLEW), MIT (Mesa), MIT (Khronos)
+File:      GLEW-Mesa-Khronos-LICENSE.txt
+Used in:   plugin, standalone application, nowave-cli (all platforms)
+
+Component: MoltenVK (Khronos Group)
+Version:   1.4.2
+License:   Apache-2.0
+File:      MoltenVK-LICENSE.txt
+Used in:   macOS only: libMoltenVK.dylib in Contents/Frameworks of every bundle and next to nowave-cli
+
+Component: Vulkan-Headers (Khronos Group)
+Version:   1.4.341 (Windows; Linux and macOS use the headers of the build system's package)
+License:   Apache-2.0
+File:      Vulkan-Headers-LICENSE.txt
+Used in:   all binaries and the SDK (header definitions only, compiled in through volk)
+
+Component: volk
+Version:   vulkan-sdk-1.4.341.0 (commit d979819fd03de3a7606d6e23d6ff4968942599da)
+License:   MIT
+File:      volk-LICENSE.md
+Used in:   all binaries and the SDK
+
+Component: PFFFT
+Version:   1.3.1 (commit fbe9c2b96530ce274f12e008336a8202e15b859b)
+License:   BSD-like (PFFFT and the FFTPACK/UCAR notice)
+File:      PFFFT-LICENSE.txt
+Used in:   all binaries and the SDK
+
+Component: OpenGL Mathematics (GLM)
+Version:   1.0.1
+License:   MIT (alternatively The Happy Bunny License)
+File:      glm-LICENSE.txt
+Used in:   all binaries and the SDK (the SDK also ships the glm headers)
+
+Component: tinyobjloader
+Version:   v2.0.0rc13
+License:   MIT
+File:      tinyobjloader-LICENSE.txt
+Used in:   all binaries and the SDK
+
+Component: ufbx
+Version:   v0.23.0
+License:   MIT (alternatively public domain, Unlicense)
+File:      ufbx-LICENSE.txt
+Used in:   all binaries and the SDK
+
+Component: nlohmann/json
+Version:   3.12.0
+License:   MIT
+File:      nlohmann_json-LICENSE.MIT
+Used in:   all binaries and the SDK
+
+Component: nlohmann/json, portions taken from Abseil
+Version:   3.12.0
+License:   Apache-2.0
+File:      nlohmann_json-Apache-2.0.txt
+Used in:   all binaries and the SDK
+
+Component: pyroomacoustics (absorption data of the built-in materials, via Vorlaender 2008)
+Version:   materials.json at commit 021a666
+License:   MIT
+File:      pyroomacoustics-LICENSE.txt
+Used in:   all binaries and the SDK (material library data)
+
+Notes
+-----
+- VST is a registered trademark of Steinberg Media Technologies GmbH.
+- The VST3 wrapper of JUCE also contains the PreSonus Plug-In Extensions, placed in the public
+  domain by PreSonus Software Ltd. (no licence text required).
+- The Windows installer is built with Inno Setup; its own notices stay in the installer.
+- Catch2 is used only by the tests and is not shipped.
+- Linux packages link system libraries (ALSA, JACK, X11, FreeType, fontconfig, OpenGL, Vulkan
+  loader) at run time; they are not shipped with NoWave.

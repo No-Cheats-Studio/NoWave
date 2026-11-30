@@ -17,3 +17,16 @@ target_compile_definitions(nowave_tests_cli
         "NOWAVE_TEST_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/golden\""
 )
 add_dependencies(nowave_tests_cli NoWaveCli)
+
+# The CLI as a shipped program (P3-14, tests/cli/RuntimeChecks.cmake): cli/no-display starts it
+# without DISPLAY/WAYLAND_DISPLAY; cli/gpu-fallback (phase-3 F8) runs it with no loadable Vulkan
+# library and expects the CPU only and a successful render with --device auto.
+foreach(mode IN ITEMS no-display gpu-fallback)
+    add_test(NAME cli/${mode}
+             COMMAND "${CMAKE_COMMAND}" -DNOWAVE_MODE=${mode}
+                     "-DNOWAVE_CLI=$<TARGET_FILE:NoWaveCli>"
+                     "-DNOWAVE_INPUT=${CMAKE_CURRENT_SOURCE_DIR}/golden/studio_main.wav"
+                     "-DNOWAVE_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/runtime-${mode}-$<CONFIG>"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/RuntimeChecks.cmake")
+    set_tests_properties(cli/${mode} PROPERTIES LABELS cli TIMEOUT 300)
+endforeach()

@@ -95,3 +95,8 @@ endif()
 add_test(NAME packaging/consistency
          COMMAND "${CMAKE_COMMAND}" -P "${NoWave_SOURCE_DIR}/packaging/check_packaging.cmake")
 set_tests_properties(packaging/consistency PROPERTIES LABELS packaging)
+# Self-test of that check: broken copies of the packaging files must be rejected (P3-14).
+add_test(NAME packaging/consistency-selftest
+         COMMAND "${CMAKE_COMMAND}" "-DNOWAVE_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/packaging-selftest"
+                 -P "${NoWave_SOURCE_DIR}/packaging/check_packaging_selftest.cmake")
+set_tests_properties(packaging/consistency-selftest PROPERTIES LABELS packaging)

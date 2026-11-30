@@ -214,6 +214,7 @@ set(expected
     "${prefix}/share/licenses/nowave/NoWave-LICENSE.txt"
     "${prefix}/share/licenses/nowave/ufbx-LICENSE.txt"
     "${prefix}/share/licenses/nowave/glm-LICENSE.txt"
+    "${prefix}/share/licenses/nowave/THIRD_PARTY.txt"
     "${prefix}/share/nowave/examples/cpp/CMakeLists.txt"
     "${prefix}/share/nowave/examples/c/CMakeLists.txt"
     "${prefix}/share/nowave/examples/fetchcontent/CMakeLists.txt"

@@ -1,5 +1,19 @@
 name: Build and publish release
 
+# Manual release, started only by the user (workflow_dispatch, phase-3 P3-Q11).
+# Builds and packages Windows, Linux and macOS: VST3 plugin (plus AU on macOS), standalone app,
+# nowave-cli and the library SDK (CMake package NoWave, component NoWave_SDK).
+#   - Before packaging every OS runs the ctest labels cli and packaging (Linux under xvfb-run); the
+#     package presets switch the tests off, so the release configures with NOWAVE_BUILD_TESTS=ON and
+#     builds only the shipped targets, the SDK targets and nowave_tests_cli.
+#   - Every file of packaging/licenses/ is named one by one in each packaging step and in
+#     packaging/windows/NoWave.iss (a missing text fails loudly, phase-1 P08-3);
+#     packaging/check_packaging.cmake (ctest packaging/consistency) checks these lists.
+#   - Windows SDK: Release and Debug in one prefix (P3-Q9); Linux and macOS: Release.
+# Security: read-only token, only publish-release may write (it creates the release); actions are
+# pinned by commit SHA; nothing is downloaded without a pinned version (Inno Setup comes with the
+# runner image, MoltenVK is pinned by SHA256 in cmake/NoWaveMacBundle.cmake).
+
 on:
   workflow_dispatch:
     inputs:
@@ -18,7 +32,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   check-version:
@@ -27,7 +41,7 @@ jobs:
       contents: read
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -48,102 +62,200 @@ jobs:
   build-windows:
     needs: check-version
     runs-on: windows-latest
+    timeout-minutes: 120
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
+      # Headers and glslc; the runtime loader is not needed (volk loads vulkan-1.dll at run time,
+      # the runner has no GPU).
       - name: Install Vulkan SDK
-        uses: jakoch/install-vulkan-sdk-action@v1
+        uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
         with:
           vulkan_version: 1.4.341.1
           install_runtime: false
           cache: true
 
       - name: Configure
-        run: cmake --preset windows-package
+        run: cmake --preset windows-package -DNOWAVE_BUILD_TESTS=ON
 
-      - name: Build VST3 and Standalone
-        run: cmake --build --preset windows-package --parallel 2
+      - name: Build plugin, standalone app, CLI and the CLI tests
+        run: cmake --build --preset windows-package --parallel 2 --target NoWave_VST3 NoWave_Standalone NoWaveCli nowave_tests_cli
+
+      - name: Test CLI and packaging
+        run: ctest --test-dir build/release -C Release -L "cli|packaging" -LE bench --no-tests=error --output-on-failure --timeout 900
+
+      # P3-Q9: Release and Debug libraries in one prefix (Debug carries the postfix d). Only the
+      # core, its dependencies and the C API are built in Debug, never the plugin.
+      - name: Build the SDK (Release and Debug)
+        run: |
+          cmake --build --preset windows-package --parallel 2 --target nowave_c nowave_c_shared
+          cmake --build build/release --config Debug --parallel 2 --target nowave_c nowave_c_shared
+
+      - name: Install the SDK
+        shell: pwsh
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP "NoWave-Windows-SDK"
+          foreach ($config in @('Release', 'Debug')) {
+            cmake --install build/release --config $config --component NoWave_SDK --prefix $sdk
+            if ($LASTEXITCODE -ne 0) {
+              throw "cmake --install ($config) failed with exit code $LASTEXITCODE"
+            }
+          }
 
       - name: Package Windows artifacts
         shell: pwsh
         env:
           RELEASE_TAG: ${{ inputs.tag_name }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $safeTag = $env:RELEASE_TAG -replace '[^A-Za-z0-9._-]', '-'
+          $workspace = $env:GITHUB_WORKSPACE
           $stage = Join-Path $env:RUNNER_TEMP "NoWave-Windows"
-          $standalone = Join-Path $env:GITHUB_WORKSPACE "build\release\NoWave_artefacts\Release\Standalone\NoWave.exe"
-          $vst3 = Join-Path $env:GITHUB_WORKSPACE "build\release\NoWave_artefacts\Release\VST3\NoWave.vst3"
-          $ufbxLicense = Join-Path $env:GITHUB_WORKSPACE "build\release\_deps\ufbx-src\LICENSE"
-          $pffftLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\PFFFT-LICENSE.txt"
-          $volkLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\volk-LICENSE.md"
-          $glmLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\glm-LICENSE.txt"
-          $tinyobjLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\tinyobjloader-LICENSE.txt"
-          $nlohmannMitLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\nlohmann_json-LICENSE.MIT"
-          $nlohmannApacheLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\nlohmann_json-Apache-2.0.txt"
-          $pyroomacousticsLicense = Join-Path $env:GITHUB_WORKSPACE "packaging\licenses\pyroomacoustics-LICENSE.txt"
-          $archive = Join-Path $env:GITHUB_WORKSPACE "NoWave-$safeTag-Windows.zip"
+          $archive = Join-Path $workspace "NoWave-$safeTag-Windows.zip"
+          $standalone = Join-Path $workspace "build\release\NoWave_artefacts\Release\Standalone\NoWave.exe"
+          $cli = Join-Path $workspace "build\release\NoWaveCli_artefacts\Release\nowave-cli.exe"
+          $vst3 = Join-Path $workspace "build\release\NoWave_artefacts\Release\VST3\NoWave.vst3"
+          $nowaveLicense = Join-Path $workspace "LICENSE"
+          $thirdParty = Join-Path $workspace "packaging\THIRD_PARTY.txt"
+          $licenseSource = Join-Path $workspace "packaging\licenses"
+          # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
+          $licenses = @(
+            'AudioUnitSDK-LICENSE.txt'
+            'GLEW-Mesa-Khronos-LICENSE.txt'
+            'HarfBuzz-COPYING.txt'
+            'JUCE-LICENSE.md'
+            'MoltenVK-LICENSE.txt'
+            'PFFFT-LICENSE.txt'
+            'SheenBidi-LICENSE.txt'
+            'VST3_SDK-LICENSE.txt'
+            'Vulkan-Headers-LICENSE.txt'
+            'glm-LICENSE.txt'
+            'jpeglib-README.txt'
+            'libpng-LICENSE.txt'
+            'nlohmann_json-Apache-2.0.txt'
+            'nlohmann_json-LICENSE.MIT'
+            'pyroomacoustics-LICENSE.txt'
+            'tinyobjloader-LICENSE.txt'
+            'ufbx-LICENSE.txt'
+            'volk-LICENSE.md'
+            'zlib-README.txt'
+          )
 
-          if (!(Test-Path $standalone)) {
-            throw "Standalone executable was not produced: $standalone"
+          foreach ($file in @($standalone, $cli, $nowaveLicense, $thirdParty)) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
+              throw "File for the Windows package was not found: $file"
+            }
           }
-          if (!(Test-Path $vst3)) {
+          if (!(Test-Path -LiteralPath $vst3 -PathType Container)) {
             throw "VST3 bundle was not produced: $vst3"
           }
-          if (!(Test-Path $ufbxLicense)) {
-            throw "ufbx license was not found: $ufbxLicense"
-          }
-          if (!(Test-Path $pffftLicense)) {
-            throw "PFFFT license was not found: $pffftLicense"
-          }
-          if (!(Test-Path $volkLicense)) {
-            throw "volk license was not found: $volkLicense"
-          }
-          if (!(Test-Path $glmLicense)) {
-            throw "glm license was not found: $glmLicense"
-          }
-          if (!(Test-Path $tinyobjLicense)) {
-            throw "tinyobjloader license was not found: $tinyobjLicense"
-          }
-          if (!(Test-Path $nlohmannMitLicense)) {
-            throw "nlohmann/json MIT license was not found: $nlohmannMitLicense"
-          }
-          if (!(Test-Path $nlohmannApacheLicense)) {
-            throw "nlohmann/json Apache-2.0 license was not found: $nlohmannApacheLicense"
-          }
-          if (!(Test-Path $pyroomacousticsLicense)) {
-            throw "pyroomacoustics license was not found: $pyroomacousticsLicense"
+          foreach ($name in $licenses) {
+            if (!(Test-Path -LiteralPath (Join-Path $licenseSource $name) -PathType Leaf)) {
+              throw "Licence text was not found: $name"
+            }
           }
 
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item $standalone -Destination $stage
-          Copy-Item $vst3 -Destination $stage -Recurse
+          if (Test-Path -LiteralPath $stage) {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item -LiteralPath $standalone, $cli -Destination $stage
+          Copy-Item -LiteralPath $vst3 -Destination $stage -Recurse
+          Copy-Item -LiteralPath $nowaveLicense -Destination (Join-Path $stage "LICENSE.txt")
+          Copy-Item -LiteralPath $thirdParty -Destination $stage
           $licenseDirectory = Join-Path $stage "THIRD_PARTY_LICENSES"
-          New-Item -ItemType Directory -Force -Path $licenseDirectory | Out-Null
-          Copy-Item $ufbxLicense -Destination (Join-Path $licenseDirectory "ufbx-LICENSE.txt")
-          Copy-Item $pffftLicense -Destination (Join-Path $licenseDirectory "PFFFT-LICENSE.txt")
-          Copy-Item $volkLicense -Destination (Join-Path $licenseDirectory "volk-LICENSE.md")
-          Copy-Item $glmLicense -Destination (Join-Path $licenseDirectory "glm-LICENSE.txt")
-          Copy-Item $tinyobjLicense -Destination (Join-Path $licenseDirectory "tinyobjloader-LICENSE.txt")
-          Copy-Item $nlohmannMitLicense -Destination (Join-Path $licenseDirectory "nlohmann_json-LICENSE.MIT")
-          Copy-Item $nlohmannApacheLicense -Destination (Join-Path $licenseDirectory "nlohmann_json-Apache-2.0.txt")
-          Copy-Item $pyroomacousticsLicense -Destination (Join-Path $licenseDirectory "pyroomacoustics-LICENSE.txt")
+          New-Item -ItemType Directory -Path $licenseDirectory | Out-Null
+          foreach ($name in $licenses) {
+            Copy-Item -LiteralPath (Join-Path $licenseSource $name) -Destination $licenseDirectory
+          }
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive -Force
 
+      - name: Package Windows SDK
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $safeTag = $env:RELEASE_TAG -replace '[^A-Za-z0-9._-]', '-'
+          $sdk = Join-Path $env:RUNNER_TEMP "NoWave-Windows-SDK"
+          $archive = Join-Path $env:GITHUB_WORKSPACE "NoWave-$safeTag-Windows-SDK.zip"
+          $licenseDirectory = Join-Path $sdk "share\licenses\nowave"
+          # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
+          $licenses = @(
+            'AudioUnitSDK-LICENSE.txt'
+            'GLEW-Mesa-Khronos-LICENSE.txt'
+            'HarfBuzz-COPYING.txt'
+            'JUCE-LICENSE.md'
+            'MoltenVK-LICENSE.txt'
+            'PFFFT-LICENSE.txt'
+            'SheenBidi-LICENSE.txt'
+            'VST3_SDK-LICENSE.txt'
+            'Vulkan-Headers-LICENSE.txt'
+            'glm-LICENSE.txt'
+            'jpeglib-README.txt'
+            'libpng-LICENSE.txt'
+            'nlohmann_json-Apache-2.0.txt'
+            'nlohmann_json-LICENSE.MIT'
+            'pyroomacoustics-LICENSE.txt'
+            'tinyobjloader-LICENSE.txt'
+            'ufbx-LICENSE.txt'
+            'volk-LICENSE.md'
+            'zlib-README.txt'
+          )
+          # Layout of the SDK (cmake/NoWaveInstall.cmake): headers, Release and Debug libraries,
+          # the shared C library, the CMake package, examples and the licence folder.
+          $required = @(
+            'include\nowave\nowave.hpp'
+            'include\nowave\nowave.h'
+            'include\nowave\version.h'
+            'lib\nowave_c.lib'
+            'lib\nowave_cd.lib'
+            'lib\nowave_c_shared.lib'
+            'lib\nowave_c_sharedd.lib'
+            'bin\nowave_c_shared.dll'
+            'bin\nowave_c_sharedd.dll'
+            'lib\cmake\NoWave\NoWaveConfig.cmake'
+            'lib\cmake\NoWave\NoWaveConfigVersion.cmake'
+            'lib\cmake\NoWave\NoWaveTargets.cmake'
+            'lib\cmake\NoWave\NoWaveTargets-release.cmake'
+            'lib\cmake\NoWave\NoWaveTargets-debug.cmake'
+            'share\nowave\examples\cpp'
+            'share\nowave\examples\c'
+            'share\licenses\nowave\NoWave-LICENSE.txt'
+            'share\licenses\nowave\THIRD_PARTY.txt'
+          )
+
+          foreach ($path in $required) {
+            if (!(Test-Path -LiteralPath (Join-Path $sdk $path))) {
+              throw "The SDK is incomplete, missing: $path"
+            }
+          }
+          foreach ($name in $licenses) {
+            if (!(Test-Path -LiteralPath (Join-Path $licenseDirectory $name) -PathType Leaf)) {
+              throw "Licence text is missing in the SDK: $name"
+            }
+          }
+          Compress-Archive -Path (Join-Path $sdk '*') -DestinationPath $archive -Force
+
+      # Inno Setup 6 comes with the windows-latest image (runner-images readme); nothing is
+      # downloaded here. A missing compiler stops the job.
       - name: Build Windows installer
         shell: pwsh
         env:
           RELEASE_TAG: ${{ inputs.tag_name }}
         run: |
-          choco install innosetup --yes --no-progress
           $safeTag = $env:RELEASE_TAG -replace '[^A-Za-z0-9._-]', '-'
           $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
           $installer = Join-Path $env:GITHUB_WORKSPACE "NoWave-$safeTag-Windows-Installer.exe"
           $env:NOWAVE_RELEASE_TAG = $safeTag
 
           if (!(Test-Path $iscc)) {
-            throw "Inno Setup compiler was not found: $iscc"
+            throw "Inno Setup 6 is not installed on the runner: $iscc"
           }
+          Write-Host "Inno Setup $((Get-Item $iscc).VersionInfo.ProductVersion)"
           & $iscc "/O$env:GITHUB_WORKSPACE" "/FNoWave-$safeTag-Windows-Installer" "packaging\windows\NoWave.iss"
           if ($LASTEXITCODE -ne 0) {
             throw "Inno Setup failed with exit code $LASTEXITCODE"
@@ -153,21 +265,26 @@ jobs:
           }
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: NoWave-Windows
           path: |
             NoWave-*-Windows.zip
             NoWave-*-Windows-Installer.exe
+            NoWave-*-Windows-SDK.zip
           if-no-files-found: error
 
   build-linux:
     needs: check-version
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
+      # Same package list as ci.yml, xvfb for the tests.
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -177,136 +294,451 @@ jobs:
             libfreetype-dev libfontconfig1-dev \
             libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
             libxinerama-dev libxrandr-dev libxrender-dev \
-            libglu1-mesa-dev mesa-common-dev
+            libglu1-mesa-dev mesa-common-dev \
+            xvfb
 
       - name: Configure
-        run: cmake --preset linux-package
+        run: cmake --preset linux-package -DNOWAVE_BUILD_TESTS=ON
 
-      - name: Build VST3 and Standalone
-        run: cmake --build --preset linux-package --parallel 2
+      - name: Build plugin, standalone app, CLI, SDK and the CLI tests
+        run: cmake --build --preset linux-package --parallel 4 --target NoWave_VST3 NoWave_Standalone NoWaveCli nowave_tests_cli nowave_c nowave_c_shared
+
+      - name: Test CLI and packaging
+        run: xvfb-run -a ctest --test-dir build/linux-release -L "cli|packaging" -LE bench --no-tests=error --output-on-failure --timeout 900
+
+      - name: Install the SDK
+        run: |
+          sdk="$RUNNER_TEMP/NoWave-Linux-SDK"
+          rm -rf "$sdk"
+          cmake --install build/linux-release --component NoWave_SDK --prefix "$sdk"
 
       - name: Package Linux artifacts
         env:
           RELEASE_TAG: ${{ inputs.tag_name }}
         run: |
+          set -euo pipefail
           safe_tag="$(printf '%s' "$RELEASE_TAG" | sed 's/[^A-Za-z0-9._-]/-/g')"
           stage="$RUNNER_TEMP/NoWave-Linux"
-          standalone="$GITHUB_WORKSPACE/build/linux-release/NoWave_artefacts/Release/Standalone/NoWave"
-          vst3="$GITHUB_WORKSPACE/build/linux-release/NoWave_artefacts/Release/VST3/NoWave.vst3"
-          ufbx_license="$GITHUB_WORKSPACE/build/linux-release/_deps/ufbx-src/LICENSE"
-          pffft_license="$GITHUB_WORKSPACE/packaging/licenses/PFFFT-LICENSE.txt"
-          volk_license="$GITHUB_WORKSPACE/packaging/licenses/volk-LICENSE.md"
-          glm_license="$GITHUB_WORKSPACE/packaging/licenses/glm-LICENSE.txt"
-          tinyobj_license="$GITHUB_WORKSPACE/packaging/licenses/tinyobjloader-LICENSE.txt"
-          nlohmann_mit_license="$GITHUB_WORKSPACE/packaging/licenses/nlohmann_json-LICENSE.MIT"
-          nlohmann_apache_license="$GITHUB_WORKSPACE/packaging/licenses/nlohmann_json-Apache-2.0.txt"
-          pyroomacoustics_license="$GITHUB_WORKSPACE/packaging/licenses/pyroomacoustics-LICENSE.txt"
           archive="$GITHUB_WORKSPACE/NoWave-$safe_tag-Linux.tar.gz"
+          standalone="$GITHUB_WORKSPACE/build/linux-release/NoWave_artefacts/Release/Standalone/NoWave"
+          cli="$GITHUB_WORKSPACE/build/linux-release/NoWaveCli_artefacts/Release/nowave-cli"
+          vst3="$GITHUB_WORKSPACE/build/linux-release/NoWave_artefacts/Release/VST3/NoWave.vst3"
+          nowave_license="$GITHUB_WORKSPACE/LICENSE"
+          third_party="$GITHUB_WORKSPACE/packaging/THIRD_PARTY.txt"
+          license_source="$GITHUB_WORKSPACE/packaging/licenses"
+          # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
+          licenses=(
+            AudioUnitSDK-LICENSE.txt
+            GLEW-Mesa-Khronos-LICENSE.txt
+            HarfBuzz-COPYING.txt
+            JUCE-LICENSE.md
+            MoltenVK-LICENSE.txt
+            PFFFT-LICENSE.txt
+            SheenBidi-LICENSE.txt
+            VST3_SDK-LICENSE.txt
+            Vulkan-Headers-LICENSE.txt
+            glm-LICENSE.txt
+            jpeglib-README.txt
+            libpng-LICENSE.txt
+            nlohmann_json-Apache-2.0.txt
+            nlohmann_json-LICENSE.MIT
+            pyroomacoustics-LICENSE.txt
+            tinyobjloader-LICENSE.txt
+            ufbx-LICENSE.txt
+            volk-LICENSE.md
+            zlib-README.txt
+          )
 
           test -x "$standalone" || { echo "Standalone executable was not produced: $standalone"; exit 1; }
+          test -x "$cli" || { echo "nowave-cli was not produced: $cli"; exit 1; }
           test -d "$vst3" || { echo "VST3 bundle was not produced: $vst3"; exit 1; }
-          test -f "$ufbx_license" || { echo "ufbx license was not found: $ufbx_license"; exit 1; }
-          test -f "$pffft_license" || { echo "PFFFT license was not found: $pffft_license"; exit 1; }
-          test -f "$volk_license" || { echo "volk license was not found: $volk_license"; exit 1; }
-          test -f "$glm_license" || { echo "glm license was not found: $glm_license"; exit 1; }
-          test -f "$tinyobj_license" || { echo "tinyobjloader license was not found: $tinyobj_license"; exit 1; }
-          test -f "$nlohmann_mit_license" || { echo "nlohmann/json MIT license was not found: $nlohmann_mit_license"; exit 1; }
-          test -f "$nlohmann_apache_license" || { echo "nlohmann/json Apache-2.0 license was not found: $nlohmann_apache_license"; exit 1; }
-          test -f "$pyroomacoustics_license" || { echo "pyroomacoustics license was not found: $pyroomacoustics_license"; exit 1; }
+          test -f "$nowave_license" || { echo "NoWave licence was not found: $nowave_license"; exit 1; }
+          test -f "$third_party" || { echo "THIRD_PARTY.txt was not found: $third_party"; exit 1; }
+          for name in "${licenses[@]}"; do
+            test -f "$license_source/$name" || { echo "Licence text was not found: $name"; exit 1; }
+          done
 
-          mkdir -p "$stage"
-          cp "$standalone" "$stage/"
-          cp -a "$vst3" "$stage/"
+          rm -rf "$stage"
           mkdir -p "$stage/THIRD_PARTY_LICENSES"
-          cp "$ufbx_license" "$stage/THIRD_PARTY_LICENSES/ufbx-LICENSE.txt"
-          cp "$pffft_license" "$stage/THIRD_PARTY_LICENSES/PFFFT-LICENSE.txt"
-          cp "$volk_license" "$stage/THIRD_PARTY_LICENSES/volk-LICENSE.md"
-          cp "$glm_license" "$stage/THIRD_PARTY_LICENSES/glm-LICENSE.txt"
-          cp "$tinyobj_license" "$stage/THIRD_PARTY_LICENSES/tinyobjloader-LICENSE.txt"
-          cp "$nlohmann_mit_license" "$stage/THIRD_PARTY_LICENSES/nlohmann_json-LICENSE.MIT"
-          cp "$nlohmann_apache_license" "$stage/THIRD_PARTY_LICENSES/nlohmann_json-Apache-2.0.txt"
-          cp "$pyroomacoustics_license" "$stage/THIRD_PARTY_LICENSES/pyroomacoustics-LICENSE.txt"
+          cp "$standalone" "$cli" "$stage/"
+          cp -a "$vst3" "$stage/"
+          cp "$nowave_license" "$stage/LICENSE.txt"
+          cp "$third_party" "$stage/THIRD_PARTY.txt"
+          for name in "${licenses[@]}"; do
+            cp "$license_source/$name" "$stage/THIRD_PARTY_LICENSES/$name"
+          done
           tar -czf "$archive" -C "$stage" .
 
       - name: Build Linux installer
         env:
           RELEASE_TAG: ${{ inputs.tag_name }}
         run: |
+          set -euo pipefail
           safe_tag="$(printf '%s' "$RELEASE_TAG" | sed 's/[^A-Za-z0-9._-]/-/g')"
           version="$(printf '%s' "$RELEASE_TAG" | sed -E 's/^v//; s/-/~/g; s/[^A-Za-z0-9.+~]/./g; s/[.+~]+$//')"
           [[ "$version" =~ ^[0-9] ]] || { echo "Release tag must produce a Debian version starting with a digit"; exit 1; }
           package_root="$RUNNER_TEMP/nowave-deb"
+          doc_dir="$package_root/usr/share/doc/nowave"
           installer="$GITHUB_WORKSPACE/NoWave-$safe_tag-Linux-Installer.deb"
           standalone="$GITHUB_WORKSPACE/build/linux-release/NoWave_artefacts/Release/Standalone/NoWave"
+          cli="$GITHUB_WORKSPACE/build/linux-release/NoWaveCli_artefacts/Release/nowave-cli"
           vst3="$GITHUB_WORKSPACE/build/linux-release/NoWave_artefacts/Release/VST3/NoWave.vst3"
-          ufbx_license="$GITHUB_WORKSPACE/build/linux-release/_deps/ufbx-src/LICENSE"
-          pffft_license="$GITHUB_WORKSPACE/packaging/licenses/PFFFT-LICENSE.txt"
-          volk_license="$GITHUB_WORKSPACE/packaging/licenses/volk-LICENSE.md"
-          glm_license="$GITHUB_WORKSPACE/packaging/licenses/glm-LICENSE.txt"
-          tinyobj_license="$GITHUB_WORKSPACE/packaging/licenses/tinyobjloader-LICENSE.txt"
-          nlohmann_mit_license="$GITHUB_WORKSPACE/packaging/licenses/nlohmann_json-LICENSE.MIT"
-          nlohmann_apache_license="$GITHUB_WORKSPACE/packaging/licenses/nlohmann_json-Apache-2.0.txt"
-          pyroomacoustics_license="$GITHUB_WORKSPACE/packaging/licenses/pyroomacoustics-LICENSE.txt"
+          nowave_license="$GITHUB_WORKSPACE/LICENSE"
+          third_party="$GITHUB_WORKSPACE/packaging/THIRD_PARTY.txt"
+          license_source="$GITHUB_WORKSPACE/packaging/licenses"
+          # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
+          licenses=(
+            AudioUnitSDK-LICENSE.txt
+            GLEW-Mesa-Khronos-LICENSE.txt
+            HarfBuzz-COPYING.txt
+            JUCE-LICENSE.md
+            MoltenVK-LICENSE.txt
+            PFFFT-LICENSE.txt
+            SheenBidi-LICENSE.txt
+            VST3_SDK-LICENSE.txt
+            Vulkan-Headers-LICENSE.txt
+            glm-LICENSE.txt
+            jpeglib-README.txt
+            libpng-LICENSE.txt
+            nlohmann_json-Apache-2.0.txt
+            nlohmann_json-LICENSE.MIT
+            pyroomacoustics-LICENSE.txt
+            tinyobjloader-LICENSE.txt
+            ufbx-LICENSE.txt
+            volk-LICENSE.md
+            zlib-README.txt
+          )
 
           test -x "$standalone" || { echo "Standalone executable was not produced: $standalone"; exit 1; }
+          test -x "$cli" || { echo "nowave-cli was not produced: $cli"; exit 1; }
           test -d "$vst3" || { echo "VST3 bundle was not produced: $vst3"; exit 1; }
-          test -f "$ufbx_license" || { echo "ufbx license was not found: $ufbx_license"; exit 1; }
-          test -f "$pffft_license" || { echo "PFFFT license was not found: $pffft_license"; exit 1; }
-          test -f "$volk_license" || { echo "volk license was not found: $volk_license"; exit 1; }
-          test -f "$glm_license" || { echo "glm license was not found: $glm_license"; exit 1; }
-          test -f "$tinyobj_license" || { echo "tinyobjloader license was not found: $tinyobj_license"; exit 1; }
-          test -f "$nlohmann_mit_license" || { echo "nlohmann/json MIT license was not found: $nlohmann_mit_license"; exit 1; }
-          test -f "$nlohmann_apache_license" || { echo "nlohmann/json Apache-2.0 license was not found: $nlohmann_apache_license"; exit 1; }
-          test -f "$pyroomacoustics_license" || { echo "pyroomacoustics license was not found: $pyroomacoustics_license"; exit 1; }
+          test -f "$nowave_license" || { echo "NoWave licence was not found: $nowave_license"; exit 1; }
+          test -f "$third_party" || { echo "THIRD_PARTY.txt was not found: $third_party"; exit 1; }
+          for name in "${licenses[@]}"; do
+            test -f "$license_source/$name" || { echo "Licence text was not found: $name"; exit 1; }
+          done
 
+          rm -rf "$package_root"
           mkdir -p "$package_root/DEBIAN" \
             "$package_root/usr/bin" \
             "$package_root/usr/lib/vst3" \
             "$package_root/usr/share/applications" \
-            "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES"
+            "$doc_dir/THIRD_PARTY_LICENSES"
           sed "s/@VERSION@/$version/" packaging/linux/control > "$package_root/DEBIAN/control"
-          cp "$standalone" "$package_root/usr/bin/NoWave"
+          install -m 755 "$standalone" "$package_root/usr/bin/NoWave"
+          install -m 755 "$cli" "$package_root/usr/bin/nowave-cli"
           cp -a "$vst3" "$package_root/usr/lib/vst3/"
-          cp packaging/linux/nowave.desktop "$package_root/usr/share/applications/nowave.desktop"
-          cp "$ufbx_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/ufbx-LICENSE.txt"
-          cp "$pffft_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/PFFFT-LICENSE.txt"
-          cp "$volk_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/volk-LICENSE.md"
-          cp "$glm_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/glm-LICENSE.txt"
-          cp "$tinyobj_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/tinyobjloader-LICENSE.txt"
-          cp "$nlohmann_mit_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/nlohmann_json-LICENSE.MIT"
-          cp "$nlohmann_apache_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/nlohmann_json-Apache-2.0.txt"
-          cp "$pyroomacoustics_license" "$package_root/usr/share/doc/nowave/THIRD_PARTY_LICENSES/pyroomacoustics-LICENSE.txt"
-          chmod 755 "$package_root/usr/bin/NoWave"
+          install -m 644 packaging/linux/nowave.desktop "$package_root/usr/share/applications/nowave.desktop"
+          install -m 644 "$nowave_license" "$doc_dir/LICENSE.txt"
+          install -m 644 "$third_party" "$doc_dir/THIRD_PARTY.txt"
+          for name in "${licenses[@]}"; do
+            install -m 644 "$license_source/$name" "$doc_dir/THIRD_PARTY_LICENSES/$name"
+          done
           dpkg-deb --build --root-owner-group "$package_root" "$installer"
           dpkg-deb --info "$installer"
+          dpkg-deb --contents "$installer"
+
+      - name: Package Linux SDK
+        env:
+          RELEASE_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          safe_tag="$(printf '%s' "$RELEASE_TAG" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          sdk="$RUNNER_TEMP/NoWave-Linux-SDK"
+          archive="$GITHUB_WORKSPACE/NoWave-$safe_tag-Linux-SDK.tar.gz"
+          license_dir="$sdk/share/licenses/nowave"
+          # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
+          licenses=(
+            AudioUnitSDK-LICENSE.txt
+            GLEW-Mesa-Khronos-LICENSE.txt
+            HarfBuzz-COPYING.txt
+            JUCE-LICENSE.md
+            MoltenVK-LICENSE.txt
+            PFFFT-LICENSE.txt
+            SheenBidi-LICENSE.txt
+            VST3_SDK-LICENSE.txt
+            Vulkan-Headers-LICENSE.txt
+            glm-LICENSE.txt
+            jpeglib-README.txt
+            libpng-LICENSE.txt
+            nlohmann_json-Apache-2.0.txt
+            nlohmann_json-LICENSE.MIT
+            pyroomacoustics-LICENSE.txt
+            tinyobjloader-LICENSE.txt
+            ufbx-LICENSE.txt
+            volk-LICENSE.md
+            zlib-README.txt
+          )
+          # Layout of the SDK (cmake/NoWaveInstall.cmake), Release only.
+          required=(
+            include/nowave/nowave.hpp
+            include/nowave/nowave.h
+            include/nowave/version.h
+            lib/libnowave_c.a
+            lib/libnowave_c_shared.so
+            lib/cmake/NoWave/NoWaveConfig.cmake
+            lib/cmake/NoWave/NoWaveConfigVersion.cmake
+            lib/cmake/NoWave/NoWaveTargets.cmake
+            lib/cmake/NoWave/NoWaveTargets-release.cmake
+            share/nowave/examples/cpp
+            share/nowave/examples/c
+            share/licenses/nowave/NoWave-LICENSE.txt
+            share/licenses/nowave/THIRD_PARTY.txt
+          )
+
+          for path in "${required[@]}"; do
+            test -e "$sdk/$path" || { echo "The SDK is incomplete, missing: $path"; exit 1; }
+          done
+          for name in "${licenses[@]}"; do
+            test -f "$license_dir/$name" || { echo "Licence text is missing in the SDK: $name"; exit 1; }
+          done
+          tar -czf "$archive" -C "$sdk" .
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: NoWave-Linux
           path: |
             NoWave-*-Linux.tar.gz
             NoWave-*-Linux-Installer.deb
+            NoWave-*-Linux-SDK.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    needs: check-version
+    runs-on: macos-15
+    # Universal compiles every source twice (arm64 and x86_64).
+    timeout-minutes: 150
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Build tools as in ci.yml: Vulkan headers and loader for FindVulkan, glslc for the shaders.
+      # The shipped MoltenVK is not this one: cmake/NoWaveMacBundle.cmake downloads the pinned
+      # release (version and SHA256 of archive and dylib).
+      - name: Install Vulkan (MoltenVK, loader, headers, glslc)
+        run: |
+          brew install molten-vk vulkan-loader vulkan-headers shaderc
+          echo "VULKAN_SDK=$(brew --prefix)" >> "$GITHUB_ENV"
+
+      # macos-package: universal (arm64 + x86_64, macOS 11.0+), NOWAVE_BUNDLE_MOLTENVK=ON.
+      - name: Configure
+        run: cmake --preset macos-package -DNOWAVE_BUILD_TESTS=ON
+
+      - name: Build plugins, standalone app, CLI, SDK and the CLI tests
+        run: cmake --build --preset macos-package --parallel 3 --target NoWave_VST3 NoWave_AU NoWave_Standalone NoWaveCli nowave_tests_cli nowave_c nowave_c_shared
+
+      - name: Check architectures, bundled MoltenVK and signatures
+        shell: bash
+        run: |
+          art=build/macos-release/NoWave_artefacts/Release
+          cli_dir=build/macos-release/NoWaveCli_artefacts/Release
+          bundles=("$art/VST3/NoWave.vst3" "$art/AU/NoWave.component" "$art/Standalone/NoWave.app")
+          binaries=("${bundles[0]}/Contents/MacOS/NoWave" "${bundles[1]}/Contents/MacOS/NoWave"
+                    "${bundles[2]}/Contents/MacOS/NoWave" "$cli_dir/nowave-cli" "$cli_dir/libMoltenVK.dylib")
+          for bundle in "${bundles[@]}"; do
+            binaries+=("$bundle/Contents/Frameworks/libMoltenVK.dylib")
+          done
+          for file in "${binaries[@]}"; do
+            archs="$(lipo -archs "$file" | tr ' ' '\n' | sort | xargs)"
+            echo "$file: $archs"
+            if [ "$archs" != "arm64 x86_64" ]; then
+              echo "::error file=$file::expected the architectures x86_64 arm64, found: $archs"
+              exit 1
+            fi
+          done
+          for bundle in "${bundles[@]}"; do
+            codesign --verify --deep --verbose=2 "$bundle"
+          done
+          codesign --verify --verbose=2 "$cli_dir/libMoltenVK.dylib"
+
+      - name: Validate the Audio Unit (auval)
+        shell: bash
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R build/macos-release/NoWave_artefacts/Release/AU/NoWave.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -v aufx Nwv1 Nwve
+
+      - name: Test CLI and packaging
+        run: ctest --test-dir build/macos-release -L "cli|packaging" -LE bench --no-tests=error --output-on-failure --timeout 900
+
+      - name: Install the SDK
+        run: |
+          sdk="$RUNNER_TEMP/NoWave-macOS-SDK"
+          rm -rf "$sdk"
+          cmake --install build/macos-release --component NoWave_SDK --prefix "$sdk"
+
+      - name: Package macOS artifacts
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          safe_tag="$(printf '%s' "$RELEASE_TAG" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          stage="$RUNNER_TEMP/NoWave-macOS"
+          archive="$GITHUB_WORKSPACE/NoWave-$safe_tag-macOS.zip"
+          art="$GITHUB_WORKSPACE/build/macos-release/NoWave_artefacts/Release"
+          cli_dir="$GITHUB_WORKSPACE/build/macos-release/NoWaveCli_artefacts/Release"
+          nowave_license="$GITHUB_WORKSPACE/LICENSE"
+          third_party="$GITHUB_WORKSPACE/packaging/THIRD_PARTY.txt"
+          install_notes="$GITHUB_WORKSPACE/packaging/macos/INSTALL-macOS.txt"
+          license_source="$GITHUB_WORKSPACE/packaging/licenses"
+          # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
+          licenses=(
+            AudioUnitSDK-LICENSE.txt
+            GLEW-Mesa-Khronos-LICENSE.txt
+            HarfBuzz-COPYING.txt
+            JUCE-LICENSE.md
+            MoltenVK-LICENSE.txt
+            PFFFT-LICENSE.txt
+            SheenBidi-LICENSE.txt
+            VST3_SDK-LICENSE.txt
+            Vulkan-Headers-LICENSE.txt
+            glm-LICENSE.txt
+            jpeglib-README.txt
+            libpng-LICENSE.txt
+            nlohmann_json-Apache-2.0.txt
+            nlohmann_json-LICENSE.MIT
+            pyroomacoustics-LICENSE.txt
+            tinyobjloader-LICENSE.txt
+            ufbx-LICENSE.txt
+            volk-LICENSE.md
+            zlib-README.txt
+          )
+
+          for bundle in VST3/NoWave.vst3 AU/NoWave.component Standalone/NoWave.app; do
+            test -d "$art/$bundle" || { echo "Bundle was not produced: $art/$bundle"; exit 1; }
+          done
+          test -x "$cli_dir/nowave-cli" || { echo "nowave-cli was not produced: $cli_dir/nowave-cli"; exit 1; }
+          test -f "$cli_dir/libMoltenVK.dylib" || { echo "MoltenVK is missing next to nowave-cli"; exit 1; }
+          for file in "$nowave_license" "$third_party" "$install_notes"; do
+            test -f "$file" || { echo "File for the macOS package was not found: $file"; exit 1; }
+          done
+          for name in "${licenses[@]}"; do
+            test -f "$license_source/$name" || { echo "Licence text was not found: $name"; exit 1; }
+          done
+
+          # ditto keeps symbolic links, permissions and the ad-hoc signatures of the bundles.
+          rm -rf "$stage"
+          mkdir -p "$stage/CLI" "$stage/THIRD_PARTY_LICENSES"
+          ditto "$art/VST3/NoWave.vst3" "$stage/NoWave.vst3"
+          ditto "$art/AU/NoWave.component" "$stage/NoWave.component"
+          ditto "$art/Standalone/NoWave.app" "$stage/NoWave.app"
+          ditto "$cli_dir/nowave-cli" "$stage/CLI/nowave-cli"
+          ditto "$cli_dir/libMoltenVK.dylib" "$stage/CLI/libMoltenVK.dylib"
+          cp "$nowave_license" "$stage/LICENSE.txt"
+          cp "$third_party" "$stage/THIRD_PARTY.txt"
+          cp "$install_notes" "$stage/INSTALL-macOS.txt"
+          for name in "${licenses[@]}"; do
+            cp "$license_source/$name" "$stage/THIRD_PARTY_LICENSES/$name"
+          done
+          for bundle in "$stage/NoWave.vst3" "$stage/NoWave.component" "$stage/NoWave.app"; do
+            codesign --verify --deep --verbose=2 "$bundle"
+          done
+          codesign --verify --verbose=2 "$stage/CLI/libMoltenVK.dylib"
+          ditto -c -k --sequesterRsrc "$stage" "$archive"
+
+      - name: Package macOS SDK
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          safe_tag="$(printf '%s' "$RELEASE_TAG" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          sdk="$RUNNER_TEMP/NoWave-macOS-SDK"
+          archive="$GITHUB_WORKSPACE/NoWave-$safe_tag-macOS-SDK.tar.gz"
+          license_dir="$sdk/share/licenses/nowave"
+          # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
+          licenses=(
+            AudioUnitSDK-LICENSE.txt
+            GLEW-Mesa-Khronos-LICENSE.txt
+            HarfBuzz-COPYING.txt
+            JUCE-LICENSE.md
+            MoltenVK-LICENSE.txt
+            PFFFT-LICENSE.txt
+            SheenBidi-LICENSE.txt
+            VST3_SDK-LICENSE.txt
+            Vulkan-Headers-LICENSE.txt
+            glm-LICENSE.txt
+            jpeglib-README.txt
+            libpng-LICENSE.txt
+            nlohmann_json-Apache-2.0.txt
+            nlohmann_json-LICENSE.MIT
+            pyroomacoustics-LICENSE.txt
+            tinyobjloader-LICENSE.txt
+            ufbx-LICENSE.txt
+            volk-LICENSE.md
+            zlib-README.txt
+          )
+          # Layout of the SDK (cmake/NoWaveInstall.cmake), Release only, universal.
+          required=(
+            include/nowave/nowave.hpp
+            include/nowave/nowave.h
+            include/nowave/version.h
+            lib/libnowave_c.a
+            lib/libnowave_c_shared.dylib
+            lib/cmake/NoWave/NoWaveConfig.cmake
+            lib/cmake/NoWave/NoWaveConfigVersion.cmake
+            lib/cmake/NoWave/NoWaveTargets.cmake
+            lib/cmake/NoWave/NoWaveTargets-release.cmake
+            share/nowave/examples/cpp
+            share/nowave/examples/c
+            share/licenses/nowave/NoWave-LICENSE.txt
+            share/licenses/nowave/THIRD_PARTY.txt
+          )
+
+          for path in "${required[@]}"; do
+            test -e "$sdk/$path" || { echo "The SDK is incomplete, missing: $path"; exit 1; }
+          done
+          for name in "${licenses[@]}"; do
+            test -f "$license_dir/$name" || { echo "Licence text is missing in the SDK: $name"; exit 1; }
+          done
+          archs="$(lipo -archs "$sdk/lib/libnowave_c_shared.dylib" | tr ' ' '\n' | sort | xargs)"
+          if [ "$archs" != "arm64 x86_64" ]; then
+            echo "::error::libnowave_c_shared.dylib: expected the architectures x86_64 arm64, found: $archs"
+            exit 1
+          fi
+          tar -czf "$archive" -C "$sdk" .
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: NoWave-macOS
+          path: |
+            NoWave-*-macOS.zip
+            NoWave-*-macOS-SDK.tar.gz
           if-no-files-found: error
 
   publish-release:
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux, build-macos]
     runs-on: ubuntu-24.04
+    # The only job with write access: it creates the tag and the release.
+    permissions:
+      contents: write
     steps:
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: NoWave-Windows
           path: release-artifacts
 
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: NoWave-Linux
           path: release-artifacts
 
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: NoWave-macOS
+          path: release-artifacts
+
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ inputs.tag_name }}
           target_commitish: ${{ github.sha }}
@@ -316,7 +748,11 @@ jobs:
           files: |
             release-artifacts/NoWave-*-Windows.zip
             release-artifacts/NoWave-*-Windows-Installer.exe
+            release-artifacts/NoWave-*-Windows-SDK.zip
             release-artifacts/NoWave-*-Linux.tar.gz
             release-artifacts/NoWave-*-Linux-Installer.deb
+            release-artifacts/NoWave-*-Linux-SDK.tar.gz
+            release-artifacts/NoWave-*-macOS.zip
+            release-artifacts/NoWave-*-macOS-SDK.tar.gz
           fail_on_unmatched_files: true
           make_latest: ${{ !inputs.prerelease }}

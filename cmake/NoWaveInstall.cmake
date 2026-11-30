@@ -135,14 +135,14 @@ install(FILES "${NoWave_SOURCE_DIR}/LICENSE"
     RENAME NoWave-LICENSE.txt
     COMPONENT ${NOWAVE_SDK_COMPONENT}
 )
+# Every third-party licence text (ufbx included since P3-14) and the overview THIRD_PARTY.txt;
+# packaging/check_packaging.cmake checks both against release.yml and NoWave.iss.
 install(DIRECTORY "${NoWave_SOURCE_DIR}/packaging/licenses/"
     DESTINATION "${NOWAVE_INSTALL_LICENSEDIR}"
     COMPONENT ${NOWAVE_SDK_COMPONENT}
 )
-# ufbx ships its licence in the source archive (as in release.yml).
-install(FILES "${ufbx_SOURCE_DIR}/LICENSE"
+install(FILES "${NoWave_SOURCE_DIR}/packaging/THIRD_PARTY.txt"
     DESTINATION "${NOWAVE_INSTALL_LICENSEDIR}"
-    RENAME ufbx-LICENSE.txt
     COMPONENT ${NOWAVE_SDK_COMPONENT}
 )
 install(DIRECTORY "${NoWave_SOURCE_DIR}/examples/"
