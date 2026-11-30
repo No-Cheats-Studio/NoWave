@@ -11,10 +11,14 @@
 #      and the files of the entries are exactly the files of packaging/licenses/.
 #   4. Version and vendor: a literal version in packaging/linux/control equals
 #      project(NoWave VERSION ...); the vendor (COMPANY_NAME in cmake/NoWavePlugin.cmake, P3-Q3)
-#      equals AppPublisher in NoWave.iss and the Maintainer name in control.
+#      equals AppPublisher in NoWave.iss and the Maintainer name in control; the Maintainer address
+#      is a real e-mail address, no reserved placeholder domain (F14a, e.g. example.invalid).
 #   5. Workflows: every action in release.yml and ci.yml is pinned by a full commit SHA; release.yml
 #      reads with contents: read at the top and grants contents: write exactly once
 #      (publish-release).
+#   6. macOS SDK (P3-14b): NoWaveInstall.cmake installs the pinned libMoltenVK.dylib, the step
+#      "Package macOS SDK" requires lib/libMoltenVK.dylib and runs packaging/macos/check_sdk.sh
+#      (ci.yml too), the script keeps its Mach-O checks, THIRD_PARTY.txt names the SDK for MoltenVK.
 # -DNOWAVE_SOURCE_DIR=<dir> checks another tree (default: the tree of this script); the self-test
 # packaging/check_packaging_selftest.cmake runs it on broken copies.
 # Exit 0 = consistent; otherwise message(FATAL_ERROR) lists every finding with its file (exit 1).
@@ -247,6 +251,54 @@ else()
     endforeach()
 endif()
 
+# ----------------------------------------------------------- macOS SDK: MoltenVK (P3-14b, F14b)
+if(NOT install_rules_MISSING)
+    string(FIND "${install_rules}" "install(FILES \"\${NOWAVE_MOLTENVK_DYLIB}\"" position)
+    if(position EQUAL -1)
+        finding("cmake/NoWaveInstall.cmake: the macOS SDK does not install libMoltenVK.dylib (install(FILES \"\${NOWAVE_MOLTENVK_DYLIB}\" ...))")
+    endif()
+endif()
+if(NOT release_MISSING)
+    workflow_step("${release}" "Package macOS SDK" block)
+    if(NOT block STREQUAL "")
+        set(required_names "")
+        if(block MATCHES "\n *required=\\(([^)]*)\\)")
+            string(REGEX MATCHALL "[A-Za-z0-9_./+-]+" required_names "${CMAKE_MATCH_1}")
+        endif()
+        if(NOT "lib/libMoltenVK.dylib" IN_LIST required_names)
+            finding("release.yml, step 'Package macOS SDK': lib/libMoltenVK.dylib is not in the list 'required'")
+        endif()
+        string(FIND "${block}" "packaging/macos/check_sdk.sh" position)
+        if(position EQUAL -1)
+            finding("release.yml, step 'Package macOS SDK': packaging/macos/check_sdk.sh is not run")
+        endif()
+    endif()
+endif()
+read_text("${root}/.github/workflows/ci.yml" ci_workflow)
+string(FIND "${ci_workflow}" "packaging/macos/check_sdk.sh" position)
+if(NOT ci_workflow_MISSING AND position EQUAL -1)
+    finding("ci.yml: packaging/macos/check_sdk.sh is not run (job macos)")
+endif()
+# The Mach-O checks of the script: architectures, install name, dependencies, LC_RPATH, signature.
+read_text("${root}/packaging/macos/check_sdk.sh" sdk_check)
+if(sdk_check_MISSING)
+    finding("packaging/macos/check_sdk.sh: file not found")
+else()
+    foreach(needle IN ITEMS "/libMoltenVK.dylib\"" "lipo -archs" "\"@rpath/libMoltenVK.dylib\""
+                            "otool -L" "LC_RPATH" "codesign --verify")
+        string(FIND "${sdk_check}" "${needle}" position)
+        if(position EQUAL -1)
+            finding("packaging/macos/check_sdk.sh: the check '${needle}' is missing")
+        endif()
+    endforeach()
+endif()
+if(NOT third_party_MISSING)
+    string(REGEX MATCH "\nFile: *MoltenVK-LICENSE.txt\nUsed in:[^\n]*" moltenvk_entry "\n${third_party}")
+    if(NOT moltenvk_entry MATCHES "SDK")
+        finding("packaging/THIRD_PARTY.txt, entry MoltenVK: 'Used in' does not name the macOS SDK")
+    endif()
+endif()
+
 # ------------------------------------------------------------------------ version and vendor
 read_text("${root}/CMakeLists.txt" top_level)
 read_text("${root}/packaging/linux/control" control)
@@ -286,9 +338,20 @@ if(NOT iss_MISSING)
     endif()
 endif()
 if(NOT control_MISSING)
-    if("\n${control}" MATCHES "\nMaintainer: *([^<\n]*[^ <\n]) *<")
-        if(NOT CMAKE_MATCH_1 STREQUAL vendor)
-            finding("packaging/linux/control: Maintainer '${CMAKE_MATCH_1}' differs from COMPANY_NAME '${vendor}'")
+    if("\n${control}" MATCHES "\nMaintainer: *([^<\n]*[^ <\n]) *<([^>\n]*)>")
+        set(maintainer_name "${CMAKE_MATCH_1}")
+        set(maintainer_address "${CMAKE_MATCH_2}")
+        if(NOT maintainer_name STREQUAL vendor)
+            finding("packaging/linux/control: Maintainer '${maintainer_name}' differs from COMPANY_NAME '${vendor}'")
+        endif()
+        # F14a: a real contact address; reserved test domains (RFC 2606/6761) such as the old
+        # placeholder noreply@example.invalid are rejected.
+        string(TOLOWER "${maintainer_address}" address_lower)
+        if(NOT address_lower MATCHES "^[a-z0-9._%+-]+@([a-z0-9-]+\\.)+[a-z]+$")
+            finding("packaging/linux/control: Maintainer address '${maintainer_address}' is not an e-mail address")
+        elseif(address_lower MATCHES "\\.(invalid|example|test|localhost|local)$"
+               OR address_lower MATCHES "@(.*\\.)?example\\.(com|net|org)$")
+            finding("packaging/linux/control: Maintainer address '${maintainer_address}' is a reserved placeholder domain (F14a: real contact address)")
         endif()
     else()
         finding("packaging/linux/control: no Maintainer 'Name <address>'")
@@ -323,4 +386,4 @@ if(finding_count GREATER 0)
     message(FATAL_ERROR "packaging consistency: ${finding_count} finding(s)\n  - ${text}")
 endif()
 message(STATUS "packaging consistency: OK (${license_count} licence texts, release.yml, NoWave.iss, "
-               "THIRD_PARTY.txt, control, install rules, pinned actions)")
+               "THIRD_PARTY.txt, control, install rules, macOS SDK MoltenVK, pinned actions)")

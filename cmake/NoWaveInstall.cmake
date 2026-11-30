@@ -10,7 +10,8 @@
 #                                      the import library of NoWave::c_shared (Windows); with MSVC
 #                                      Debug also the compiler PDBs
 #   bin/ (Windows) or lib/             the shared C library
-#   lib/cmake/NoWave/                  NoWaveConfig.cmake, NoWaveConfigVersion.cmake,
+#   lib/libMoltenVK.dylib              macOS with NOWAVE_BUNDLE_MOLTENVK: the pinned MoltenVK (P3-14b)
+#   lib/cmake/NoWave/                NoWaveConfig.cmake, NoWaveConfigVersion.cmake,
 #                                      NoWaveTargets.cmake, NoWaveTargets-<config>.cmake
 #   share/licenses/nowave/             NoWave's licence and the third-party licence texts
 #   share/nowave/examples/             examples/{cpp,c,fetchcontent}
@@ -97,6 +98,31 @@ if(MSVC)
             )
         endif()
     endforeach()
+endif()
+
+# --------------------------------------------------------------------- MoltenVK (macOS, P3-14b)
+# F14b: the pinned MoltenVK of cmake/NoWaveMacBundle.cmake (version and SHA256 checked at every
+# configure, the same file the bundles and nowave-cli get) goes into lib/ next to
+# libnowave_c_shared.dylib. core/src/sim/VulkanContext.cpp loads ./libMoltenVK.dylib relative to the
+# image NoWave is linked into, so the shared C library reaches the GPU without Homebrew Vulkan; a
+# program that links the core statically puts the dylib next to itself or into Contents/Frameworks.
+# No ICD JSON: the SDK has no Vulkan loader, NoWave loads MoltenVK directly. Like every bundled copy
+# the installed one is signed ad hoc again; packaging/macos/check_sdk.sh checks it.
+if(APPLE AND NOWAVE_BUNDLE_MOLTENVK AND DEFINED NOWAVE_MOLTENVK_DYLIB)
+    install(FILES "${NOWAVE_MOLTENVK_DYLIB}"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        COMPONENT ${NOWAVE_SDK_COMPONENT}
+    )
+    install(CODE "
+        set(nowave_moltenvk \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/libMoltenVK.dylib\")
+        execute_process(
+            COMMAND \"${NOWAVE_CODESIGN_EXECUTABLE}\" --force --sign - --timestamp=none \"\${nowave_moltenvk}\"
+            RESULT_VARIABLE nowave_codesign_result)
+        if(NOT nowave_codesign_result EQUAL 0)
+            message(FATAL_ERROR \"codesign failed for \${nowave_moltenvk} (\${nowave_codesign_result})\")
+        endif()"
+        COMPONENT ${NOWAVE_SDK_COMPONENT}
+    )
 endif()
 
 # ---------------------------------------------------------------------------------- headers

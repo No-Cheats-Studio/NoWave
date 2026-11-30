@@ -16,7 +16,8 @@
 # (list, ';' or '|' separated; may be empty for a single-config tree without CMAKE_BUILD_TYPE),
 # NOWAVE_GENERATOR, NOWAVE_GENERATOR_PLATFORM, NOWAVE_GENERATOR_TOOLSET, NOWAVE_C_COMPILER,
 # NOWAVE_CXX_COMPILER, NOWAVE_OSX_ARCHITECTURES, NOWAVE_OSX_DEPLOYMENT_TARGET, NOWAVE_EXE_SUFFIX,
-# NOWAVE_LIBDIR, NOWAVE_DEP_DIRS (fetchcontent: NAME=dir entries separated by '|').
+# NOWAVE_LIBDIR, NOWAVE_DEP_DIRS (fetchcontent: NAME=dir entries separated by '|'),
+# NOWAVE_EXPECT_MOLTENVK (ON: lib/libMoltenVK.dylib must be installed, macOS, P3-14b).
 #
 # Builds use --parallel $ENV{CMAKE_BUILD_PARALLEL_LEVEL} (default 1); with Visual Studio the
 # compiler processes per project are capped at 3 (CL_MPCount), as for every local NoWave build.
@@ -227,6 +228,10 @@ foreach(config IN LISTS NOWAVE_CONFIGS)
         list(APPEND expected "${package_dir}/NoWaveTargets-${config_lower}.cmake")
     endif()
 endforeach()
+# macOS with NOWAVE_BUNDLE_MOLTENVK (P3-14b): the pinned MoltenVK next to the shared C library.
+if(NOWAVE_EXPECT_MOLTENVK)
+    list(APPEND expected "${prefix}/${NOWAVE_LIBDIR}/libMoltenVK.dylib")
+endif()
 foreach(file IN LISTS expected)
     if(NOT EXISTS "${file}")
         message(FATAL_ERROR "missing in the SDK: ${file}")

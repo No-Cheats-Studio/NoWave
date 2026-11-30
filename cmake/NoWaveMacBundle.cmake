@@ -7,6 +7,7 @@
 #   - Copies the universal libMoltenVK.dylib into Contents/Frameworks of NoWave_AU, NoWave_VST3 and
 #     NoWave_Standalone and next to nowave-cli (NoWaveCli), and signs ad hoc again: the copy runs
 #     after JUCE's _juce_adhoc_sign and would otherwise leave the bundle signature invalid.
+#   - Sets NOWAVE_MOLTENVK_DYLIB; cmake/NoWaveInstall.cmake installs it into lib/ of the SDK.
 #   - core/src/sim/VulkanContext.cpp loads it first (../Frameworks/libMoltenVK.dylib, then
 #     ./libMoltenVK.dylib relative to its own image), then the system loader, Homebrew, the CPU.
 # The dylib of MoltenVK 1.4.2 needs macOS 12 (LC_BUILD_VERSION minos 12.0 in both slices). On
@@ -24,8 +25,9 @@ foreach(_nowave_target IN ITEMS NoWave_AU NoWave_VST3 NoWave_Standalone NoWaveCl
         list(APPEND _nowave_moltenvk_targets ${_nowave_target})
     endif()
 endforeach()
-if(NOT _nowave_moltenvk_targets)
-    message(STATUS "NOWAVE_BUNDLE_MOLTENVK: no plugin or CLI target, nothing to bundle")
+# The SDK (cmake/NoWaveInstall.cmake, P3-14b) installs the dylib too, also from a core-only tree.
+if(NOT _nowave_moltenvk_targets AND NOT NOWAVE_INSTALL)
+    message(STATUS "NOWAVE_BUNDLE_MOLTENVK: no plugin, CLI or SDK install, nothing to bundle")
     return()
 endif()
 

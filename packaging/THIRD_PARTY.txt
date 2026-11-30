@@ -70,7 +70,7 @@ Component: MoltenVK (Khronos Group)
 Version:   1.4.2
 License:   Apache-2.0
 File:      MoltenVK-LICENSE.txt
-Used in:   macOS only: libMoltenVK.dylib in Contents/Frameworks of every bundle and next to nowave-cli
+Used in:   macOS only: libMoltenVK.dylib in Contents/Frameworks of every bundle, next to nowave-cli and in lib/ of the macOS SDK
 
 Component: Vulkan-Headers (Khronos Group)
 Version:   1.4.341 (Windows; Linux and macOS use the headers of the build system's package)

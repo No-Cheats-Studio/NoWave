@@ -9,7 +9,8 @@ name: Build and publish release
 #   - Every file of packaging/licenses/ is named one by one in each packaging step and in
 #     packaging/windows/NoWave.iss (a missing text fails loudly, phase-1 P08-3);
 #     packaging/check_packaging.cmake (ctest packaging/consistency) checks these lists.
-#   - Windows SDK: Release and Debug in one prefix (P3-Q9); Linux and macOS: Release.
+#   - Windows SDK: Release and Debug in one prefix (P3-Q9); Linux and macOS: Release. The macOS
+#     SDK carries the pinned MoltenVK in lib/ (P3-14b), checked by packaging/macos/check_sdk.sh.
 # Security: read-only token, only publish-release may write (it creates the release); actions are
 # pinned by commit SHA; nothing is downloaded without a pinned version (Inno Setup comes with the
 # runner image, MoltenVK is pinned by SHA256 in cmake/NoWaveMacBundle.cmake).
@@ -673,13 +674,15 @@ jobs:
             volk-LICENSE.md
             zlib-README.txt
           )
-          # Layout of the SDK (cmake/NoWaveInstall.cmake), Release only, universal.
+          # Layout of the SDK (cmake/NoWaveInstall.cmake), Release only, universal; the pinned
+          # MoltenVK next to the shared C library (P3-14b).
           required=(
             include/nowave/nowave.hpp
             include/nowave/nowave.h
             include/nowave/version.h
             lib/libnowave_c.a
             lib/libnowave_c_shared.dylib
+            lib/libMoltenVK.dylib
             lib/cmake/NoWave/NoWaveConfig.cmake
             lib/cmake/NoWave/NoWaveConfigVersion.cmake
             lib/cmake/NoWave/NoWaveTargets.cmake
@@ -696,11 +699,9 @@ jobs:
           for name in "${licenses[@]}"; do
             test -f "$license_dir/$name" || { echo "Licence text is missing in the SDK: $name"; exit 1; }
           done
-          archs="$(lipo -archs "$sdk/lib/libnowave_c_shared.dylib" | tr ' ' '\n' | sort | xargs)"
-          if [ "$archs" != "arm64 x86_64" ]; then
-            echo "::error::libnowave_c_shared.dylib: expected the architectures x86_64 arm64, found: $archs"
-            exit 1
-          fi
+          # Universal dylibs, install name @rpath/libMoltenVK.dylib, no Homebrew or build path in
+          # otool -L, only relative LC_RPATH entries, valid MoltenVK signature.
+          bash packaging/macos/check_sdk.sh "$sdk"
           tar -czf "$archive" -C "$sdk" .
 
       - name: Upload macOS artifacts

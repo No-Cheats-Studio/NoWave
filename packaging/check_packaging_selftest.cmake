@@ -26,7 +26,8 @@ set(copied_files
     packaging/THIRD_PARTY.txt
     packaging/windows/NoWave.iss
     packaging/linux/control
-    packaging/macos/INSTALL-macOS.txt)
+    packaging/macos/INSTALL-macOS.txt
+    packaging/macos/check_sdk.sh)
 
 function(make_copy case out)
     set(copy "${NOWAVE_WORK_DIR}/${case}")
@@ -57,6 +58,24 @@ function(change_file copy file anchor old new)
     math(EXPR after_start "${position} + ${old_length}")
     string(SUBSTRING "${tail}" ${after_start} -1 after)
     file(WRITE "${copy}/${file}" "${head}${before}${new}${after}")
+endfunction()
+
+# Replaces the first line of <copy>/<file> that starts with <prefix> by <line>.
+function(change_line copy file prefix line)
+    file(READ "${copy}/${file}" text)
+    string(REPLACE "\r" "" text "${text}")
+    string(FIND "\n${text}" "\n${prefix}" start)
+    if(start EQUAL -1)
+        message(FATAL_ERROR "self-test: no line '${prefix}...' in ${file}, the change no longer applies")
+    endif()
+    string(SUBSTRING "${text}" 0 ${start} head)
+    string(SUBSTRING "${text}" ${start} -1 tail)
+    string(FIND "${tail}" "\n" end_of_line)
+    set(after "")
+    if(NOT end_of_line EQUAL -1)
+        string(SUBSTRING "${tail}" ${end_of_line} -1 after)
+    endif()
+    file(WRITE "${copy}/${file}" "${head}${line}${after}")
 endfunction()
 
 function(run_check copy result output)
@@ -143,7 +162,7 @@ expect_rejected(third-party-version "${copy}" "THIRD_PARTY.txt" "HarfBuzz" "Vers
 
 # 8. A literal version in control that differs from CMakeLists.txt.
 make_copy(control-version copy)
-change_file("${copy}" packaging/linux/control "Version:" "@VERSION@" "9.9.9")
+change_line("${copy}" packaging/linux/control "Version:" "Version: 9.9.9")
 expect_rejected(control-version "${copy}" "packaging/linux/control" "9.9.9")
 
 # 9. Another vendor in the installer.
@@ -179,6 +198,46 @@ make_copy(sdk-third-party copy)
 change_file("${copy}" cmake/NoWaveInstall.cmake "install(FILES"
     "\"\${NoWave_SOURCE_DIR}/packaging/THIRD_PARTY.txt\"" "\"\${NoWave_SOURCE_DIR}/packaging/OTHER.txt\"")
 expect_rejected(sdk-third-party "${copy}" "NoWaveInstall.cmake" "THIRD_PARTY.txt")
+
+# 15. The macOS SDK step no longer requires MoltenVK (P3-14b).
+make_copy(macos-sdk-moltenvk copy)
+change_file("${copy}" .github/workflows/release.yml "- name: Package macOS SDK"
+    "            lib/libMoltenVK.dylib\n" "")
+expect_rejected(macos-sdk-moltenvk "${copy}" "Package macOS SDK" "lib/libMoltenVK.dylib")
+
+# 16. The SDK no longer installs MoltenVK.
+make_copy(sdk-moltenvk-install copy)
+change_file("${copy}" cmake/NoWaveInstall.cmake "MoltenVK (macOS, P3-14b)"
+    "install(FILES \"\${NOWAVE_MOLTENVK_DYLIB}\"" "install(FILES \"\${NOWAVE_OTHER_DYLIB}\"")
+expect_rejected(sdk-moltenvk-install "${copy}" "NoWaveInstall.cmake" "libMoltenVK.dylib")
+
+# 17. The macOS SDK step skips its Mach-O check.
+make_copy(macos-sdk-check copy)
+change_file("${copy}" .github/workflows/release.yml "- name: Package macOS SDK"
+    "bash packaging/macos/check_sdk.sh \"$sdk\"" "true")
+expect_rejected(macos-sdk-check "${copy}" "Package macOS SDK" "check_sdk.sh")
+
+# 18. The check script no longer checks the install name of MoltenVK.
+make_copy(sdk-check-install-name copy)
+change_file("${copy}" packaging/macos/check_sdk.sh "check_install_name \"$moltenvk\""
+    "\"@rpath/libMoltenVK.dylib\"" "\"@rpath/libOther.dylib\"")
+expect_rejected(sdk-check-install-name "${copy}" "check_sdk.sh" "@rpath/libMoltenVK.dylib")
+
+# 19. THIRD_PARTY.txt no longer names the SDK for MoltenVK.
+make_copy(third-party-moltenvk copy)
+change_file("${copy}" packaging/THIRD_PARTY.txt "Component: MoltenVK"
+    " and in lib/ of the macOS SDK" "")
+expect_rejected(third-party-moltenvk "${copy}" "THIRD_PARTY.txt" "MoltenVK")
+
+# 20. The old placeholder address as Maintainer (F14a).
+make_copy(maintainer-placeholder copy)
+change_line("${copy}" packaging/linux/control "Maintainer:" "Maintainer: No Cheats <noreply@example.invalid>")
+expect_rejected(maintainer-placeholder "${copy}" "packaging/linux/control" "example.invalid")
+
+# 21. No e-mail address as Maintainer.
+make_copy(maintainer-address copy)
+change_line("${copy}" packaging/linux/control "Maintainer:" "Maintainer: No Cheats <no-cheats>")
+expect_rejected(maintainer-address "${copy}" "packaging/linux/control" "not an e-mail address")
 
 list(LENGTH failures failure_count)
 if(failure_count GREATER 0)

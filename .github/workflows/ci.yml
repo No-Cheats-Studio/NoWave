@@ -11,6 +11,7 @@ name: CI
 # files, start without a display, CPU fallback when no Vulkan library loads, phase-3 F8), packaging,
 # paths (P3-11b/c), standalone;smoke (P3-13), install and install-fetch (SDK, P3-06); a step before
 # it fails if one of these labels has no test. Linux runs ctest under xvfb-run.
+# macOS also installs the SDK and checks it with packaging/macos/check_sdk.sh (MoltenVK, P3-14b).
 # The job "packaging" checks licences, release.yml, NoWave.iss and pins without building.
 # Security: read-only token, no secrets, pull_request (never pull_request_target), actions pinned by
 # commit SHA (packaging/check_packaging.cmake checks this).
@@ -221,6 +222,16 @@ jobs:
 
       - name: Test
         run: ctest --preset ci-macos
+
+      # P3-14b: the SDK as release.yml packs it: lib/libMoltenVK.dylib, universal dylibs, install
+      # names, no Homebrew or build path, only relative LC_RPATH entries.
+      - name: Check the macOS SDK (MoltenVK, install names, rpaths)
+        shell: bash
+        run: |
+          sdk="$RUNNER_TEMP/NoWave-macOS-SDK"
+          rm -rf "$sdk"
+          cmake --install build/ci-macos --component NoWave_SDK --prefix "$sdk"
+          bash packaging/macos/check_sdk.sh "$sdk"
 
       - name: Upload test logs
         if: failure()
