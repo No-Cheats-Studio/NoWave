@@ -662,6 +662,47 @@ TEST_CASE("nowave-cli rejects a hostile state file with exit 2 instead of crashi
     CHECK_FALSE((temp / "o.wav").exists());
 }
 
+TEST_CASE("nowave-cli names a refused room of the state (exit 2, no path), it does not wait for a late room", "[cli]")
+{
+    TempFolder temp;
+    const auto input = temp / "in.wav";
+    REQUIRE(writeMono(input, makeInput(1, 100, 480, 0.01), kRate));
+
+    const auto renderWithRoom = [&](const std::string& roomXml, const juce::String& name)
+    {
+        const auto xml = "<NOWAVE_STATE stateFormat=\"1\" nowaveVersion=\"1.0.0\" gpuDevice=\"cpu\">" + roomXml + "</NOWAVE_STATE>";
+        const auto blob = stateBlob(xml);
+        const auto state = temp / name;
+        REQUIRE(state.replaceWithData(blob.getData(), blob.getSize()));
+        const auto start = juce::Time::getMillisecondCounter();
+        auto run = runCli({ "render", "--in", input.getFullPathName(), "--out", (temp / "o.wav").getFullPathName(),
+                            "--state", state.getFullPathName(), "--device", "cpu", "--tail", "0.1" },
+                          120000);
+        INFO(run.output);
+        REQUIRE(run.finished);
+        CHECK(juce::Time::getMillisecondCounter() - start < 20000);  // far below the 60 s ready timeout
+        CHECK_FALSE((temp / "o.wav").exists());
+        return run;
+    };
+
+    SECTION("a network (UNC) path")
+    {
+        const auto run = renderWithRoom("<ROOM type=\"file\" id=\"\\\\192.0.2.1\\share\\room.obj\"/>", "unc.bin");
+        CHECK(run.exitCode == 2);
+        CHECK(run.output.contains("room file of the state was refused"));
+        CHECK_FALSE(run.output.contains("not ready"));
+        CHECK_FALSE(run.output.contains("192.0.2.1"));
+    }
+    SECTION("a local file that does not exist")
+    {
+        const auto missing = (temp / "gone.obj").getFullPathName().toStdString();
+        const auto run = renderWithRoom("<ROOM type=\"file\" id=\"" + missing + "\"/>", "missing.bin");
+        CHECK(run.exitCode == 2);
+        CHECK(run.output.contains("room file of the state was refused"));
+        CHECK_FALSE(run.output.contains("gone.obj"));
+    }
+}
+
 TEST_CASE("nowave-cli --scene renders a scene file; a broken scene is a file problem (exit 2)", "[cli]")
 {
     TempFolder temp;

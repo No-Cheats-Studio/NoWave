@@ -113,6 +113,15 @@ public:
     static bool waitReady(juce::AudioProcessor& processor, std::chrono::milliseconds timeout,
                           const std::atomic<bool>& cancel);
 
+    /**
+     * Why the room of the last loaded state is missing (refused path, unreadable file or scene,
+     * unknown preset), as a short text without paths; empty when the state had a room or none.
+     * Cleared by setRoomMesh/setRoomScene. OfflineRenderer::RoomProblem for NoWave processors
+     * (other processors: empty).
+     */
+    juce::String getRoomProblem() const;
+    static juce::String roomProblemOf(juce::AudioProcessor& processor);
+
     std::shared_ptr<const std::vector<nowave::RaySegment>> getRayPathsSnapshot() const;
 
     /**
@@ -169,6 +178,7 @@ private:
 
     mutable std::mutex roomMeshMutex;
     std::shared_ptr<const nowave::RoomMesh> activeRoomMesh;
+    juce::String roomProblem;  // roomMeshMutex; see getRoomProblem()
     // JSON of the scene room (roomMeshMutex); written to the state only while the room type is
     // "scene".
     std::shared_ptr<const std::string> roomSceneJson;

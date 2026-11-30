@@ -67,8 +67,8 @@ std::unique_ptr<juce::AudioFormatWriter> makeWriter(OutputFormat format, juce::F
 }
 }  // namespace
 
-OfflineRenderer::OfflineRenderer(ProcessorFactory factory, WaitReady waitReady)
-    : factory_(std::move(factory)), waitReady_(std::move(waitReady))
+OfflineRenderer::OfflineRenderer(ProcessorFactory factory, WaitReady waitReady, RoomProblem roomProblem)
+    : factory_(std::move(factory)), waitReady_(std::move(waitReady)), roomProblem_(std::move(roomProblem))
 {
     registerFormats(formats_);
 }
@@ -180,6 +180,11 @@ OfflineResult OfflineRenderer::renderUnchecked(const OfflineJob& job, const Prog
     auto processor = factory_ ? factory_() : nullptr;
     if (processor == nullptr)
         return failure("The processor could not be created");
+
+    // A refused or unloadable room never becomes ready: report the reason now (a file problem).
+    if (roomProblem_)
+        if (const auto problem = roomProblem_(*processor); problem.isNotEmpty())
+            return failure(problem);
 
     processor->setNonRealtime(true);
 

@@ -528,6 +528,10 @@ void NoWaveAudioProcessor::setRoomMesh(std::shared_ptr<const nowave::RoomMesh> m
     saveCurrentRoomAudioSettings();
     restoreRoomAudioSettings(sourceType, identifier);
     applyRoomMesh(std::move(mesh));
+    {
+        const std::lock_guard<std::mutex> lock(roomMeshMutex);
+        roomProblem = juce::String();
+    }
 
     apvts.state.setProperty(nowave::StateProps::roomSourceType, sourceType, nullptr);
     apvts.state.setProperty(nowave::StateProps::roomIdentifier, identifier, nullptr);
@@ -664,12 +668,15 @@ void NoWaveAudioProcessor::restoreRoomFromState()
     const auto type = nowave::state::roomTypeFromKey(sourceType).value_or(RoomType::None);
 
     std::shared_ptr<const nowave::RoomMesh> restored;
+    juce::String problem;  // short reason without a path, for getRoomProblem()
     try
     {
         if (type == RoomType::Preset)
         {
             if (const auto presetId = nowave::RoomPresets::fromKey(identifier.toStdString()))
                 restored = nowave::RoomPresets::createMesh(*presetId);
+            else
+                problem = "The room preset of the state is unknown";
         }
         else if (type == RoomType::File && identifier.isNotEmpty())
         {
@@ -682,6 +689,8 @@ void NoWaveAudioProcessor::restoreRoomFromState()
             {
                 juce::Logger::writeToLog(juce::String("NoWave: The room file of the state is not loaded: ")
                                          + nowave::describe(checked.problem) + ".");
+                problem = juce::String("The room file of the state was refused (local absolute paths only): ")
+                          + nowave::describe(checked.problem);
             }
             else
             {
@@ -690,6 +699,8 @@ void NoWaveAudioProcessor::restoreRoomFromState()
                     juce::Logger::writeToLog("NoWave: " + juce::String::fromUTF8(warning.c_str()));
                 if (result.success)
                     restored = result.mesh;
+                else
+                    problem = "The room file of the state could not be read";
             }
         }
         else if (type == RoomType::Scene)
@@ -703,21 +714,43 @@ void NoWaveAudioProcessor::restoreRoomFromState()
             // that does not build leaves no room but stays in the state, like a missing file.
             auto parsed = json != nullptr ? nowave::parseSceneJson(*json) : nowave::Result<nowave::SceneDocument> {};
             if (!parsed.ok())
+            {
                 juce::Logger::writeToLog("NoWave: The scene of the state cannot be read: " + firstError(parsed.diagnostics));
+                problem = "The room scene of the state cannot be read";
+            }
             else if (auto built = nowave::buildScene(*parsed.value); built.ok() && built.value->mesh != nullptr)
                 restored = std::move(built.value->mesh);
             else
+            {
                 juce::Logger::writeToLog("NoWave: The scene of the state cannot be built: " + firstError(built.diagnostics));
+                problem = "The room scene of the state cannot be built";
+            }
         }
     }
     catch (...)
     {
         restored = nullptr; // e.g. a path the file system rejects: no room, no exception to the host
         juce::Logger::writeToLog("NoWave: The room of the state cannot be loaded.");
+        problem = "The room of the state cannot be loaded";
     }
 
     restoreRoomAudioSettings(sourceType, identifier);
     applyRoomMesh(std::move(restored));
+    const std::lock_guard<std::mutex> lock(roomMeshMutex);
+    roomProblem = problem;
+}
+
+juce::String NoWaveAudioProcessor::getRoomProblem() const
+{
+    const std::lock_guard<std::mutex> lock(roomMeshMutex);
+    return roomProblem;
+}
+
+juce::String NoWaveAudioProcessor::roomProblemOf(juce::AudioProcessor& processor)
+{
+    if (auto* plugin = dynamic_cast<NoWaveAudioProcessor*>(&processor))
+        return plugin->getRoomProblem();
+    return {};
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

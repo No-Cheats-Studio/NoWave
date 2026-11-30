@@ -411,7 +411,8 @@ bool RenderRunner::start(std::vector<offline::OfflineJob> jobs, juce::MemoryBloc
 
 void RenderRunner::run()
 {
-    offline::OfflineRenderer renderer(renderProcessorFactory(stateBlob, sidechains), &NoWaveAudioProcessor::waitReady);
+    offline::OfflineRenderer renderer(renderProcessorFactory(stateBlob, sidechains), &NoWaveAudioProcessor::waitReady,
+                                      &NoWaveAudioProcessor::roomProblemOf);
     const auto progress = [this](double fraction) { progressValue.store(fraction, std::memory_order_relaxed); };
     std::vector<offline::OfflineResult> results;
     if (batchRun)

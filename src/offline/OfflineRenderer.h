@@ -66,7 +66,12 @@ public:
     /** Fraction 0..1 of the job (render) or of the whole batch (renderBatch). */
     using Progress = std::function<void(double)>;
 
-    OfflineRenderer(ProcessorFactory factory, WaitReady waitReady);
+    /** Short reason (no paths) why the processor has no usable room, empty when it has none to report. */
+    using RoomProblem = std::function<juce::String(juce::AudioProcessor&)>;
+
+    /** `roomProblem` (optional) is asked right after the processor is created; a reason ends the job at
+     *  once (a file problem, not a late room) instead of waiting for a room that never comes. */
+    OfflineRenderer(ProcessorFactory factory, WaitReady waitReady, RoomProblem roomProblem = nullptr);
 
     /** The formats the renderer reads: WAV and AIFF only, on every OS (P3-Q7). */
     static void registerFormats(juce::AudioFormatManager& manager);
@@ -82,6 +87,7 @@ private:
 
     ProcessorFactory factory_;
     WaitReady waitReady_;
+    RoomProblem roomProblem_;
     juce::AudioFormatManager formats_;
 };
 }  // namespace nowave::offline

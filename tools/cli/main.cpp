@@ -232,7 +232,8 @@ int render(const Options& options)
         [&options, &state, &scene] { return makeProcessor(options, state, scene); },
         [](juce::AudioProcessor& processor, std::chrono::milliseconds timeout, const std::atomic<bool>& cancel) {
             return NoWaveAudioProcessor::waitReady(processor, timeout, cancel);
-        });
+        },
+        &NoWaveAudioProcessor::roomProblemOf);  // a refused room is a file problem (exit 2), found at once
 
     const auto jobOf = [&options](const juce::File& input, const juce::File& output) {
         offline::OfflineJob job;
