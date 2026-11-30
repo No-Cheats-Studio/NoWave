@@ -68,6 +68,9 @@ public:
 
     OfflineRenderer(ProcessorFactory factory, WaitReady waitReady);
 
+    /** The formats the renderer reads: WAV and AIFF only, on every OS (P3-Q7). */
+    static void registerFormats(juce::AudioFormatManager& manager);
+
     OfflineResult render(const OfflineJob& job, const Progress& progress, const std::atomic<bool>& cancel);
 
     /** One result per job; after a cancel the remaining jobs report "Cancelled". */

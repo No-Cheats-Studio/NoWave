@@ -1,0 +1,21 @@
+{
+  "description": "Golden files of the CLI test (tests/cli/CliTest.cpp). Created with NOWAVE_UPDATE_GOLDEN=1.",
+  "platform": "windows-msvc-x64",
+  "compiler": "MSVC 1951",
+  "version": "0.9.2",
+  "command": "render --preset studio --device cpu --tail 1.0 --format wav32f",
+  "sampleRate": 48000.0,
+  "strictMaxDiffOfPeak": 1.0e-5,
+  "bandToleranceDb": 0.5,
+  "t30ToleranceRelative": 0.05,
+  "directSoundToleranceSamples": 1,
+  "bandsHz": [
+    125,
+    250,
+    500,
+    1000,
+    2000,
+    4000,
+    8000
+  ]
+}

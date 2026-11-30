@@ -70,7 +70,14 @@ std::unique_ptr<juce::AudioFormatWriter> makeWriter(OutputFormat format, juce::F
 OfflineRenderer::OfflineRenderer(ProcessorFactory factory, WaitReady waitReady)
     : factory_(std::move(factory)), waitReady_(std::move(waitReady))
 {
-    formats_.registerBasicFormats();
+    registerFormats(formats_);
+}
+
+void OfflineRenderer::registerFormats(juce::AudioFormatManager& manager)
+{
+    // Explicitly WAV and AIFF (P3-Q7), not registerBasicFormats(): that adds CoreAudioFormat on macOS.
+    manager.registerFormat(new juce::WavAudioFormat(), true);
+    manager.registerFormat(new juce::AiffAudioFormat(), false);
 }
 
 OfflineResult OfflineRenderer::render(const OfflineJob& job, const Progress& progress, const std::atomic<bool>& cancel)

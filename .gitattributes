@@ -4,3 +4,6 @@ core/resources/** text eol=lf
 *.wav binary
 *.aif binary
 *.aiff binary
+# Golden files of the CLI test (P3-10): binary; the metadata stays LF
+tests/cli/golden/*.wav binary
+tests/cli/golden/golden.json text eol=lf

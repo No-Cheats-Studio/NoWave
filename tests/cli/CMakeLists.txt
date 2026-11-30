@@ -14,5 +14,6 @@ target_compile_definitions(nowave_tests_cli
         "$<TARGET_PROPERTY:NoWave,COMPILE_DEFINITIONS>"
         "NOWAVE_TEST_CLI_PATH=\"$<TARGET_FILE:NoWaveCli>\""
         "NOWAVE_TEST_PROJECT_VERSION=\"${NoWave_VERSION}\""
+        "NOWAVE_TEST_GOLDEN_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/golden\""
 )
 add_dependencies(nowave_tests_cli NoWaveCli)

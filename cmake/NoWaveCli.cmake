@@ -10,6 +10,8 @@
 
 add_executable(NoWaveCli
     tools/cli/main.cpp
+    tools/cli/CliOptions.cpp
+    tools/cli/CliOptions.h
 )
 target_link_libraries(NoWaveCli PRIVATE NoWave nowave_compile_options)
 target_include_directories(NoWaveCli PRIVATE "$<TARGET_PROPERTY:NoWave,INCLUDE_DIRECTORIES>")
