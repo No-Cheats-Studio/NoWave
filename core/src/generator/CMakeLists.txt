@@ -12,6 +12,7 @@ add_library(nowave_generator STATIC
     "${NOWAVE_GENERATOR_PUBLIC_DIR}/RoomPresets.h"
     "${NOWAVE_GENERATOR_PUBLIC_DIR}/SceneBuilder.h"
     "${NOWAVE_GENERATOR_PUBLIC_DIR}/SceneDocument.h"
+    "${NOWAVE_GENERATOR_PUBLIC_DIR}/SceneEdit.h"
     "${NOWAVE_GENERATOR_PUBLIC_DIR}/SceneJson.h"
     "${NoWave_SOURCE_DIR}/core/include/nowave/scene/RoomPresets.h"
     Collision2D.cpp
@@ -33,6 +34,7 @@ add_library(nowave_generator STATIC
     RoomShell.cpp
     RoomShell.h
     SceneBuilder.cpp
+    SceneEdit.cpp
     SceneJson.cpp
     SurfaceGrid.cpp
     SurfaceGrid.h

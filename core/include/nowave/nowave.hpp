@@ -23,6 +23,7 @@
 #include <nowave/generator/RoomPresets.h>
 #include <nowave/generator/SceneBuilder.h>
 #include <nowave/generator/SceneDocument.h>
+#include <nowave/generator/SceneEdit.h>
 #include <nowave/generator/SceneJson.h>
 
 #include <nowave/sim/Devices.h>

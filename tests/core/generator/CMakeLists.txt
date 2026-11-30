@@ -14,6 +14,7 @@ nowave_add_test(nowave_tests_generator
         FloorPlanTests.cpp
         FurnishingTests.cpp
         PresetSceneTests.cpp
+        SceneEditTests.cpp
         RandomTests.cpp
         SceneDocumentTests.cpp
     LIBS

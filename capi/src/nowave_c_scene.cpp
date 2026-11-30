@@ -17,6 +17,7 @@
 #include <nowave/generator/FurnitureCatalog.h>
 #include <nowave/generator/GeneratorLimits.h>
 #include <nowave/generator/RoomPresets.h>
+#include <nowave/generator/SceneEdit.h>
 #include <nowave/generator/SceneJson.h>
 
 #include <algorithm>
@@ -47,8 +48,7 @@ static_assert(static_cast<int>(NW_SURFACE_WALL) == static_cast<int>(SurfaceMask:
               && static_cast<int>(NW_SURFACE_CEILING) == static_cast<int>(SurfaceMask::Ceiling));
 static_assert(NW_BAND_COUNT == static_cast<int>(kBandCount));
 
-constexpr float kMaxPositionM = 1000.0f; // as in the scene format
-constexpr float kMaxYawDegrees = 360.0f;
+constexpr float kMaxPositionM = kMaxFurniturePositionM; // as in the scene format
 // Percent-sum rule as in the scene parser (material_format::kPercentSumTolerance): the shares are
 // summed at the writer's resolution (four decimals) and may exceed 100 by 0.001, so a mix that was
 // loaded can be set again and a mix that was set always loads again (R3-H2).
@@ -137,12 +137,6 @@ std::optional<std::string_view> readKey(const char* text, const char*& reason) n
     return view;
 }
 
-bool validPosition(const float* position) noexcept
-{
-    return inRange(position[0], -kMaxPositionM, kMaxPositionM) && inRange(position[1], 0.0f, kMaxPositionM)
-           && inRange(position[2], -kMaxPositionM, kMaxPositionM);
-}
-
 /** The key lists as NUL-terminated strings that live for the process (built once, thread-safe). */
 const std::vector<std::string>& styleKeys()
 {
@@ -199,23 +193,20 @@ void adopt(nw_scene& scene, SceneDocument&& document)
     scene.built.reset();
 }
 
-FurnitureOverride* findOverride(SceneDocument& document, std::string_view id) noexcept
+/** Maps a failed furniture edit of the core to the C result (messages unchanged). */
+nw_result editFailed(const char* fn, const std::vector<Diagnostic>& diagnostics)
 {
-    for (FurnitureOverride& change : document.overrides)
-        if (change.id == id)
-            return &change;
-    return nullptr;
+    const Diagnostic& first = diagnostics.front();
+    return first.code == "limit_reached" ? invalidState(fn, first.message) : invalid(fn, first.message);
 }
 
-AddedFurniture* findAdded(SceneDocument& document, std::string_view id) noexcept
+FurnitureTransform makeTransform(const float* position, float yawDegrees) noexcept
 {
-    for (AddedFurniture& piece : document.added)
-        if (piece.id == id)
-            return &piece;
-    return nullptr;
+    FurnitureTransform transform;
+    transform.position = { position[0], position[1], position[2] };
+    transform.yawDegrees = yawDegrees;
+    return transform;
 }
-
-constexpr std::size_t kMaxOverrides = kMaxGeneratedFurniture + kMaxManualFurniture;
 } // namespace
 
 extern "C" {
@@ -885,30 +876,9 @@ nw_result nw_scene_move_furniture(nw_scene* scene, const char* id, const float* 
         const std::optional<std::string_view> key = readKey(id, reason);
         if (!key)
             return invalid(fn, reason);
-        if (!validPosition(position))
-            return invalid(fn, "position must be finite, x and z within +-1000 m, y within 0 .. 1000 m");
-        if (!inRange(yaw_degrees, -kMaxYawDegrees, kMaxYawDegrees))
-            return invalid(fn, "yaw_degrees must be -360 .. 360");
-        FurnitureTransform transform;
-        transform.position = { position[0], position[1], position[2] };
-        transform.yawDegrees = yaw_degrees;
-        SceneDocument& document = scene->document;
-        if (AddedFurniture* piece = findAdded(document, *key))
-            piece->transform = transform;
-        else if (FurnitureOverride* change = findOverride(document, *key))
-        {
-            change->transform = transform;
-            change->removed = false;
-        }
-        else
-        {
-            if (document.overrides.size() >= kMaxOverrides)
-                return invalidState(fn, "the scene already has the maximum number of overrides");
-            FurnitureOverride change2;
-            change2.id.assign(key->data(), key->size());
-            change2.transform = transform;
-            document.overrides.push_back(std::move(change2));
-        }
+        const Result<std::monostate> edit = moveFurniture(scene->document, *key, makeTransform(position, yaw_degrees));
+        if (!edit.ok())
+            return editFailed(fn, edit.diagnostics);
         scene->built.reset();
         return NW_OK;
     });
@@ -927,23 +897,9 @@ nw_result nw_scene_remove_furniture(nw_scene* scene, const char* id) NW_NOEXCEPT
         const std::optional<std::string_view> key = readKey(id, reason);
         if (!key)
             return invalid(fn, reason);
-        SceneDocument& document = scene->document;
-        if (AddedFurniture* piece = findAdded(document, *key))
-            document.added.erase(document.added.begin() + (piece - document.added.data()));
-        else if (FurnitureOverride* change = findOverride(document, *key))
-        {
-            change->removed = true;
-            change->transform.reset();
-        }
-        else
-        {
-            if (document.overrides.size() >= kMaxOverrides)
-                return invalidState(fn, "the scene already has the maximum number of overrides");
-            FurnitureOverride change2;
-            change2.id.assign(key->data(), key->size());
-            change2.removed = true;
-            document.overrides.push_back(std::move(change2));
-        }
+        const Result<std::monostate> edit = removeFurniture(scene->document, *key);
+        if (!edit.ok())
+            return editFailed(fn, edit.diagnostics);
         scene->built.reset();
         return NW_OK;
     });
@@ -965,36 +921,12 @@ nw_result nw_scene_add_furniture(nw_scene* scene, const char* item, const float*
         const std::optional<std::string_view> key = readKey(item, reason);
         if (!key)
             return invalid(fn, reason);
-        if (!contains(itemKeys(), *key))
-            return invalid(fn, "item is not a nw_furniture_item_key()");
-        if (!validPosition(position))
-            return invalid(fn, "position must be finite, x and z within +-1000 m, y within 0 .. 1000 m");
-        if (!inRange(yaw_degrees, -kMaxYawDegrees, kMaxYawDegrees))
-            return invalid(fn, "yaw_degrees must be -360 .. 360");
-        SceneDocument& document = scene->document;
-        if (document.added.size() >= kMaxManualFurniture)
-            return invalidState(fn, "the scene already has the maximum number of added pieces (200)");
-
-        // "<item>-added-<n>": the smallest n that no added piece or override uses (generated ids are
-        // "<item>-<n>", so they cannot collide).
-        std::string id;
-        for (std::size_t n = 1;; ++n)
-        {
-            id = std::string(*key) + "-added-" + std::to_string(n);
-            if (findAdded(document, id) == nullptr && findOverride(document, id) == nullptr)
-                break;
-        }
-        if (id.size() > kFurnitureIdMaxBytes)
-            return invalid(fn, "the generated id would be longer than 63 bytes");
-        AddedFurniture piece;
-        piece.id = id;
-        piece.item.assign(key->data(), key->size());
-        piece.transform.position = { position[0], position[1], position[2] };
-        piece.transform.yawDegrees = yaw_degrees;
-        document.added.push_back(std::move(piece));
+        const Result<std::string> edit = addFurniture(scene->document, *key, makeTransform(position, yaw_degrees));
+        if (!edit.ok())
+            return editFailed(fn, edit.diagnostics);
         scene->built.reset();
         if (id_out != nullptr)
-            copyText(id_out, NW_FURNITURE_ID_SIZE, id);
+            copyText(id_out, NW_FURNITURE_ID_SIZE, *edit.value);
         return NW_OK;
     });
 }
