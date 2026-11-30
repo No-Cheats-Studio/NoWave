@@ -239,6 +239,17 @@ make_copy(maintainer-address copy)
 change_line("${copy}" packaging/linux/control "Maintainer:" "Maintainer: No Cheats <no-cheats>")
 expect_rejected(maintainer-address "${copy}" "packaging/linux/control" "not an e-mail address")
 
+# 22. A sub-component of libMoltenVK.dylib has no licence text any more (P3-16, M2: cereal is BSD-3).
+make_copy(moltenvk-subcomponent-text copy)
+file(REMOVE "${copy}/packaging/licenses/MoltenVK-cereal-LICENSE.txt")
+expect_rejected(moltenvk-subcomponent-text "${copy}" "MoltenVK sub-component cereal is missing" "MoltenVK-cereal-LICENSE.txt")
+
+# 23. A sub-component of libMoltenVK.dylib has no THIRD_PARTY entry any more.
+make_copy(moltenvk-subcomponent-entry copy)
+change_file("${copy}" packaging/THIRD_PARTY.txt "Component: SPIRV-Cross"
+    "MoltenVK-SPIRV-Cross-LICENSE.txt" "MoltenVK-LICENSE.txt")
+expect_rejected(moltenvk-subcomponent-entry "${copy}" "MoltenVK sub-component SPIRV-Cross has no entry" "MoltenVK-SPIRV-Cross-LICENSE.txt")
+
 list(LENGTH failures failure_count)
 if(failure_count GREATER 0)
     list(JOIN failures "\n  - " text)

@@ -19,6 +19,8 @@
 #   6. macOS SDK (P3-14b): NoWaveInstall.cmake installs the pinned libMoltenVK.dylib, the step
 #      "Package macOS SDK" requires lib/libMoltenVK.dylib and runs packaging/macos/check_sdk.sh
 #      (ci.yml too), the script keeps its Mach-O checks, THIRD_PARTY.txt names the SDK for MoltenVK.
+#   7. MoltenVK sub-components (P3-16): cereal, SPIRV-Cross, SPIRV-Tools and SPIRV-Headers, compiled
+#      into libMoltenVK.dylib, each have a text MoltenVK-<name>-LICENSE.txt and a THIRD_PARTY entry.
 # -DNOWAVE_SOURCE_DIR=<dir> checks another tree (default: the tree of this script); the self-test
 # packaging/check_packaging_selftest.cmake runs it on broken copies.
 # Exit 0 = consistent; otherwise message(FATAL_ERROR) lists every finding with its file (exit 1).
@@ -298,6 +300,27 @@ if(NOT third_party_MISSING)
         finding("packaging/THIRD_PARTY.txt, entry MoltenVK: 'Used in' does not name the macOS SDK")
     endif()
 endif()
+# Components compiled into libMoltenVK.dylib 1.4.2 (P3-16, M2): their notices ship with every package
+# (cereal is BSD-3: the copyright text must go along with a binary). One text and one entry each.
+foreach(component IN ITEMS cereal SPIRV-Cross SPIRV-Tools SPIRV-Headers)
+    set(text_name "MoltenVK-${component}-LICENSE.txt")
+    set(text_path "${root}/packaging/licenses/${text_name}")
+    if(NOT EXISTS "${text_path}")
+        finding("packaging/licenses: MoltenVK sub-component ${component} is missing (${text_name}), libMoltenVK.dylib contains it")
+    else()
+        file(SIZE "${text_path}" text_size)
+        if(text_size LESS 500)
+            finding("packaging/licenses/${text_name}: the text of MoltenVK sub-component ${component} is empty or a stub")
+        endif()
+    endif()
+    if(NOT third_party_MISSING AND NOT "
+${third_party}" MATCHES "
+File: *${text_name}
+Used in:[^
+]*macOS")
+        finding("packaging/THIRD_PARTY.txt: MoltenVK sub-component ${component} has no entry with File: ${text_name} and 'Used in' macOS")
+    endif()
+endforeach()
 
 # ------------------------------------------------------------------------ version and vendor
 read_text("${root}/CMakeLists.txt" top_level)

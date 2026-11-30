@@ -129,6 +129,10 @@ jobs:
             'HarfBuzz-COPYING.txt'
             'JUCE-LICENSE.md'
             'MoltenVK-LICENSE.txt'
+            'MoltenVK-SPIRV-Cross-LICENSE.txt'
+            'MoltenVK-SPIRV-Headers-LICENSE.txt'
+            'MoltenVK-SPIRV-Tools-LICENSE.txt'
+            'MoltenVK-cereal-LICENSE.txt'
             'PFFFT-LICENSE.txt'
             'SheenBidi-LICENSE.txt'
             'VST3_SDK-LICENSE.txt'
@@ -191,6 +195,10 @@ jobs:
             'HarfBuzz-COPYING.txt'
             'JUCE-LICENSE.md'
             'MoltenVK-LICENSE.txt'
+            'MoltenVK-SPIRV-Cross-LICENSE.txt'
+            'MoltenVK-SPIRV-Headers-LICENSE.txt'
+            'MoltenVK-SPIRV-Tools-LICENSE.txt'
+            'MoltenVK-cereal-LICENSE.txt'
             'PFFFT-LICENSE.txt'
             'SheenBidi-LICENSE.txt'
             'VST3_SDK-LICENSE.txt'
@@ -334,6 +342,10 @@ jobs:
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
             MoltenVK-LICENSE.txt
+            MoltenVK-SPIRV-Cross-LICENSE.txt
+            MoltenVK-SPIRV-Headers-LICENSE.txt
+            MoltenVK-SPIRV-Tools-LICENSE.txt
+            MoltenVK-cereal-LICENSE.txt
             PFFFT-LICENSE.txt
             SheenBidi-LICENSE.txt
             VST3_SDK-LICENSE.txt
@@ -394,6 +406,10 @@ jobs:
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
             MoltenVK-LICENSE.txt
+            MoltenVK-SPIRV-Cross-LICENSE.txt
+            MoltenVK-SPIRV-Headers-LICENSE.txt
+            MoltenVK-SPIRV-Tools-LICENSE.txt
+            MoltenVK-cereal-LICENSE.txt
             PFFFT-LICENSE.txt
             SheenBidi-LICENSE.txt
             VST3_SDK-LICENSE.txt
@@ -455,6 +471,10 @@ jobs:
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
             MoltenVK-LICENSE.txt
+            MoltenVK-SPIRV-Cross-LICENSE.txt
+            MoltenVK-SPIRV-Headers-LICENSE.txt
+            MoltenVK-SPIRV-Tools-LICENSE.txt
+            MoltenVK-cereal-LICENSE.txt
             PFFFT-LICENSE.txt
             SheenBidi-LICENSE.txt
             VST3_SDK-LICENSE.txt
@@ -594,6 +614,10 @@ jobs:
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
             MoltenVK-LICENSE.txt
+            MoltenVK-SPIRV-Cross-LICENSE.txt
+            MoltenVK-SPIRV-Headers-LICENSE.txt
+            MoltenVK-SPIRV-Tools-LICENSE.txt
+            MoltenVK-cereal-LICENSE.txt
             PFFFT-LICENSE.txt
             SheenBidi-LICENSE.txt
             VST3_SDK-LICENSE.txt
@@ -659,6 +683,10 @@ jobs:
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
             MoltenVK-LICENSE.txt
+            MoltenVK-SPIRV-Cross-LICENSE.txt
+            MoltenVK-SPIRV-Headers-LICENSE.txt
+            MoltenVK-SPIRV-Tools-LICENSE.txt
+            MoltenVK-cereal-LICENSE.txt
             PFFFT-LICENSE.txt
             SheenBidi-LICENSE.txt
             VST3_SDK-LICENSE.txt
