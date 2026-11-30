@@ -286,19 +286,15 @@ struct GLVertex
     float surfaceType { 0.0f };
     float rayEnergy { 1.0f };
 };
-
-float paValue(std::atomic<float>* const* pointers, int channel, float fallback)
-{
-    const auto* value = pointers[channel];
-    return value != nullptr ? value->load() : fallback;
-}
 } // namespace
 
 Viewport3DComponent::Viewport3DComponent(const ParameterPointers& paramPointers,
                                          RayPathProvider pathProvider,
+                                         EmitterProvider pointProvider,
                                          std::function<void()> onChangeRoomRequested)
     : params(paramPointers),
       rayPathProvider(std::move(pathProvider)),
+      emitterProvider(std::move(pointProvider)),
       levelLegend(paramPointers.soundView)
 {
     addChildComponent(levelLegend);
@@ -328,6 +324,9 @@ Viewport3DComponent::Viewport3DComponent(const ParameterPointers& paramPointers,
     openGLContext.setRenderer(this);
     openGLContext.setContinuousRepainting(true);
     openGLContext.attachTo(*this);
+
+    refreshEmitters();
+    emitterPoller = std::make_unique<EmitterPoller>(*this);
 }
 
 Viewport3DComponent::~Viewport3DComponent()
@@ -695,33 +694,19 @@ void Viewport3DComponent::uploadPendingMeshIfNeeded()
     glBindVertexArray(0);
 }
 
-std::vector<glm::vec3> Viewport3DComponent::collectReceiverPositions() const
+void Viewport3DComponent::refreshEmitters()
 {
-    const int inputType = params.inputType != nullptr
-                              ? static_cast<int>(std::round(params.inputType->load()))
-                              : static_cast<int>(InputType::Microphone);
-    const glm::vec3 center(params.dstX != nullptr ? params.dstX->load() : 2.0f,
-                           params.dstY != nullptr ? params.dstY->load() : 1.5f,
-                           params.dstZ != nullptr ? params.dstZ->load() : 0.0f);
-    const float yaw = params.dstYawDeg != nullptr ? params.dstYawDeg->load() : -90.0f;
-    const glm::vec3 right = rightFromYaw(yaw);
+    if (!emitterProvider)
+        return;
+    auto layout = std::make_shared<const EmitterLayout>(emitterProvider());
+    const std::lock_guard<std::mutex> lock(emitterMutex);
+    emitters = std::move(layout);
+}
 
-    std::vector<glm::vec3> positions;
-    const int count = inputType == static_cast<int>(InputType::Microphone) ? 1 : 2;
-    for (int receiver = 0; receiver < count; ++receiver)
-    {
-        const float side = receiver == 0 ? -1.0f : 1.0f;
-        if (inputType == static_cast<int>(InputType::PA))
-        {
-            positions.emplace_back(paValue(params.paDstX, receiver, 2.0f),
-                                   paValue(params.paDstY, receiver, 1.5f),
-                                   paValue(params.paDstZ, receiver, 0.0f));
-            continue;
-        }
-        const float offset = inputType == static_cast<int>(InputType::Ears) ? 0.09f : 0.0f;
-        positions.push_back(center + right * (side * offset));
-    }
-    return positions;
+std::shared_ptr<const EmitterLayout> Viewport3DComponent::currentEmitters() const
+{
+    const std::lock_guard<std::mutex> lock(emitterMutex);
+    return emitters;
 }
 
 void Viewport3DComponent::uploadRayPathsIfNeeded()
@@ -741,7 +726,11 @@ void Viewport3DComponent::uploadRayPathsIfNeeded()
         choice(params.soundViewBand, static_cast<int>(SoundViewBand::Broadband)));
     const auto arrival = static_cast<ArrivalFilter>(
         choice(params.soundViewArrival, static_cast<int>(ArrivalFilter::All)));
-    const auto receivers = collectReceiverPositions();
+    const auto emitterLayout = currentEmitters();
+    std::vector<glm::vec3> receivers;
+    if (emitterLayout != nullptr)
+        for (const Emitter& receiver : emitterLayout->receivers)
+            receivers.push_back(receiver.position);
 
     const auto newSnapshot = rayPathProvider ? rayPathProvider() : nullptr;
     if (newSnapshot == rayPathSnapshot && cloudOn == uploadedCloud && raysOn == uploadedRays &&
@@ -1214,82 +1203,63 @@ void Viewport3DComponent::renderOpenGL()
             }
         };
 
-        const glm::vec3 sourceCenter(params.srcX != nullptr ? params.srcX->load() : -2.0f,
-                                     params.srcY != nullptr ? params.srcY->load() : 1.5f,
-                                     params.srcZ != nullptr ? params.srcZ->load() : 0.0f);
-        const glm::vec3 receiverCenter(params.dstX != nullptr ? params.dstX->load() : 2.0f,
-                                       params.dstY != nullptr ? params.dstY->load() : 1.5f,
-                                       params.dstZ != nullptr ? params.dstZ->load() : 0.0f);
-        const float sourceYaw = params.srcYawDeg != nullptr ? params.srcYawDeg->load() : 90.0f;
-        const float sourcePitch = params.srcPitchDeg != nullptr ? params.srcPitchDeg->load() : 0.0f;
-        const float receiverYaw = params.dstYawDeg != nullptr ? params.dstYawDeg->load() : -90.0f;
-        const float receiverPitch = params.dstPitchDeg != nullptr ? params.dstPitchDeg->load() : 0.0f;
-        const int outputType = params.outputType != nullptr
-                                   ? static_cast<int>(std::round(params.outputType->load()))
-                                   : static_cast<int>(OutputType::Vocal);
-        const int inputType = params.inputType != nullptr
-                                  ? static_cast<int>(std::round(params.inputType->load()))
-                                  : static_cast<int>(InputType::Microphone);
-        const glm::vec3 sourceRight = rightFromYaw(sourceYaw);
-        const glm::vec3 receiverRight = rightFromYaw(receiverYaw);
-
-        const int sourceCount = outputType == static_cast<int>(OutputType::Vocal) ? 1 : 2;
-        for (int source = 0; source < sourceCount; ++source)
+        // Sources and receivers exactly as the engine gets them (P3-12): the layout of the
+        // processor; inactive source slots are not drawn.
+        if (const auto layout = currentEmitters())
         {
-            const float side = source == 0 ? -1.0f : 1.0f;
-            const bool paChannel = outputType == static_cast<int>(OutputType::PA);
-            const float offset = sourceCount == 2 && !paChannel ? 0.06f : 0.0f;
-            const float yawOffset = outputType == static_cast<int>(OutputType::SpeakerBox)
-                                        ? side * 30.0f : 0.0f;
-            const glm::vec3 markerColor = source == 0
-                                              ? palette::rgb(palette::argb::source)
-                                              : palette::rgb(palette::argb::sourceAlt);
-            const glm::vec3 directionColor = source == 0
-                                                 ? palette::rgb(palette::argb::sourceDirection)
-                                                 : palette::rgb(palette::argb::source);
-            glm::vec3 position = sourceCenter + sourceRight * (side * offset);
-            float yaw = sourceYaw + yawOffset;
-            float pitch = sourcePitch;
-            if (paChannel)
-            {
-                position = glm::vec3(paValue(params.paSrcX, source, 0.0f),
-                                     paValue(params.paSrcY, source, 1.5f),
-                                     paValue(params.paSrcZ, source, 0.0f));
-                yaw = paValue(params.paSrcYawDeg, source, 90.0f);
-                pitch = paValue(params.paSrcPitchDeg, source, 0.0f);
-            }
-            drawObject(position, yaw, pitch, markerColor,
-                       directionColor, sourceCount == 1 ? 1.0f : 0.55f);
-        }
+            // Marker and direction colours of the source groups: main input, sidechains 1..3.
+            static constexpr uint32_t kGroupMarker[kMaxSourceGroups][2] {
+                { palette::argb::source, palette::argb::sourceAlt },
+                { palette::argb::accentSky, palette::argb::accentSky },
+                { palette::argb::accentViolet, palette::argb::accentViolet },
+                { palette::argb::error, palette::argb::error } };
+            static constexpr uint32_t kGroupDirection[kMaxSourceGroups] {
+                palette::argb::sourceDirection, palette::argb::receiverDirectionAlt,
+                palette::argb::receiverDirectionAlt, palette::argb::sourceDirection };
 
-        const int receiverCount = inputType == static_cast<int>(InputType::Microphone) ? 1 : 2;
-        for (int receiver = 0; receiver < receiverCount; ++receiver)
-        {
-            const float side = receiver == 0 ? -1.0f : 1.0f;
-            const bool paChannel = inputType == static_cast<int>(InputType::PA);
-            const float offset = inputType == static_cast<int>(InputType::Ears) ? 0.09f
-                               : receiverCount == 2 && !paChannel ? 0.15f : 0.0f;
-            const float yawOffset = inputType == static_cast<int>(InputType::Ears)
-                                        ? side * 10.0f : 0.0f;
-            const glm::vec3 markerColor = receiver == 0
-                                              ? palette::rgb(palette::argb::receiver)
-                                              : palette::rgb(palette::argb::receiverAlt);
-            const glm::vec3 directionColor = receiver == 0
-                                                 ? palette::rgb(palette::argb::receiverDirection)
-                                                 : palette::rgb(palette::argb::receiverDirectionAlt);
-            glm::vec3 position = receiverCenter + receiverRight * (side * offset);
-            float yaw = receiverYaw + yawOffset;
-            float pitch = receiverPitch;
-            if (paChannel)
+            const auto drawEmitter = [&](const Emitter& emitter, const glm::vec3& markerColor,
+                                         const glm::vec3& directionColor, float markerScale)
             {
-                position = glm::vec3(paValue(params.paDstX, receiver, 2.0f),
-                                     paValue(params.paDstY, receiver, 1.5f),
-                                     paValue(params.paDstZ, receiver, 0.0f));
-                yaw = paValue(params.paDstYawDeg, receiver, -90.0f);
-                pitch = paValue(params.paDstPitchDeg, receiver, 0.0f);
+                const glm::vec3 d = emitter.direction;
+                const float length = glm::length(d);
+                const float yaw = glm::degrees(std::atan2(d.x, -d.z));
+                const float pitch = length > 0.0f
+                                        ? glm::degrees(std::asin(std::clamp(d.y / length, -1.0f, 1.0f)))
+                                        : 0.0f;
+                drawObject(emitter.position, yaw, pitch, markerColor, directionColor, markerScale);
+            };
+
+            const auto slotActive = [&](size_t i)
+            { return layout->slots.empty() || (i < layout->slots.size() && layout->slots[i].active); };
+            const auto slotGroup = [&](size_t i) -> int
+            {
+                return layout->slots.empty() ? 0
+                                             : std::min<int>(layout->slots[i].group, kMaxSourceGroups - 1);
+            };
+
+            for (size_t i = 0; i < layout->sources.size(); ++i)
+            {
+                if (!slotActive(i))
+                    continue;
+                const int group = slotGroup(i);
+                int sameGroup = 0;
+                for (size_t j = 0; j < layout->sources.size(); ++j)
+                    sameGroup += slotActive(j) && slotGroup(j) == group ? 1 : 0;
+                const auto marker = palette::rgb(kGroupMarker[group][i % 2]);
+                const auto direction = palette::rgb(i % 2 == 0 || group > 0 ? kGroupDirection[group]
+                                                                            : palette::argb::source);
+                drawEmitter(layout->sources[i], marker, direction, sameGroup == 1 ? 1.0f : 0.55f);
             }
-            drawObject(position, yaw, pitch, markerColor,
-                       directionColor, receiverCount == 1 ? 1.0f : 0.55f);
+
+            for (size_t i = 0; i < layout->receivers.size(); ++i)
+            {
+                const bool first = i == 0;
+                drawEmitter(layout->receivers[i],
+                            palette::rgb(first ? palette::argb::receiver : palette::argb::receiverAlt),
+                            palette::rgb(first ? palette::argb::receiverDirection
+                                               : palette::argb::receiverDirectionAlt),
+                            layout->receivers.size() == 1 ? 1.0f : 0.55f);
+            }
         }
 
         glBindVertexArray(0);

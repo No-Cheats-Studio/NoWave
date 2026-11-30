@@ -5,6 +5,7 @@
 #include "ui/SoundView.h"
 
 #include <nowave/scene/RoomMesh.h>
+#include <nowave/sim/EmitterLayout.h>
 #include <nowave/sim/RaySegment.h>
 
 #include <atomic>
@@ -27,8 +28,12 @@ public:
     using RayPathProvider =
         std::function<std::shared_ptr<const std::vector<RaySegment>>()>;
 
+    /** The sources and receivers to draw (NoWaveAudioProcessor::emitterSnapshot); message thread. */
+    using EmitterProvider = std::function<EmitterLayout()>;
+
     Viewport3DComponent(const ParameterPointers& paramPointers,
                         RayPathProvider rayPathProvider,
+                        EmitterProvider emitterProvider,
                         std::function<void()> onChangeRoomRequested);
     ~Viewport3DComponent() override;
 
@@ -49,7 +54,9 @@ public:
 private:
     void uploadPendingMeshIfNeeded();
     void uploadRayPathsIfNeeded();
-    std::vector<glm::vec3> collectReceiverPositions() const;
+    /** Polls the emitter provider on the message thread; the render thread reads the copy. */
+    void refreshEmitters();
+    std::shared_ptr<const EmitterLayout> currentEmitters() const;
     void createMarkerGeometry();
     void createDirectionGeometry();
     void createRayGeometry();
@@ -57,6 +64,18 @@ private:
 
     const ParameterPointers& params;
     RayPathProvider rayPathProvider;
+    EmitterProvider emitterProvider;
+
+    struct EmitterPoller final : private juce::Timer
+    {
+        explicit EmitterPoller(Viewport3DComponent& o) : owner(o) { startTimerHz(20); }
+        ~EmitterPoller() override { stopTimer(); }
+        void timerCallback() override { owner.refreshEmitters(); }
+        Viewport3DComponent& owner;
+    };
+    mutable std::mutex emitterMutex;
+    std::shared_ptr<const EmitterLayout> emitters;
+    std::unique_ptr<EmitterPoller> emitterPoller;
 
     juce::OpenGLContext openGLContext;
     std::unique_ptr<juce::OpenGLShaderProgram> shader;

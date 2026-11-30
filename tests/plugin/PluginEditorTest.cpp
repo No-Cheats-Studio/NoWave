@@ -1,4 +1,184 @@
-// Functional editor: sources panel, viewport with all sources, "Open scene..." (phase-3 P3-12,
-// label editor).
-//
-// Stub (P3-01): no tests yet; P3-12 fills it in.
+// Functional editor (phase-3 P3-12, label editor): the sources panel with the sidechain parameters,
+// the emitter snapshot the viewport draws, and "Open Scene...". The editor is created without a
+// window, so the OpenGL context of the viewport never starts; the drawing itself is not tested here.
+
+#include "PluginEditor.h"
+#include "PluginProcessor.h"
+#include "PluginTestSupport.h"
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <memory>
+#include <string>
+
+namespace
+{
+using nowave::ParamIDs::sidechains;
+using nowave::plugintest::setLayout;
+using nowave::plugintest::setParameter;
+
+// A small room without furniture: builds in milliseconds.
+constexpr const char* kSceneJson = R"({
+  "format": "nowave-scene",
+  "version": 1,
+  "name": "P3-12 test room",
+  "description": "5 x 4 x 2.6 m, concrete, no furniture",
+  "room": {
+    "width": 5.0,
+    "length": 4.0,
+    "height": 2.6,
+    "floorPlan": { "type": "regular", "walls": 4, "rotationDegrees": 0.0 },
+    "patchSize": 1.0,
+    "seed": 3,
+    "walls": [ { "material": "concrete_rough", "fill": true } ],
+    "floor": [ { "material": "concrete_floor", "fill": true } ],
+    "ceiling": [ { "material": "concrete_rough", "fill": true } ]
+  },
+  "furnishing": { "enabled": false, "style": "garage", "density": 0.0, "seed": 1, "keepClear": [] },
+  "furniture": { "overrides": [], "added": [] },
+  "materials": []
+})";
+
+/** Active slots per source group of a snapshot (index = group). */
+std::array<int, nowave::kMaxSourceGroups> activeSlotsPerGroup(const nowave::EmitterLayout& layout)
+{
+    std::array<int, nowave::kMaxSourceGroups> counts {};
+    for (const auto& slot : layout.slots)
+        if (slot.active)
+            ++counts[slot.group];
+    return counts;
+}
+
+/** A temporary file with the given text, removed at the end of the scope. */
+struct TempFile
+{
+    explicit TempFile(const juce::String& text) : file(juce::File::createTempFile(".json"))
+    {
+        REQUIRE(file.replaceWithText(text));
+    }
+    ~TempFile() { file.deleteFile(); }
+    juce::File file;
+};
+} // namespace
+
+TEST_CASE("Editor opens and closes with 0 to 3 active sidechains and the snapshot follows", "[plugin][editor]")
+{
+    NoWaveAudioProcessor processor;
+    nowave::plugintest::setUpStudio(processor);
+
+    const auto mainSlots = activeSlotsPerGroup(processor.emitterSnapshot())[0];
+    REQUIRE(mainSlots >= 1);
+
+    for (int active = 0; active <= 3; ++active)
+    {
+        CAPTURE(active);
+        std::array<int, 3> widths { 0, 0, 0 };
+        for (int n = 0; n < 3; ++n)
+        {
+            const bool on = n < active;
+            widths[static_cast<std::size_t>(n)] = on ? 2 : 0;
+            setParameter(processor, sidechains[static_cast<std::size_t>(n)].enabled, on ? 1.0f : 0.0f);
+        }
+        REQUIRE(setLayout(processor, 2, 2, widths));
+
+        const auto snapshot = processor.emitterSnapshot();
+        CHECK(snapshot.slots.size() == static_cast<std::size_t>(nowave::kMaxSources));
+        CHECK(snapshot.sources.size() == static_cast<std::size_t>(nowave::kMaxSources));
+        const auto counts = activeSlotsPerGroup(snapshot);
+        CHECK(counts[0] == mainSlots);
+        for (int n = 1; n <= 3; ++n)
+            CHECK(counts[static_cast<std::size_t>(n)] == (n <= active ? 1 : 0)); // Vocal: one slot
+
+        std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
+        REQUIRE(editor != nullptr);
+        auto* noWaveEditor = dynamic_cast<NoWaveAudioProcessorEditor*>(editor.get());
+        REQUIRE(noWaveEditor != nullptr);
+        for (int n = 1; n <= 3; ++n)
+            CHECK(noWaveEditor->getSourcesPanel().isBusHintVisible(n) == (n > active)); // hint where no bus
+        editor.reset();                    // destroying it must not touch the dead processor
+    }
+}
+
+TEST_CASE("Sources panel shows the bus hint and its sliders write the parameters", "[plugin][editor]")
+{
+    NoWaveAudioProcessor processor;
+    nowave::plugintest::setUpStudio(processor);
+    REQUIRE(setLayout(processor, 2, 2, { 2, 0, 0 }));
+
+    NoWaveAudioProcessorEditor editor(processor);
+    auto& panel = editor.getSourcesPanel();
+    panel.refreshBusStatus();
+    CHECK_FALSE(panel.isBusHintVisible(1));
+    CHECK(panel.isBusHintVisible(2));
+    CHECK(panel.isBusHintVisible(3));
+
+    REQUIRE(setLayout(processor, 2, 2, { 2, 2, 0 }));
+    panel.refreshBusStatus();
+    CHECK_FALSE(panel.isBusHintVisible(2));
+    CHECK(panel.isBusHintVisible(3));
+
+    // The gain slider of sidechain 2 is attached to sc2_gain (dB).
+    auto* gain = panel.findSlider("sc2_gain");
+    REQUIRE(gain != nullptr);
+    gain->setValue(-6.0, juce::sendNotificationSync);
+    CHECK(processor.getAPVTS().getRawParameterValue("sc2_gain")->load() == Catch::Approx(-6.0f).margin(0.1f));
+
+    // ... and a change of the parameter moves the slider.
+    setParameter(processor, "sc2_gain", 3.0f);
+    CHECK(gain->getValue() == Catch::Approx(3.0).margin(0.1));
+
+    // All 8 controls of every sidechain exist.
+    for (const auto& ids : sidechains)
+        for (const char* id : { ids.gain, ids.x, ids.y, ids.z, ids.yaw, ids.pitch })
+            CHECK(panel.findSlider(id) != nullptr);
+}
+
+TEST_CASE("Open Scene loads a scene file as the room and reports errors in the status line", "[plugin][editor]")
+{
+    NoWaveAudioProcessor processor;
+    nowave::plugintest::setUpStudio(processor);
+    const auto before = processor.getRoomMesh();
+    REQUIRE(before != nullptr);
+
+    NoWaveAudioProcessorEditor editor(processor);
+
+    SECTION("a valid scene becomes the room")
+    {
+        const TempFile scene(kSceneJson);
+        editor.openSceneFile(scene.file);
+        CHECK(editor.getSceneStatus().startsWith("Scene loaded"));
+        const auto after = processor.getRoomMesh();
+        REQUIRE(after != nullptr);
+        CHECK(after != before);
+
+        juce::MemoryBlock state;
+        processor.getStateInformation(state);
+        const std::string blob(static_cast<const char*>(state.getData()), state.getSize()); // header holds NULs
+        CHECK(blob.find("<ROOM type=\"scene\" id=\"P3-12 test room\"") != std::string::npos);
+    }
+
+    SECTION("invalid JSON leaves the room and names the problem without a path")
+    {
+        const TempFile scene("{ this is not json");
+        editor.openSceneFile(scene.file);
+        CHECK(editor.getSceneStatus().startsWith("Not a valid scene"));
+        CHECK_FALSE(editor.getSceneStatus().containsIgnoreCase(scene.file.getParentDirectory().getFullPathName()));
+        CHECK(processor.getRoomMesh() == before);
+    }
+
+    SECTION("a missing file leaves the room")
+    {
+        editor.openSceneFile(juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("p312-missing.json"));
+        CHECK(editor.getSceneStatus().startsWith("The scene file cannot be read"));
+        CHECK(processor.getRoomMesh() == before);
+    }
+
+    SECTION("a valid file that is not a scene is rejected")
+    {
+        const TempFile scene(R"({ "format": "something-else", "version": 1 })");
+        CHECK(NoWaveAudioProcessorEditor::loadSceneFile(processor, scene.file).failed());
+        CHECK(processor.getRoomMesh() == before);
+    }
+}
