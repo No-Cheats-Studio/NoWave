@@ -1,12 +1,17 @@
 // nowave-cli: renders audio files through the NoWave processor (phase-3 plan 3.5).
 // Commands: render, batch, list-presets, list-devices, --version, --help. The rendering itself is
 // the OfflineRenderer (src/offline); this file builds the processor factory, the timeout and the
-// exit codes. No network access.
+// exit codes. No network access. State files and scene files are checked before rendering with the
+// hardened readers (StateFormat, SceneJson; P3-11).
 
 #include "CliOptions.h"
 #include "PluginProcessor.h"
+#include "state/StateFormat.h"
 
+#include <nowave/generator/GeneratorLimits.h>
 #include <nowave/generator/RoomPresets.h>
+#include <nowave/generator/SceneBuilder.h>
+#include <nowave/generator/SceneJson.h>
 #include <nowave/sim/Devices.h>
 #include <nowave/version.h>
 
@@ -16,6 +21,8 @@
 #include <csignal>
 #include <cstdio>
 #include <mutex>
+#include <optional>
+#include <string_view>
 #include <thread>
 
 #if JUCE_WINDOWS
@@ -124,8 +131,19 @@ int printDevices()
     return exitcode::ok;
 }
 
-/** Builds the processor of a job from the options: device, then state or preset. */
-std::unique_ptr<juce::AudioProcessor> makeProcessor(const Options& options, const juce::MemoryBlock& state)
+/** The first error of a diagnostics list (message and JSON pointer, no paths). */
+juce::String firstError(const std::vector<Diagnostic>& diagnostics)
+{
+    for (const auto& diagnostic : diagnostics)
+        if (diagnostic.severity == Diagnostic::Severity::Error)
+            return juce::String::fromUTF8(diagnostic.message.c_str())
+                   + (diagnostic.path.empty() ? juce::String() : " (" + juce::String::fromUTF8(diagnostic.path.c_str()) + ")");
+    return "unknown error";
+}
+
+/** Builds the processor of a job from the options: device, then state, scene or preset. */
+std::unique_ptr<juce::AudioProcessor> makeProcessor(const Options& options, const juce::MemoryBlock& state,
+                                                    const std::optional<SceneDocument>& scene)
 {
     auto processor = std::make_unique<NoWaveAudioProcessor>();
     if (const auto device = DeviceId::parse(options.device.toStdString()))
@@ -137,6 +155,11 @@ std::unique_ptr<juce::AudioProcessor> makeProcessor(const Options& options, cons
         // setStateInformation stores the device of the state; the command line wins.
         if (const auto device = DeviceId::parse(options.device.toStdString()); device && options.device != "auto")
             processor->setDevice(*device);
+    }
+    else if (scene)
+    {
+        if (!processor->setRoomScene(*scene).wasOk())
+            return nullptr;
     }
     else if (const auto id = RoomPresets::fromKey(options.preset.toStdString()))
     {
@@ -166,15 +189,47 @@ int render(const Options& options)
             printLine(stderr, "nowave-cli: the state file cannot be read: " + options.stateFile->getFileName());
             return exitcode::file;
         }
-        if (juce::AudioProcessor::getXmlFromBinary(state.getData(), static_cast<int>(state.getSize())) == nullptr)
+        // The hardened reader, not JUCE's recursive XML parser: a hostile file must not crash.
+        const auto read = nowave::state::readState(state.getData(), state.getSize());
+        if (!read.ok)
         {
-            printLine(stderr, "nowave-cli: the file is not a NoWave state: " + options.stateFile->getFileName());
+            printLine(stderr, "nowave-cli: the file is not a NoWave state: " + options.stateFile->getFileName()
+                                  + (read.warnings.isEmpty() ? juce::String() : " (" + read.warnings[read.warnings.size() - 1] + ")"));
             return exitcode::file;
         }
     }
 
+    std::optional<SceneDocument> scene;
+    if (options.sceneFile)
+    {
+        juce::MemoryBlock json;
+        if (!options.sceneFile->existsAsFile() || options.sceneFile->getSize() > static_cast<juce::int64>(kSceneJsonMaxBytes)
+            || !options.sceneFile->loadFileAsData(json))
+        {
+            printLine(stderr, "nowave-cli: the scene file cannot be read (missing or larger than 4 MiB): "
+                                  + options.sceneFile->getFileName());
+            return exitcode::file;
+        }
+        auto parsed = parseSceneJson(std::string_view(static_cast<const char*>(json.getData()), json.getSize()));
+        if (!parsed.ok())
+        {
+            printLine(stderr, "nowave-cli: the scene file is not a valid scene: " + options.sceneFile->getFileName()
+                                  + ": " + firstError(parsed.diagnostics));
+            return exitcode::file;
+        }
+        // Built once here, so a scene that cannot be built is a file problem (exit 2), not a
+        // failed simulation; every job builds its own room again in its processor.
+        if (const auto built = buildScene(*parsed.value); !built.ok())
+        {
+            printLine(stderr, "nowave-cli: the scene cannot be built: " + options.sceneFile->getFileName() + ": "
+                                  + firstError(built.diagnostics));
+            return exitcode::file;
+        }
+        scene = std::move(parsed.value);
+    }
+
     offline::OfflineRenderer renderer(
-        [&options, &state] { return makeProcessor(options, state); },
+        [&options, &state, &scene] { return makeProcessor(options, state, scene); },
         [](juce::AudioProcessor& processor, std::chrono::milliseconds timeout, const std::atomic<bool>& cancel) {
             return NoWaveAudioProcessor::waitReady(processor, timeout, cancel);
         });

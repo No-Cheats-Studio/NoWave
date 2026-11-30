@@ -1,6 +1,10 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "state/StateFormat.h"
 
+#include <nowave/generator/GeneratorLimits.h>
+#include <nowave/generator/SceneBuilder.h>
+#include <nowave/generator/SceneJson.h>
 #include <nowave/scene/RoomPresets.h>
 #include <nowave/scene/SceneFileLoader.h>
 #include <nowave/types.h>
@@ -93,6 +97,25 @@ bool sameSetup(const Setup& a, const Setup& b) noexcept
         if (!samePose(a.groups[g].pose, b.groups[g].pose))
             return false;
     return true;
+}
+
+using RoomType = nowave::state::RoomRef::Type;
+
+/** Room identifier of a scene: its name (at most 128 characters), "scene" without one. */
+juce::String sceneIdentifier(const nowave::SceneDocument& scene)
+{
+    const auto name = juce::String::fromUTF8(scene.name.c_str()).trim();
+    return name.isEmpty() ? juce::String("scene") : name.substring(0, 128);
+}
+
+/** The first error of a diagnostics list, for messages and the log (English, no paths). */
+juce::String firstError(const std::vector<nowave::Diagnostic>& diagnostics)
+{
+    for (const auto& diagnostic : diagnostics)
+        if (diagnostic.severity == nowave::Diagnostic::Severity::Error)
+            return juce::String::fromUTF8(diagnostic.message.c_str())
+                   + (diagnostic.path.empty() ? juce::String() : " (" + juce::String::fromUTF8(diagnostic.path.c_str()) + ")");
+    return "unknown error";
 }
 
 /** target = max(target, value) */
@@ -376,23 +399,83 @@ juce::AudioProcessorEditor* NoWaveAudioProcessor::createEditor()
 
 void NoWaveAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
-    saveCurrentRoomAudioSettings();
-    const auto state = apvts.copyState();
-    if (const auto xml = state.createXml())
-        copyXmlToBinary(*xml, destData);
+    try
+    {
+        saveCurrentRoomAudioSettings();
+        nowave::state::StateContent content;
+        content.parameters = apvts.copyState();
+        // Every parameter with its value: the APVTS leaves a PARAM without value until the
+        // parameter changes, and a state without the value would load the default of a later
+        // version instead of this one.
+        for (auto child : content.parameters)
+            if (child.hasType("PARAM") && !child.hasProperty("value"))
+                if (const auto* raw = apvts.getRawParameterValue(child.getProperty("id").toString()))
+                    child.setProperty("value", raw->load(), nullptr);
+        content.gpuDevice = content.parameters.getProperty(nowave::StateProps::gpuDevice).toString();
+        content.room.type = nowave::state::roomTypeFromKey(
+                                content.parameters.getProperty(nowave::StateProps::roomSourceType).toString())
+                                .value_or(RoomType::None);
+        content.room.identifier = content.parameters.getProperty(nowave::StateProps::roomIdentifier).toString();
+        if (content.room.type == RoomType::Scene)
+        {
+            const std::lock_guard<std::mutex> lock(roomMeshMutex);
+            if (roomSceneJson != nullptr)
+                content.room.sceneJson = *roomSceneJson;
+        }
+        juce::StringArray warnings;
+        destData = nowave::state::writeState(content, &warnings);
+        for (const auto& warning : warnings)
+            juce::Logger::writeToLog("NoWave: " + warning);
+    }
+    catch (...)
+    {
+        destData.reset(); // nothing reaches the host
+        juce::Logger::writeToLog("NoWave: The state could not be written (out of memory).");
+    }
 }
 
 void NoWaveAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 {
-    if (const auto xml = getXmlFromBinary(data, sizeInBytes))
+    // The blob comes from the host or a file and counts as hostile (plan 11): readState() checks
+    // it before anything is parsed, and nothing is thrown to the host. A rejected blob leaves the
+    // state as it is.
+    try
     {
-        if (xml->hasTagName(apvts.state.getType()))
+        if (data == nullptr || sizeInBytes <= 0)
+            return;
+        auto read = nowave::state::readState(data, static_cast<std::size_t>(sizeInBytes));
+        for (const auto& warning : read.warnings)
+            juce::Logger::writeToLog("NoWave: " + warning);
+        if (!read.ok)
+            return;
+
+        juce::ValueTree state(apvts.state.getType());
+        state.copyPropertiesAndChildrenFrom(read.content.parameters, nullptr);
+        // Parameters of a newer version are dropped, so the state holds this version's ids only.
+        for (int i = state.getNumChildren(); --i >= 0;)
         {
-            apvts.replaceState(juce::ValueTree::fromXml(*xml));
-            // Stores the id again, so a legacy device name becomes a DeviceId.
-            setDevice(getDevice());
-            restoreRoomFromState();
+            const auto child = state.getChild(i);
+            if (child.hasType("PARAM") && apvts.getParameter(child.getProperty("id").toString()) == nullptr)
+                state.removeChild(i, nullptr);
         }
+        auto& room = read.content.room;
+        state.setProperty(nowave::StateProps::roomSourceType, juce::String(nowave::state::roomTypeKey(room.type)), nullptr);
+        state.setProperty(nowave::StateProps::roomIdentifier, room.identifier, nullptr);
+        if (read.content.gpuDevice.isNotEmpty())
+            state.setProperty(nowave::StateProps::gpuDevice, read.content.gpuDevice, nullptr);
+        {
+            const std::lock_guard<std::mutex> lock(roomMeshMutex);
+            roomSceneJson = room.type == RoomType::Scene ? std::make_shared<const std::string>(std::move(room.sceneJson))
+                                                         : nullptr;
+        }
+        apvts.replaceState(state);
+        // Stores the id again, so a legacy device name becomes a DeviceId.
+        setDevice(getDevice());
+        restoreRoomFromState();
+    }
+    catch (...)
+    {
+        juce::Logger::writeToLog("NoWave: The state could not be applied (out of memory).");
     }
 }
 
@@ -537,6 +620,29 @@ void NoWaveAudioProcessor::restoreRoomAudioSettings(
     }
 }
 
+juce::Result NoWaveAudioProcessor::setRoomScene(const nowave::SceneDocument& scene)
+{
+    try
+    {
+        auto built = nowave::buildScene(scene);
+        if (!built.ok() || built.value->mesh == nullptr)
+            return juce::Result::fail("The scene cannot be built: " + firstError(built.diagnostics));
+        auto json = std::make_shared<const std::string>(nowave::writeSceneJson(scene));
+        if (json->size() > nowave::kSceneJsonMaxBytes)
+            return juce::Result::fail("The scene is larger than 4 MiB and cannot be stored in the plugin state.");
+        {
+            const std::lock_guard<std::mutex> lock(roomMeshMutex);
+            roomSceneJson = std::move(json);
+        }
+        setRoomMesh(std::move(built.value->mesh), nowave::state::roomTypeKey(RoomType::Scene), sceneIdentifier(scene));
+        return juce::Result::ok();
+    }
+    catch (...)
+    {
+        return juce::Result::fail("The scene cannot be loaded (out of memory).");
+    }
+}
+
 std::shared_ptr<const nowave::RoomMesh> NoWaveAudioProcessor::getRoomMesh() const
 {
     const std::lock_guard<std::mutex> lock(roomMeshMutex);
@@ -554,17 +660,45 @@ void NoWaveAudioProcessor::restoreRoomFromState()
     const auto sourceType = apvts.state.getProperty(nowave::StateProps::roomSourceType).toString();
     const auto identifier = apvts.state.getProperty(nowave::StateProps::roomIdentifier).toString();
 
+    const auto type = nowave::state::roomTypeFromKey(sourceType).value_or(RoomType::None);
+
     std::shared_ptr<const nowave::RoomMesh> restored;
-    if (sourceType == "preset")
+    try
     {
-        if (const auto presetId = nowave::RoomPresets::fromKey(identifier.toStdString()))
-            restored = nowave::RoomPresets::createMesh(*presetId);
+        if (type == RoomType::Preset)
+        {
+            if (const auto presetId = nowave::RoomPresets::fromKey(identifier.toStdString()))
+                restored = nowave::RoomPresets::createMesh(*presetId);
+        }
+        else if (type == RoomType::File && identifier.isNotEmpty())
+        {
+            // A-3: paths only through the existing loader (hardened in phase 4).
+            const auto result = nowave::SceneFileLoader::loadFromFile(identifier.toStdString());
+            if (result.success)
+                restored = result.mesh;
+        }
+        else if (type == RoomType::Scene)
+        {
+            std::shared_ptr<const std::string> json;
+            {
+                const std::lock_guard<std::mutex> lock(roomMeshMutex);
+                json = roomSceneJson;
+            }
+            // The embedded JSON goes through the hardened parser (JsonGuard limits, A-3). A scene
+            // that does not build leaves no room but stays in the state, like a missing file.
+            auto parsed = json != nullptr ? nowave::parseSceneJson(*json) : nowave::Result<nowave::SceneDocument> {};
+            if (!parsed.ok())
+                juce::Logger::writeToLog("NoWave: The scene of the state cannot be read: " + firstError(parsed.diagnostics));
+            else if (auto built = nowave::buildScene(*parsed.value); built.ok() && built.value->mesh != nullptr)
+                restored = std::move(built.value->mesh);
+            else
+                juce::Logger::writeToLog("NoWave: The scene of the state cannot be built: " + firstError(built.diagnostics));
+        }
     }
-    else if (sourceType == "file" && identifier.isNotEmpty())
+    catch (...)
     {
-        const auto result = nowave::SceneFileLoader::loadFromFile(identifier.toStdString());
-        if (result.success)
-            restored = result.mesh;
+        restored = nullptr; // e.g. a path the file system rejects: no room, no exception to the host
+        juce::Logger::writeToLog("NoWave: The room of the state cannot be loaded.");
     }
 
     restoreRoomAudioSettings(sourceType, identifier);

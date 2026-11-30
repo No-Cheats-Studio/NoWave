@@ -41,7 +41,8 @@ struct Options
     std::vector<juce::File> inputs;          ///< batch
     juce::File outputDir;                    ///< batch
     std::optional<juce::File> stateFile;     ///< --state
-    juce::String preset = "studio";          ///< --preset (used without --state)
+    std::optional<juce::File> sceneFile;     ///< --scene (nowave-scene JSON, P3-11)
+    juce::String preset = "studio";          ///< --preset (used without --state and --scene)
     juce::String device = "auto";            ///< --device, validated
     std::optional<double> tail;              ///< unset = auto
     offline::OutputFormat format = offline::OutputFormat::Wav24;

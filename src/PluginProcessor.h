@@ -4,6 +4,7 @@
 #include "parameters/ParameterLayout.h"
 
 #include <nowave/juce/EngineAudioBridge.h>
+#include <nowave/generator/SceneDocument.h>
 #include <nowave/juce/ParameterBridge.h>
 #include <nowave/scene/RoomMesh.h>
 
@@ -15,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 class NoWaveAudioProcessor final : public juce::AudioProcessor
@@ -62,7 +64,16 @@ public:
     const juce::String getProgramName(int index) override;
     void changeProgramName(int index, const juce::String& newName) override;
 
+    /**
+     * State format 1 (src/state/StateFormat.h, Q30): parameters, per-room settings, device and the
+     * room; a scene room embeds its JSON.
+     */
     void getStateInformation(juce::MemoryBlock& destData) override;
+    /**
+     * Reads format 1 and the unversioned 0.9.2 state (best effort). The blob is hostile: limits,
+     * no exception to the host; a rejected blob leaves the state as it was (the defaults or the
+     * last valid state). Parameters this version does not know are dropped.
+     */
     void setStateInformation(const void* data, int sizeInBytes) override;
 
     juce::AudioProcessorValueTreeState& getAPVTS() noexcept { return apvts; }
@@ -119,6 +130,12 @@ public:
     void setRoomMesh(std::shared_ptr<const nowave::RoomMesh> mesh,
                      const juce::String& sourceType,
                      const juce::String& identifier);
+    /**
+     * Message thread. Builds the scene (buildScene, built-in materials plus the scene's own) and
+     * makes it the room, type "scene" with the scene name as identifier; the state embeds its
+     * canonical JSON (writeSceneJson). On failure the room stays and the result names the error.
+     */
+    juce::Result setRoomScene(const nowave::SceneDocument& scene);
     std::shared_ptr<const nowave::RoomMesh> getRoomMesh() const;
 
 private:
@@ -150,6 +167,9 @@ private:
 
     mutable std::mutex roomMeshMutex;
     std::shared_ptr<const nowave::RoomMesh> activeRoomMesh;
+    // JSON of the scene room (roomMeshMutex); written to the state only while the room type is
+    // "scene".
+    std::shared_ptr<const std::string> roomSceneJson;
     nowave::DeviceId deviceWish = nowave::DeviceId::automatic(); // message thread
 
     // Host widths of the sidechain buses 1..3 (prepareToPlay, processorLayoutsChanged), read by

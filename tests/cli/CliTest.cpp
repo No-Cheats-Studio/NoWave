@@ -18,6 +18,7 @@
 #include <complex>
 #include <cstdint>
 #include <numbers>
+#include <string>
 #include <vector>
 
 #include "offline/OfflineRenderer.h"
@@ -408,6 +409,8 @@ TEST_CASE("nowave-cli without arguments or with an unknown one exits with 1 (usa
                               juce::StringArray { "render", "--in", "a.wav", "--out", "b.wav", "--preset", "nowhere" },
                               juce::StringArray { "render", "--in", "a.wav", "--out", "b.wav", "--device", "tpu" },
                               juce::StringArray { "render", "--in", "a.wav", "--out", "b.wav", "--state", "s", "--preset", "studio" },
+                              juce::StringArray { "render", "--in", "a.wav", "--out", "b.wav", "--scene", "s.json", "--preset", "studio" },
+                              juce::StringArray { "render", "--in", "a.wav", "--out", "b.wav", "--state", "s", "--scene", "s.json" },
                               juce::StringArray { "batch", "--in", "a.wav", "x/a.wav", "--out-dir", "o" },
                               juce::StringArray { "list-presets", "extra" } })
     {
@@ -425,6 +428,7 @@ TEST_CASE("nowave-cli --help prints the usage and exits with 0", "[cli]")
     REQUIRE(run.finished);
     CHECK(run.exitCode == 0);
     CHECK(run.output.contains("nowave-cli render"));
+    CHECK(run.output.contains("--scene <scene.json>"));
 }
 
 TEST_CASE("nowave-cli list-presets lists the six presets and the old keys", "[cli]")
@@ -545,6 +549,170 @@ TEST_CASE("nowave-cli stops with exit 3 when the timeout is over", "[cli]")
     REQUIRE(run.finished);
     CHECK(run.exitCode == 3);
     CHECK_FALSE((temp / "o.wav").exists());
+}
+
+// --- State and scene files (P3-11) --------------------------------------------------------------
+
+namespace
+{
+/** The JUCE XML envelope of a plugin state: magic, little-endian text length, UTF-8 text, NUL. */
+juce::MemoryBlock stateBlob(const std::string& xml)
+{
+    juce::MemoryOutputStream out;
+    out.writeInt(0x21324356);
+    out.writeInt(static_cast<int>(xml.size()));
+    out.write(xml.data(), xml.size());
+    out.writeByte(0);
+    return out.getMemoryBlock();
+}
+
+/** A format-1 state as NoWave 1.0 writes it: the studio preset on the CPU with dry/wet `dryWet`. */
+std::string stateXml(const std::string& dryWet)
+{
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\"?> <NOWAVE_STATE stateFormat=\"1\" nowaveVersion=\"1.0.0\" "
+           "gpuDevice=\"cpu\"><PARAM id=\"dry_wet\" value=\"" + dryWet + "\"/><ROOM type=\"preset\" id=\"studio\"/>"
+           "</NOWAVE_STATE>";
+}
+
+double energyFrom(const std::vector<float>& data, std::size_t from)
+{
+    double sum = 0.0;
+    for (std::size_t i = from; i < data.size(); ++i)
+        sum += static_cast<double>(data[i]) * static_cast<double>(data[i]);
+    return sum;
+}
+
+// A small concrete room without furniture (builds in milliseconds).
+constexpr const char* kSceneJson = R"({
+  "format": "nowave-scene",
+  "version": 1,
+  "name": "CLI test room",
+  "description": "5 x 4 x 2.6 m, concrete, no furniture",
+  "room": {
+    "width": 5.0, "length": 4.0, "height": 2.6,
+    "floorPlan": { "type": "regular", "walls": 4, "rotationDegrees": 0.0 },
+    "patchSize": 1.0, "seed": 3,
+    "walls": [ { "material": "concrete_rough", "fill": true } ],
+    "floor": [ { "material": "concrete_floor", "fill": true } ],
+    "ceiling": [ { "material": "concrete_rough", "fill": true } ]
+  },
+  "furnishing": { "enabled": false, "style": "garage", "density": 0.0, "seed": 1, "keepClear": [] },
+  "furniture": { "overrides": [], "added": [] },
+  "materials": []
+})";
+
+// Input 480 + 960 samples (20 ms burst), tail 0.25 s; the tail is measured from 100 ms after the input.
+constexpr std::size_t kInputSamples = 480 + 960;
+constexpr std::size_t kTailFrom = kInputSamples + 4800;
+}  // namespace
+
+TEST_CASE("nowave-cli --state with a valid format-1 state renders with its room and parameters", "[cli]")
+{
+    TempFolder temp;
+    const auto input = temp / "in.wav";
+    REQUIRE(writeMono(input, makeInput(1, 100, 480, 0.02), kRate));
+    auto renderWith = [&temp, &input](const std::string& dryWet)
+    {
+        const auto state = temp / juce::String("state_" + dryWet + ".bin");
+        const auto blob = stateBlob(stateXml(dryWet));
+        REQUIRE(state.replaceWithData(blob.getData(), blob.getSize()));
+        const auto out = temp / juce::String("out_" + dryWet + ".wav");
+        const auto run = runCli({ "render", "--in", input.getFullPathName(), "--out", out.getFullPathName(), "--state",
+                                  state.getFullPathName(), "--device", "cpu", "--tail", "0.25" },
+                                120000);
+        INFO(run.output);
+        REQUIRE(run.finished);
+        CHECK(run.exitCode == 0);
+        return readAudio(out);
+    };
+
+    const auto wet = renderWith("100.0");
+    const auto dry = renderWith("0.0");
+    REQUIRE(wet.ok);
+    REQUIRE(dry.ok);
+    CHECK(wet.data.size() == kInputSamples + 12000);
+    CHECK(dry.data.size() == wet.data.size());
+    // The room of the state rings in the tail; the state's dry/wet of 0 % silences it.
+    const double wetTail = energyFrom(wet.data, kTailFrom);
+    CHECK(wetTail > 1e-6);
+    CHECK(energyFrom(dry.data, kTailFrom) < 1e-4 * wetTail);
+}
+
+TEST_CASE("nowave-cli rejects a hostile state file with exit 2 instead of crashing", "[cli]")
+{
+    TempFolder temp;
+    const auto input = temp / "in.wav";
+    REQUIRE(writeMono(input, makeInput(1, 100, 480, 0.01), kRate));
+    // Two million nested elements: JUCE's recursive XML parser would overflow the stack.
+    std::string xml = "<NOWAVE_STATE stateFormat=\"1\">";
+    xml.reserve(xml.size() + 6000000);
+    for (int i = 0; i < 2000000; ++i)
+        xml += "<a>";
+    const auto blob = stateBlob(xml);
+    const auto state = temp / "hostile.bin";
+    REQUIRE(state.replaceWithData(blob.getData(), blob.getSize()));
+
+    const auto run = runCli({ "render", "--in", input.getFullPathName(), "--out", (temp / "o.wav").getFullPathName(),
+                              "--state", state.getFullPathName(), "--device", "cpu" },
+                            60000);
+    INFO(run.output);
+    REQUIRE(run.finished);
+    CHECK(run.exitCode == 2);
+    CHECK(run.output.contains("not a NoWave state"));
+    CHECK_FALSE((temp / "o.wav").exists());
+}
+
+TEST_CASE("nowave-cli --scene renders a scene file; a broken scene is a file problem (exit 2)", "[cli]")
+{
+    TempFolder temp;
+    const auto input = temp / "in.wav";
+    REQUIRE(writeMono(input, makeInput(1, 100, 480, 0.02), kRate));
+    const auto scene = temp / "room.json";
+    const auto out = temp / "o.wav";
+    auto renderScene = [&]
+    {
+        return runCli({ "render", "--in", input.getFullPathName(), "--out", out.getFullPathName(), "--scene",
+                        scene.getFullPathName(), "--device", "cpu", "--tail", "0.25" },
+                      120000);
+    };
+
+    SECTION("a valid scene")
+    {
+        REQUIRE(scene.replaceWithText(kSceneJson));
+        const auto run = renderScene();
+        INFO(run.output);
+        REQUIRE(run.finished);
+        CHECK(run.exitCode == 0);
+        const auto audio = readAudio(out);
+        REQUIRE(audio.ok);
+        CHECK(audio.data.size() == kInputSamples + 12000);
+        CHECK(energyFrom(audio.data, kTailFrom) > 1e-6);
+    }
+    SECTION("not a scene")
+    {
+        REQUIRE(scene.replaceWithText("{ \"format\": \"nowave-scene\" "));
+        const auto run = renderScene();
+        REQUIRE(run.finished);
+        CHECK(run.exitCode == 2);
+        CHECK(run.output.contains("not a valid scene"));
+        CHECK_FALSE(out.exists());
+    }
+    SECTION("a scene that cannot be built")
+    {
+        REQUIRE(scene.replaceWithText(juce::String(kSceneJson).replace("concrete_floor", "no_such_material")));
+        const auto run = renderScene();
+        REQUIRE(run.finished);
+        CHECK(run.exitCode == 2);
+        CHECK(run.output.contains("cannot be built"));
+        CHECK_FALSE(out.exists());
+    }
+    SECTION("a missing scene file")
+    {
+        const auto run = renderScene();
+        REQUIRE(run.finished);
+        CHECK(run.exitCode == 2);
+        CHECK_FALSE(out.exists());
+    }
 }
 
 TEST_CASE("The shared code reads and writes only WAV and AIFF (no FLAC, no Ogg Vorbis)", "[cli]")

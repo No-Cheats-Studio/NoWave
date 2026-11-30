@@ -45,7 +45,8 @@ juce::String usageText()
 {
     return "usage:\n"
            "  nowave-cli render --in <main.wav|aiff> [--sc1 <file>] [--sc2 <file>] [--sc3 <file>] --out <file>\n"
-           "                    [--state <file> | --preset <key>] [--device auto|cpu|gpu:<uuid>]\n"
+           "                    [--state <file> | --preset <key> | --scene <scene.json>]\n"
+           "                    [--device auto|cpu|gpu:<uuid>]\n"
            "                    [--tail auto|<seconds>] [--format wav24|wav32f|aiff24]\n"
            "                    [--timeout <seconds>] [--overwrite]\n"
            "  nowave-cli batch  --in <file>... --out-dir <folder> [same options without --out and --sc1..3]\n"
@@ -87,7 +88,7 @@ ParseResult parseArguments(const juce::StringArray& args)
     }
 
     const bool batch = options.command == Command::Batch;
-    bool stateGiven = false, presetGiven = false;
+    bool stateGiven = false, presetGiven = false, sceneGiven = false;
     bool haveInput = false, haveOutput = false;
     std::array<bool, 3> haveSc {};
 
@@ -156,6 +157,13 @@ ParseResult parseArguments(const juce::StringArray& args)
             options.stateFile = toFile(value);
             stateGiven = true;
         }
+        else if (name == "--scene")
+        {
+            if (sceneGiven)
+                return fail("--scene given twice");
+            options.sceneFile = toFile(value);
+            sceneGiven = true;
+        }
         else if (name == "--preset")
         {
             if (presetGiven)
@@ -207,8 +215,8 @@ ParseResult parseArguments(const juce::StringArray& args)
         }
     }
 
-    if (stateGiven && presetGiven)
-        return fail("Give either --state or --preset, not both");
+    if (int(stateGiven) + int(presetGiven) + int(sceneGiven) > 1)
+        return fail("Give only one of --state, --preset and --scene");
     if (!haveInput)
         return fail("--in is missing");
     if (!haveOutput)

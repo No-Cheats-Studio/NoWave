@@ -1,4 +1,905 @@
 // Plugin state format v1 (stateFormat="1", embedded scene, migration of 0.9.2 states, hostile
-// blobs; phase-3 plan 3.2 "State-Format", label state).
+// blobs; phase-3 plan 3.2 "State-Format", P3-11, label state).
 //
-// Stub (P3-01): no tests yet; P3-11 fills it in.
+// The fixture tests/plugin/data/state-0.9.2.bin is the unversioned state of NoWave 0.9.2: the APVTS
+// tree written by juce::AudioProcessor::copyXmlToBinary with the 0.9.2 parameter set (no sc*
+// parameters). It was written by the hidden test "[.p311-fixture]" below.
+
+#include "PluginProcessor.h"
+#include "PluginTestSupport.h"
+#include "state/StateFormat.h"
+
+#include <nowave/generator/GeneratorLimits.h>
+#include <nowave/generator/RoomPresets.h>
+#include <nowave/generator/SceneJson.h>
+#include <nowave/scene/SceneFileLoader.h>
+#include <nowave/version.h>
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <random>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace
+{
+using nowave::ParamIDs::sidechains;
+using nowave::plugintest::setParameter;
+using nowave::state::readState;
+using nowave::state::RoomRef;
+using Catch::Approx;
+
+constexpr std::uint32_t kXmlMagic = 0x21324356;
+
+// A small room without furniture: builds in milliseconds.
+constexpr const char* kTestSceneJson = R"({
+  "format": "nowave-scene",
+  "version": 1,
+  "name": "P3-11 test room",
+  "description": "5 x 4 x 2.6 m, concrete, no furniture",
+  "room": {
+    "width": 5.0,
+    "length": 4.0,
+    "height": 2.6,
+    "floorPlan": { "type": "regular", "walls": 4, "rotationDegrees": 0.0 },
+    "patchSize": 1.0,
+    "seed": 3,
+    "walls": [ { "material": "concrete_rough", "fill": true } ],
+    "floor": [ { "material": "concrete_floor", "fill": true } ],
+    "ceiling": [ { "material": "concrete_rough", "fill": true } ]
+  },
+  "furnishing": { "enabled": false, "style": "garage", "density": 0.0, "seed": 1, "keepClear": [] },
+  "furniture": { "overrides": [], "added": [] },
+  "materials": []
+})";
+
+// A 4 x 3 x 5 m box, faces inwards.
+constexpr const char* kBoxObj = "v -2 0 -2.5\nv 2 0 -2.5\nv 2 0 2.5\nv -2 0 2.5\n"
+                                "v -2 3 -2.5\nv 2 3 -2.5\nv 2 3 2.5\nv -2 3 2.5\n"
+                                "f 1 2 3\nf 1 3 4\nf 5 7 6\nf 5 8 7\nf 1 5 6\nf 1 6 2\n"
+                                "f 2 6 7\nf 2 7 3\nf 3 7 8\nf 3 8 4\nf 4 8 5\nf 4 5 1\n";
+
+juce::MemoryBlock stateOf(NoWaveAudioProcessor& processor)
+{
+    juce::MemoryBlock block;
+    processor.getStateInformation(block);
+    return block;
+}
+
+void load(NoWaveAudioProcessor& processor, const juce::MemoryBlock& block)
+{
+    processor.setStateInformation(block.getData(), static_cast<int>(block.getSize()));
+}
+
+/** Empty if both blobs are equal, otherwise the bytes around the first difference (readable). */
+std::string difference(const juce::MemoryBlock& actual, const juce::MemoryBlock& expected)
+{
+    const std::string a(static_cast<const char*>(actual.getData()), actual.getSize());
+    const std::string e(static_cast<const char*>(expected.getData()), expected.getSize());
+    if (a == e)
+        return {};
+    std::size_t at = 8; // the length field differs whenever the sizes do
+    while (at < a.size() && at < e.size() && a[at] == e[at])
+        ++at;
+    const auto from = at < 80 ? std::size_t { 0 } : at - 80;
+    return "sizes " + std::to_string(a.size()) + "/" + std::to_string(e.size()) + ", first difference at byte "
+           + std::to_string(at) + " | actual: ..." + a.substr(from, 200) + " | expected: ..." + e.substr(from, 200);
+}
+
+nowave::state::StateReadResult read(const juce::MemoryBlock& block)
+{
+    return readState(block.getData(), block.getSize());
+}
+
+/** Empty if both trees are equal (numbers within 1e-6 relative), otherwise where they differ. */
+std::string treeDifference(const juce::ValueTree& actual, const juce::ValueTree& expected, const std::string& path)
+{
+    const auto where = path + "/" + expected.getType().toString().toStdString();
+    if (actual.getType() != expected.getType())
+        return where + ": type " + actual.getType().toString().toStdString();
+    if (actual.getNumProperties() != expected.getNumProperties())
+        return where + ": " + std::to_string(actual.getNumProperties()) + " properties instead of "
+               + std::to_string(expected.getNumProperties());
+    for (int i = 0; i < expected.getNumProperties(); ++i)
+    {
+        const auto name = expected.getPropertyName(i);
+        const auto& e = expected.getProperty(name);
+        if (!actual.hasProperty(name))
+            return where + ": no " + name.toString().toStdString();
+        const auto& a = actual.getProperty(name);
+        const bool same = e.isDouble() && a.isDouble()
+                              ? std::abs(static_cast<double>(a) - static_cast<double>(e))
+                                    <= 1e-6 * std::max(1.0, std::abs(static_cast<double>(e)))
+                              : a.toString() == e.toString();
+        if (!same)
+            return where + "@" + name.toString().toStdString() + ": " + a.toString().toStdString() + " instead of "
+                   + e.toString().toStdString();
+    }
+    if (actual.getNumChildren() != expected.getNumChildren())
+        return where + ": " + std::to_string(actual.getNumChildren()) + " children instead of "
+               + std::to_string(expected.getNumChildren());
+    for (int i = 0; i < expected.getNumChildren(); ++i)
+        if (auto why = treeDifference(actual.getChild(i), expected.getChild(i), where + "[" + std::to_string(i) + "]");
+            !why.empty())
+            return why;
+    return {};
+}
+
+/**
+ * Empty if both blobs hold the same state: room, device and parameter tree (numbers within 1e-6
+ * relative). Not byte equality: restoring the per-room settings re-quantises skewed parameters
+ * (e.g. 999.99994 Hz <-> 1000 Hz), as it did before format 1.
+ */
+std::string contentDifference(const juce::MemoryBlock& actual, const juce::MemoryBlock& expected)
+{
+    const auto a = read(actual);
+    const auto e = read(expected);
+    if (!a.ok || !e.ok)
+        return "not readable";
+    if (a.content.room.type != e.content.room.type || a.content.room.identifier != e.content.room.identifier)
+        return "room " + a.content.room.identifier.toStdString() + " instead of " + e.content.room.identifier.toStdString();
+    if (a.content.room.sceneJson != e.content.room.sceneJson)
+        return "scene JSON";
+    if (a.content.gpuDevice != e.content.gpuDevice)
+        return "device " + a.content.gpuDevice.toStdString() + " instead of " + e.content.gpuDevice.toStdString();
+    return treeDifference(a.content.parameters, e.content.parameters, {});
+}
+
+/** The XML text of a blob (between the 8-byte header and the closing NUL). */
+std::string xmlOf(const juce::MemoryBlock& block)
+{
+    REQUIRE(block.getSize() > 9);
+    return std::string(static_cast<const char*>(block.getData()) + 8, block.getSize() - 9);
+}
+
+/** The JUCE XML envelope (magic, length, text, NUL) around `xml`. */
+juce::MemoryBlock envelope(std::string_view xml)
+{
+    juce::MemoryOutputStream out;
+    out.writeInt(static_cast<int>(kXmlMagic));
+    out.writeInt(static_cast<int>(xml.size()));
+    out.write(xml.data(), xml.size());
+    out.writeByte(0);
+    return out.getMemoryBlock();
+}
+
+/** `text` with its only occurrence of `what` replaced. */
+std::string replaced(std::string text, std::string_view what, std::string_view with)
+{
+    const auto at = text.find(what);
+    REQUIRE(at != std::string::npos);
+    REQUIRE(text.find(what, at + 1) == std::string::npos);
+    return text.replace(at, what.size(), with);
+}
+
+float valueOf(NoWaveAudioProcessor& processor, const char* id)
+{
+    return processor.getAPVTS().getRawParameterValue(id)->load();
+}
+
+juce::String roomType(NoWaveAudioProcessor& processor)
+{
+    return processor.getAPVTS().state.getProperty(nowave::StateProps::roomSourceType).toString();
+}
+
+juce::String roomId(NoWaveAudioProcessor& processor)
+{
+    return processor.getAPVTS().state.getProperty(nowave::StateProps::roomIdentifier).toString();
+}
+
+/** Every parameter value finite and within 0..1 (normalised). */
+bool parametersSane(NoWaveAudioProcessor& processor)
+{
+    for (auto* parameter : processor.getParameters())
+    {
+        const float value = parameter->getValue();
+        if (!std::isfinite(value) || value < 0.0f || value > 1.0f)
+            return false;
+    }
+    return true;
+}
+
+/** Same value in every parameter. */
+bool sameParameters(NoWaveAudioProcessor& a, NoWaveAudioProcessor& b)
+{
+    const auto& pa = a.getParameters();
+    const auto& pb = b.getParameters();
+    if (pa.size() != pb.size())
+        return false;
+    for (int i = 0; i < pa.size(); ++i)
+        if (pa[i]->getValue() != pb[i]->getValue())
+            return false;
+    return true;
+}
+
+nowave::SceneDocument testScene()
+{
+    auto parsed = nowave::parseSceneJson(kTestSceneJson);
+    INFO((parsed.diagnostics.empty() ? std::string() : parsed.diagnostics.front().message));
+    REQUIRE(parsed.ok());
+    return *parsed.value;
+}
+
+std::filesystem::path fixturePath()
+{
+    return std::filesystem::path(__FILE__).parent_path() / "data" / "state-0.9.2.bin";
+}
+
+juce::MemoryBlock readFixture()
+{
+    const auto path = fixturePath();
+    INFO(path.string());
+    std::ifstream in(path, std::ios::binary);
+    REQUIRE(in.good());
+    const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    REQUIRE(bytes.size() > 9);
+    return juce::MemoryBlock(bytes.data(), bytes.size());
+}
+
+/**
+ * A valid format-1 state of a processor with gain -20 dB and no room; `insideRoot` is inserted in
+ * front of the ROOM element and `room` replaces it.
+ */
+std::string otherStateXml(std::string_view insideRoot = {}, std::string_view room = "<ROOM type=\"none\"/>")
+{
+    NoWaveAudioProcessor other;
+    setParameter(other, nowave::ParamIDs::gain, -20.0f);
+    const auto xml = xmlOf(stateOf(other));
+    return replaced(xml, "<ROOM type=\"none\"/>", std::string(insideRoot) + std::string(room));
+}
+
+double secondsSince(std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+#if defined(NDEBUG)
+constexpr double kMaxReadSeconds = 2.0;
+#else
+constexpr double kMaxReadSeconds = 20.0;
+#endif
+} // namespace
+
+TEST_CASE("State format 1: round trip with a preset, a file and a scene", "[plugin][state]")
+{
+    using namespace nowave;
+
+    SECTION("preset")
+    {
+        NoWaveAudioProcessor source;
+        source.setDevice(DeviceId::cpu());
+        setParameter(source, ParamIDs::gain, -6.5f);
+        setParameter(source, ParamIDs::dryWet, 35.0f);
+        setParameter(source, sidechains[0].enabled, 1.0f);
+        setParameter(source, sidechains[1].x, 1.25f);
+        source.setRoomMesh(RoomPresets::createMesh(RoomPresetId::LivingRoom), "preset", "living_room");
+        const auto blob = stateOf(source);
+
+        const auto xml = xmlOf(blob);
+        CHECK(xml.find("<NOWAVE_STATE stateFormat=\"1\" nowaveVersion=\"" NOWAVE_VERSION_STRING "\" gpuDevice=\"cpu\">")
+              != std::string::npos);
+        CHECK(xml.find("<ROOM type=\"preset\" id=\"living_room\"/></NOWAVE_STATE>") != std::string::npos);
+        CHECK(xml.find("roomSourceType") == std::string::npos); // the room is the ROOM element now
+        const auto result = read(blob);
+        REQUIRE(result.ok);
+        CHECK(result.formatVersion == 1);
+        CHECK(result.nowaveVersion == NOWAVE_VERSION_STRING);
+        CHECK(result.warnings.isEmpty());
+        CHECK(result.content.room.type == RoomRef::Type::Preset);
+        CHECK(result.content.room.identifier == "living_room");
+
+        NoWaveAudioProcessor restored;
+        load(restored, blob);
+        CHECK(sameParameters(source, restored));
+        CHECK(valueOf(restored, ParamIDs::gain) == Approx(-6.5f));
+        CHECK(valueOf(restored, sidechains[0].enabled) == 1.0f);
+        CHECK(valueOf(restored, sidechains[1].x) == Approx(1.25f).margin(1e-4));
+        CHECK(restored.getDevice() == DeviceId::cpu());
+        CHECK(roomType(restored) == "preset");
+        CHECK(roomId(restored) == "living_room");
+        CHECK(restored.getRoomMesh() != nullptr);
+        CHECK(contentDifference(stateOf(restored), blob) == "");
+    }
+    SECTION("file")
+    {
+        juce::TemporaryFile obj(".obj");
+        REQUIRE(obj.getFile().replaceWithText(kBoxObj));
+        const auto path = obj.getFile().getFullPathName();
+        const auto loaded = SceneFileLoader::loadFromFile(path.toStdString());
+        REQUIRE(loaded.success);
+        NoWaveAudioProcessor source;
+        source.setDevice(DeviceId::cpu());
+        setParameter(source, ParamIDs::dryWet, 70.0f);
+        source.setRoomMesh(loaded.mesh, "file", path);
+        const auto blob = stateOf(source);
+
+        const auto result = read(blob);
+        REQUIRE(result.ok);
+        CHECK(result.content.room.type == RoomRef::Type::File);
+        CHECK(result.content.room.identifier == path);
+
+        NoWaveAudioProcessor restored;
+        load(restored, blob);
+        CHECK(sameParameters(source, restored));
+        CHECK(roomType(restored) == "file");
+        CHECK(roomId(restored) == path);
+        REQUIRE(restored.getRoomMesh() != nullptr);
+        CHECK(restored.getRoomMesh()->triangles.size() == loaded.mesh->triangles.size());
+        CHECK(contentDifference(stateOf(restored), blob) == "");
+    }
+    SECTION("scene")
+    {
+        const auto scene = testScene();
+        NoWaveAudioProcessor source;
+        source.setDevice(DeviceId::cpu());
+        setParameter(source, ParamIDs::gain, -3.0f);
+        const auto set = source.setRoomScene(scene);
+        INFO(set.getErrorMessage());
+        REQUIRE(set.wasOk());
+        REQUIRE(source.getRoomMesh() != nullptr);
+        CHECK(roomType(source) == "scene");
+        CHECK(roomId(source) == "P3-11 test room");
+        const auto blob = stateOf(source);
+
+        CHECK(xmlOf(blob).find("<ROOM type=\"scene\" id=\"P3-11 test room\"><![CDATA[{") != std::string::npos);
+        const auto result = read(blob);
+        REQUIRE(result.ok);
+        CHECK(result.content.room.type == RoomRef::Type::Scene);
+        CHECK(result.content.room.sceneJson == writeSceneJson(scene));
+
+        NoWaveAudioProcessor restored;
+        load(restored, blob);
+        CHECK(sameParameters(source, restored));
+        CHECK(roomType(restored) == "scene");
+        CHECK(roomId(restored) == "P3-11 test room");
+        REQUIRE(restored.getRoomMesh() != nullptr);
+        CHECK(restored.getRoomMesh()->triangles.size() == source.getRoomMesh()->triangles.size());
+        CHECK(contentDifference(stateOf(restored), blob) == "");
+    }
+    SECTION("a scene whose JSON contains ]]> survives the CDATA split")
+    {
+        auto scene = testScene();
+        scene.name = "A]]>B";
+        NoWaveAudioProcessor source;
+        source.setDevice(DeviceId::cpu());
+        REQUIRE(source.setRoomScene(scene).wasOk());
+        const auto blob = stateOf(source);
+        const auto result = read(blob);
+        REQUIRE(result.ok);
+        CHECK(result.content.room.identifier == "A]]>B");
+        CHECK(result.content.room.sceneJson == writeSceneJson(scene));
+        NoWaveAudioProcessor restored;
+        load(restored, blob);
+        CHECK(restored.getRoomMesh() != nullptr);
+        CHECK(contentDifference(stateOf(restored), blob) == "");
+    }
+    SECTION("every parameter is stored with its value, also after a state that left most of them out")
+    {
+        // Missing PARAMs load as defaults; the APVTS then keeps them without a value until they
+        // change. Saved again, each must carry its value (a later version may change a default).
+        NoWaveAudioProcessor processor;
+        load(processor, envelope("<NOWAVE_STATE stateFormat=\"1\"><PARAM id=\"gain\" value=\"-6.0\"/>"
+                                 "<ROOM type=\"none\"/></NOWAVE_STATE>"));
+        REQUIRE(valueOf(processor, ParamIDs::gain) == Approx(-6.0f));
+        const auto result = read(stateOf(processor));
+        REQUIRE(result.ok);
+        int stored = 0;
+        for (const auto& child : result.content.parameters)
+            if (child.hasType("PARAM"))
+                ++stored;
+        CHECK(stored == processor.getParameters().size());
+    }
+    SECTION("a scene that does not build leaves the room as it was")
+    {
+        auto scene = testScene();
+        scene.room.walls.front().materialId = "no_such_material";
+        NoWaveAudioProcessor processor;
+        processor.setRoomMesh(RoomPresets::createMesh(RoomPresetId::Studio), "preset", "studio");
+        const auto mesh = processor.getRoomMesh();
+        const auto set = processor.setRoomScene(scene);
+        CHECK_FALSE(set.wasOk());
+        CHECK(set.getErrorMessage().isNotEmpty());
+        CHECK(processor.getRoomMesh() == mesh);
+        CHECK(roomType(processor) == "preset");
+    }
+}
+
+TEST_CASE("The 0.9.2 fixture loads its parameters and its preset", "[plugin][state]")
+{
+    using namespace nowave;
+    const auto blob = readFixture();
+    const auto xml = xmlOf(blob);
+    CHECK(xml.rfind("<?xml version=\"1.0\" encoding=\"UTF-8\"?> <Parameters ", 0) == 0);
+    CHECK(xml.find("roomSourceType=\"preset\" roomIdentifier=\"living_room\"") != std::string::npos);
+    CHECK(xml.find("stateFormat") == std::string::npos);
+    CHECK(xml.find("sc1_") == std::string::npos); // the 0.9.2 parameter set
+
+    const auto result = read(blob);
+    REQUIRE(result.ok);
+    CHECK(result.formatVersion == 0);
+    CHECK(result.content.room.type == RoomRef::Type::Preset);
+    CHECK(result.content.room.identifier == "living_room");
+    CHECK(result.content.gpuDevice == "cpu");
+
+    NoWaveAudioProcessor restored;
+    load(restored, blob);
+    CHECK(valueOf(restored, ParamIDs::gain) == Approx(-6.5f));
+    CHECK(valueOf(restored, ParamIDs::dryWet) == Approx(35.0f));
+    CHECK(valueOf(restored, ParamIDs::srcX) == Approx(1.25f).margin(1e-4));
+    CHECK(valueOf(restored, ParamIDs::outputType) == 1.0f);
+    CHECK(restored.getDevice() == DeviceId::cpu());
+    CHECK(roomType(restored) == "preset");
+    CHECK(roomId(restored) == "living_room");
+    CHECK(restored.getRoomMesh() != nullptr);
+    // Parameters the fixture does not know keep their defaults.
+    NoWaveAudioProcessor defaults;
+    CHECK(valueOf(restored, sidechains[0].enabled) == valueOf(defaults, sidechains[0].enabled));
+    CHECK(valueOf(restored, sidechains[2].z) == valueOf(defaults, sidechains[2].z));
+
+    // Saved again, it is format 1 with the same values.
+    const auto migrated = stateOf(restored);
+    const auto again = read(migrated);
+    REQUIRE(again.ok);
+    CHECK(again.formatVersion == 1);
+    NoWaveAudioProcessor reloaded;
+    load(reloaded, migrated);
+    CHECK(sameParameters(restored, reloaded));
+    CHECK(roomId(reloaded) == "living_room");
+}
+
+TEST_CASE("stateFormat 2 loads the known parts with a warning", "[plugin][state]")
+{
+    using namespace nowave;
+    NoWaveAudioProcessor source;
+    setParameter(source, ParamIDs::gain, -12.0f);
+    source.setRoomMesh(RoomPresets::createMesh(RoomPresetId::Studio), "preset", "studio");
+    auto xml = xmlOf(stateOf(source));
+    xml = replaced(xml, "stateFormat=\"1\"", "stateFormat=\"2\" futureFlag=\"on\"");
+    xml = replaced(xml, "<ROOM ", "<FUTURE_PART level=\"3\"><DETAIL/></FUTURE_PART><PARAM id=\"future_param\" value=\"1.0\"/><ROOM ");
+    const auto blob = envelope(xml);
+
+    const auto result = read(blob);
+    REQUIRE(result.ok);
+    CHECK(result.formatVersion == 2);
+    const auto warnings = result.warnings.joinIntoString("\n");
+    INFO(warnings);
+    CHECK(warnings.contains("State format 2 is newer than 1"));
+    CHECK(warnings.contains("FUTURE_PART"));
+    CHECK(warnings.contains("unknown attribute"));
+
+    NoWaveAudioProcessor restored;
+    load(restored, blob);
+    CHECK(valueOf(restored, ParamIDs::gain) == Approx(-12.0f));
+    CHECK(roomType(restored) == "preset");
+    CHECK(roomId(restored) == "studio");
+    CHECK(restored.getRoomMesh() != nullptr);
+    // Unknown parameters are dropped, not carried along.
+    CHECK(xmlOf(stateOf(restored)).find("future_param") == std::string::npos);
+}
+
+TEST_CASE("1000 deterministic random and truncated blobs: no crash, the state stays the defaults or the last valid one",
+          "[plugin][state]")
+{
+    using namespace nowave;
+    // Bases: format 1 without a room, format 1 with a scene, the 0.9.2 fixture.
+    std::vector<juce::MemoryBlock> bases;
+    {
+        NoWaveAudioProcessor source;
+        setParameter(source, ParamIDs::gain, -9.0f);
+        setParameter(source, sidechains[2].enabled, 1.0f);
+        bases.push_back(stateOf(source));
+        REQUIRE(source.setRoomScene(testScene()).wasOk());
+        bases.push_back(stateOf(source));
+    }
+    bases.push_back(readFixture());
+
+    std::mt19937 random(0x0311u); // the raw engine output is the same on every platform
+    auto below = [&random](std::size_t n) { return n == 0 ? std::size_t { 0 } : static_cast<std::size_t>(random() % n); };
+    const std::vector<std::string> fragments { "<a>", "</ROOM>", "&#0;", "<!DOCTYPE x>", "]]>", "<![CDATA[", "\xff",
+                                               "nan", "&bogus;", "<!--", "\"", "<PARAM id=\"gain\" value=\"1e999\"/>",
+                                               "stateFormat=\"9\"", "\xc0\x80", "/>", "<ROOM type=\"scene\" id=\"x\">" };
+
+    NoWaveAudioProcessor processor;
+    const auto defaults = stateOf(processor);
+    auto last = defaults;
+    int accepted = 0, rejected = 0, changedWhenRejected = 0, insane = 0, firstBad = -1;
+    for (int i = 0; i < 1000; ++i)
+    {
+        const auto& base = bases[static_cast<std::size_t>(i) % bases.size()];
+        std::string bytes(static_cast<const char*>(base.getData()), base.getSize());
+        switch (i % 5)
+        {
+        case 0: // truncated
+            bytes.resize(below(bytes.size()));
+            break;
+        case 1: // random bytes changed
+            for (std::size_t k = 1 + below(8); k > 0; --k)
+                bytes[below(bytes.size())] = static_cast<char>(random() & 0xFFu);
+            break;
+        case 2: // XML specials
+            for (std::size_t k = 1 + below(4); k > 0; --k)
+                bytes[8 + below(bytes.size() - 8)] = "<>&\"'/![]=;#x0"[below(14)];
+            break;
+        case 3: // fragments inserted
+            for (std::size_t k = 1 + below(3); k > 0; --k)
+                bytes.insert(8 + below(bytes.size() - 8), fragments[below(fragments.size())]);
+            break;
+        default: // header: length, magic, or noise behind a valid header
+            if (below(3) == 0)
+                bytes[4 + below(4)] = static_cast<char>(random() & 0xFFu);
+            else if (below(2) == 0)
+                bytes[below(4)] = static_cast<char>(random() & 0xFFu);
+            else
+                for (std::size_t k = 8; k < bytes.size(); ++k)
+                    bytes[k] = static_cast<char>(random() & 0xFFu);
+            break;
+        }
+        const auto blob = juce::MemoryBlock(bytes.data(), bytes.size());
+        const auto result = read(blob);
+        load(processor, blob);
+        const auto now = stateOf(processor);
+        if (result.ok)
+        {
+            ++accepted;
+            last = now;
+        }
+        else
+        {
+            ++rejected;
+            if (now != last)
+            {
+                ++changedWhenRejected;
+                if (firstBad < 0)
+                    firstBad = i;
+            }
+        }
+        if (!parametersSane(processor))
+        {
+            ++insane;
+            if (firstBad < 0)
+                firstBad = i;
+        }
+    }
+    INFO("accepted " << accepted << ", rejected " << rejected << ", first bad blob " << firstBad);
+    CHECK(changedWhenRejected == 0);
+    CHECK(insane == 0);
+    CHECK(accepted > 0); // both paths ran
+    CHECK(rejected > 500);
+
+    // A fresh processor keeps its defaults with every rejected kind of blob.
+    NoWaveAudioProcessor fresh;
+    for (const auto& broken : { juce::MemoryBlock(), juce::MemoryBlock(8, true), envelope("<NOWAVE_STATE stateFormat=\"1\">"),
+                                envelope("garbage") })
+    {
+        fresh.setStateInformation(broken.getData(), static_cast<int>(broken.getSize()));
+        CHECK(difference(stateOf(fresh), defaults) == "");
+    }
+}
+
+TEST_CASE("An embedded scene larger than 4 MiB is rejected and the room stays", "[plugin][state]")
+{
+    using namespace nowave;
+    NoWaveAudioProcessor processor;
+    processor.setRoomMesh(RoomPresets::createMesh(RoomPresetId::Studio), "preset", "studio");
+    setParameter(processor, ParamIDs::gain, -3.0f);
+    const auto mesh = processor.getRoomMesh();
+    const auto before = stateOf(processor);
+
+    // The scene JSON padded with spaces (valid JSON) to `bytes`.
+    const auto json = writeSceneJson(testScene());
+    auto stateWithScene = [&json](std::size_t bytes)
+    {
+        REQUIRE(bytes >= json.size());
+        const std::string room = "<ROOM type=\"scene\" id=\"Big\"><![CDATA[" + json + std::string(bytes - json.size(), ' ')
+                                 + "]]></ROOM>";
+        return envelope(otherStateXml({}, room));
+    };
+
+    SECTION("one byte over the limit: rejected, state and room unchanged")
+    {
+        const auto blob = stateWithScene(kSceneJsonMaxBytes + 1);
+        CHECK(blob.getSize() < state::kStateMaxBytes); // only the scene limit applies
+        const auto result = read(blob);
+        CHECK_FALSE(result.ok);
+        CHECK(result.warnings.joinIntoString("\n").contains("scene is larger than 4 MiB"));
+        load(processor, blob);
+        CHECK(processor.getRoomMesh() == mesh);
+        CHECK(roomType(processor) == "preset");
+        CHECK(valueOf(processor, ParamIDs::gain) == Approx(-3.0f));
+        CHECK(difference(stateOf(processor), before) == "");
+    }
+    SECTION("exactly the limit: the scene becomes the room")
+    {
+        const auto blob = stateWithScene(kSceneJsonMaxBytes);
+        REQUIRE(read(blob).ok);
+        load(processor, blob);
+        CHECK(roomType(processor) == "scene");
+        CHECK(processor.getRoomMesh() != nullptr);
+        CHECK(processor.getRoomMesh() != mesh);
+        CHECK(valueOf(processor, ParamIDs::gain) == Approx(-20.0f));
+    }
+}
+
+TEST_CASE("A blob larger than 8 MiB is rejected", "[plugin][state]")
+{
+    using namespace nowave;
+    NoWaveAudioProcessor processor;
+    processor.setRoomMesh(RoomPresets::createMesh(RoomPresetId::Studio), "preset", "studio");
+    setParameter(processor, ParamIDs::gain, -3.0f);
+    const auto before = stateOf(processor);
+
+    // A valid state padded with a comment to exactly `size` bytes.
+    const auto plain = otherStateXml();
+    auto stateOfSize = [&plain](std::size_t size)
+    {
+        const std::size_t fixed = 8 + plain.size() + 1 + 7; // header, text, NUL, "<!--" "-->"
+        REQUIRE(size > fixed);
+        auto blob = envelope(otherStateXml("<!--" + std::string(size - fixed, 'x') + "-->"));
+        REQUIRE(blob.getSize() == size);
+        return blob;
+    };
+
+    SECTION("8 MiB + 1 byte: rejected, nothing changes")
+    {
+        const auto blob = stateOfSize(state::kStateMaxBytes + 1);
+        const auto result = read(blob);
+        CHECK_FALSE(result.ok);
+        CHECK(result.warnings.joinIntoString("\n").contains("larger than 8 MiB"));
+        load(processor, blob);
+        CHECK(valueOf(processor, ParamIDs::gain) == Approx(-3.0f));
+        CHECK(difference(stateOf(processor), before) == "");
+    }
+    SECTION("exactly 8 MiB: loaded")
+    {
+        const auto blob = stateOfSize(state::kStateMaxBytes);
+        REQUIRE(read(blob).ok);
+        load(processor, blob);
+        CHECK(valueOf(processor, ParamIDs::gain) == Approx(-20.0f));
+    }
+}
+
+TEST_CASE("Hostile blobs are rejected quickly and never crash: depth, DTD, entities, names, counts, UTF-8",
+          "[plugin][state]")
+{
+    using namespace nowave;
+    const std::string head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?> <NOWAVE_STATE stateFormat=\"1\">";
+    const std::string tail = "</NOWAVE_STATE>";
+    auto repeated = [](std::string_view piece, std::size_t count)
+    {
+        std::string text;
+        text.reserve(piece.size() * count);
+        for (std::size_t i = 0; i < count; ++i)
+            text += piece;
+        return text;
+    };
+    auto nested = [&repeated](std::size_t depth) { return repeated("<a>", depth) + repeated("</a>", depth); };
+    std::string manyNames;
+    for (int i = 0; i < 1100; ++i)
+        manyNames += "<e n" + std::to_string(i) + "=\"1\"/>";
+
+    struct Case
+    {
+        const char* name;
+        std::string xml;
+    };
+    const std::vector<Case> cases {
+        { "unclosed nesting of almost 8 MiB", head + repeated("<a>", (state::kStateMaxBytes - 200) / 3) },
+        // Well-formed and below the element limit: only the depth limit stops it before JUCE's
+        // recursive parser (stack overflow).
+        { "well-formed nesting of 60000 levels", head + nested(60000) + tail },
+        { "nesting one level too deep", head + nested(state::kStateMaxDepth) + tail },
+        { "DTD with an entity", "<!DOCTYPE NOWAVE_STATE [<!ENTITY a \"aaaaaaaaaa\">]>" + head
+                                    + "<PARAM id=\"gain\" value=\"&a;\"/>" + tail },
+        { "unknown entity", head + "<PARAM id=\"gain&x;\" value=\"1\"/>" + tail },
+        { "character reference 0", head + "<PARAM id=\"&#0;\" value=\"1\"/>" + tail },
+        { "surrogate character reference", head + "<PARAM id=\"&#xD800;\" value=\"1\"/>" + tail },
+        { "more distinct attribute names than allowed", head + manyNames + tail },
+        { "more attributes on one element than allowed",
+          head + "<e " + repeated("a=\"1\" ", 1) + [] {
+              std::string s;
+              for (int i = 0; i < 600; ++i)
+                  s += "b" + std::to_string(i) + "=\"1\" ";
+              return s;
+          }() + "/>" + tail },
+        { "duplicate attribute", head + "<PARAM id=\"gain\" id=\"dry_wet\" value=\"1\"/>" + tail },
+        { "more elements than allowed", head + repeated("<e/>", state::kStateMaxElements + 1) + tail },
+        { "invalid UTF-8", head + "<PARAM id=\"g\xff\" value=\"1\"/>" + tail },
+        { "overlong UTF-8", head + "<PARAM id=\"\xc0\xaf\" value=\"1\"/>" + tail },
+        { "unterminated CDATA", head + "<ROOM type=\"scene\" id=\"x\"><![CDATA[{" },
+        { "unterminated comment", head + "<!-- " + tail },
+        { "mismatched end tag", head + "<a></b>" + tail },
+        { "second root element", head + tail + "<NOWAVE_STATE stateFormat=\"1\"/>" },
+        { "text before the root", "x" + head + tail },
+        { "byte order mark", "\xEF\xBB\xBF" + head + tail },
+        { "unknown root element", "<SOMETHING/>" },
+        { "stateFormat missing", "<NOWAVE_STATE/>" },
+        { "stateFormat not a number", "<NOWAVE_STATE stateFormat=\"1.5\"/>" },
+        { "stateFormat 0 on the new root", "<NOWAVE_STATE stateFormat=\"0\"/>" },
+    };
+
+    NoWaveAudioProcessor processor;
+    setParameter(processor, ParamIDs::gain, -3.0f);
+    const auto before = stateOf(processor);
+    for (const auto& hostile : cases)
+    {
+        INFO(hostile.name);
+        const auto blob = envelope(hostile.xml);
+        const auto start = std::chrono::steady_clock::now();
+        const auto result = read(blob);
+        const double seconds = secondsSince(start);
+        CHECK_FALSE(result.ok);
+        CHECK(seconds < kMaxReadSeconds);
+        CHECK(result.warnings.joinIntoString("\n").contains("State rejected"));
+        load(processor, blob);
+        CHECK(difference(stateOf(processor), before) == "");
+    }
+
+    SECTION("nesting up to the limit is still read")
+    {
+        const auto result = read(envelope(head + nested(state::kStateMaxDepth - 1) + tail));
+        CHECK(result.ok);
+    }
+    SECTION("the largest room settings within the limits load and save quickly")
+    {
+        // 1024 room entries with 250 attributes each (setting a property is linear per entry).
+        std::string entries;
+        for (std::size_t room = 0; room < state::kStateMaxRoomSettings; ++room)
+        {
+            entries += "<Room roomKey=\"preset|r" + std::to_string(room) + "\"";
+            for (int attribute = 0; attribute < 250; ++attribute)
+                entries += " a" + std::to_string(attribute) + "=\"1\"";
+            entries += "/>";
+        }
+        const auto blob = envelope(head + "<RoomAudioSettings>" + entries + "</RoomAudioSettings><ROOM type=\"none\"/>" + tail);
+        REQUIRE(blob.getSize() < state::kStateMaxBytes);
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(read(blob).ok);
+        NoWaveAudioProcessor other;
+        load(other, blob);
+        const auto saved = stateOf(other);
+        const auto again = read(saved);
+        const double seconds = secondsSince(start);
+        INFO("read, load, save and read again: " << seconds << " s, saved " << saved.getSize() << " bytes");
+        REQUIRE(again.ok);
+        CHECK(again.content.parameters.getChildWithName("RoomAudioSettings").getNumChildren()
+              == static_cast<int>(state::kStateMaxRoomSettings));
+        CHECK(seconds < 2.0 * kMaxReadSeconds);
+    }
+    SECTION("a length field beyond the data and a NUL inside are handled like JUCE")
+    {
+        auto blob = envelope(head + tail);
+        static_cast<std::uint32_t*>(blob.getData())[1] = 0x7FFFFFFFu; // little-endian hosts (CI too)
+        CHECK(read(blob).ok);                                         // the text ends with the data
+        auto cut = envelope(head + std::string(1, '\0') + tail);
+        CHECK_FALSE(read(cut).ok); // the text ends at the NUL: unterminated
+    }
+}
+
+TEST_CASE("Values that are not finite numbers are dropped: the parameters stay finite", "[plugin][state]")
+{
+    using namespace nowave;
+    const std::string params = "<PARAM id=\"gain\" value=\"nan\"/>"
+                               "<PARAM id=\"gain\" value=\"-3\"/>"
+                               "<PARAM id=\"dry_wet\" value=\"inf\"/>"
+                               "<PARAM id=\"src_x\" value=\"1e999\"/>"
+                               "<PARAM id=\"src_y\" value=\"0x10\"/>"
+                               "<PARAM id=\"input_gain\" value=\" 2\"/>"
+                               "<PARAM value=\"1\"/>"
+                               "<PARAM id=\"output_type\" value=\"1e2\"/>"
+                               "<RoomAudioSettings><Room roomKey=\"preset|studio\" src_x=\"nan\" src_z=\"2.5\" "
+                               "base64:src_y=\"AAAA\"/></RoomAudioSettings>";
+    const auto blob = envelope("<NOWAVE_STATE stateFormat=\"1\" gpuDevice=\"cpu\">" + params
+                               + "<ROOM type=\"preset\" id=\"studio\"/></NOWAVE_STATE>");
+    const auto result = read(blob);
+    REQUIRE(result.ok);
+    INFO(result.warnings.joinIntoString("\n"));
+    CHECK(result.warnings.joinIntoString("\n").contains("parameter(s) without id or finite value"));
+
+    NoWaveAudioProcessor defaults;
+    NoWaveAudioProcessor processor;
+    load(processor, blob);
+    CHECK(parametersSane(processor));
+    CHECK(valueOf(processor, ParamIDs::gain) == Approx(-3.0f));
+    CHECK(valueOf(processor, ParamIDs::dryWet) == valueOf(defaults, ParamIDs::dryWet));
+    CHECK(valueOf(processor, ParamIDs::srcY) == valueOf(defaults, ParamIDs::srcY));
+    CHECK(valueOf(processor, ParamIDs::inputGain) == valueOf(defaults, ParamIDs::inputGain));
+    CHECK(valueOf(processor, ParamIDs::outputType) == 2.0f); // 100 clamped to the last choice
+    // The room entry: src_z taken over, the broken values not.
+    CHECK(valueOf(processor, ParamIDs::srcZ) == Approx(2.5f).margin(1e-4));
+    CHECK(valueOf(processor, ParamIDs::srcX) == valueOf(defaults, ParamIDs::srcX));
+    CHECK(xmlOf(stateOf(processor)).find("nan") == std::string::npos);
+}
+
+TEST_CASE("Unknown room types, over-long identifiers and odd rooms load without a room, never as a path",
+          "[plugin][state]")
+{
+    using namespace nowave;
+    auto stateWithRoom = [](const std::string& room)
+    { return envelope(otherStateXml({}, room)); };
+
+    NoWaveAudioProcessor processor;
+    SECTION("unknown type")
+    {
+        const auto blob = stateWithRoom("<ROOM type=\"cloud\" id=\"https://example.invalid/room\"/>");
+        const auto result = read(blob);
+        REQUIRE(result.ok);
+        CHECK(result.content.room.type == RoomRef::Type::None);
+        load(processor, blob);
+        CHECK(roomType(processor) == "none");
+        CHECK(roomId(processor).isEmpty());
+        CHECK(processor.getRoomMesh() == nullptr);
+        CHECK(valueOf(processor, ParamIDs::gain) == Approx(-20.0f));
+    }
+    SECTION("over-long identifier")
+    {
+        const auto blob = stateWithRoom("<ROOM type=\"file\" id=\"" + std::string(state::kStateMaxRoomIdentifierBytes + 1, 'a')
+                                        + ".obj\"/>");
+        const auto result = read(blob);
+        REQUIRE(result.ok);
+        CHECK(result.content.room.type == RoomRef::Type::None);
+        load(processor, blob);
+        CHECK(processor.getRoomMesh() == nullptr);
+    }
+    SECTION("a file that is not there, a scene without JSON, a broken scene")
+    {
+        for (const std::string& room : { std::string("<ROOM type=\"file\" id=\"no_such_dir/no_such_room.obj\"/>"),
+                                        std::string("<ROOM type=\"scene\" id=\"empty\"></ROOM>"),
+                                        std::string("<ROOM type=\"scene\" id=\"broken\"><![CDATA[{\"format\": 1]]></ROOM>") })
+        {
+            INFO(room);
+            const auto blob = stateWithRoom(room);
+            REQUIRE(read(blob).ok);
+            load(processor, blob);
+            CHECK(processor.getRoomMesh() == nullptr);
+            CHECK(valueOf(processor, ParamIDs::gain) == Approx(-20.0f));
+            // Saved again, nothing grows or breaks.
+            CHECK(read(stateOf(processor)).ok);
+        }
+    }
+}
+
+// Writes tests/plugin/data/state-0.9.2.bin the way NoWave 0.9.2 wrote its state: the APVTS tree
+// (after saveCurrentRoomAudioSettings) with juce::AudioProcessor::copyXmlToBinary, without the
+// parameters added after 0.9.2 (sc*, P3-08). Hidden; run on purpose with the test name only.
+TEST_CASE("Write the 0.9.2 state fixture", "[.p311-fixture]")
+{
+    using namespace nowave;
+    NoWaveAudioProcessor source;
+    source.setDevice(DeviceId::cpu());
+    setParameter(source, ParamIDs::gain, -6.5f);
+    setParameter(source, ParamIDs::dryWet, 35.0f);
+    setParameter(source, ParamIDs::srcX, 1.25f);
+    setParameter(source, ParamIDs::outputType, 1.0f);
+    source.setRoomMesh(RoomPresets::createMesh(RoomPresetId::LivingRoom), "preset", "living_room");
+    juce::MemoryBlock ignored;
+    source.getStateInformation(ignored); // stores the room settings in the tree, as 0.9.2 did
+
+    auto tree = source.getAPVTS().copyState();
+    auto isNew = [](const juce::String& id) { return id.startsWith("sc1_") || id.startsWith("sc2_") || id.startsWith("sc3_"); };
+    for (int i = tree.getNumChildren(); --i >= 0;)
+        if (tree.getChild(i).hasType("PARAM") && isNew(tree.getChild(i).getProperty("id").toString()))
+            tree.removeChild(i, nullptr);
+    auto settings = tree.getChildWithName("RoomAudioSettings");
+    REQUIRE(settings.isValid());
+    for (auto room : settings)
+        for (int p = room.getNumProperties(); --p >= 0;)
+            if (isNew(room.getPropertyName(p).toString()))
+                room.removeProperty(room.getPropertyName(p), nullptr);
+
+    juce::MemoryBlock fixture;
+    juce::AudioProcessor::copyXmlToBinary(*tree.createXml(), fixture);
+    const auto path = fixturePath();
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(static_cast<const char*>(fixture.getData()), static_cast<std::streamsize>(fixture.getSize()));
+    REQUIRE(out.good());
+}
