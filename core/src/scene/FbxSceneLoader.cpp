@@ -2,12 +2,16 @@
 
 #include "scene/ImportedMaterial.h"
 
+#include <nowave/scene/PathPolicy.h>
+
 #include <ufbx.h>
 
 #include <glm/geometric.hpp>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -21,24 +25,56 @@ glm::vec3 toGlm(const ufbx_vec3& value) noexcept
              static_cast<float>(value.y),
              static_cast<float>(value.z) };
 }
+
+struct FileCloser
+{
+    void operator()(std::FILE* file) const noexcept { std::fclose(file); }
+};
+
+/** Opens the file by its path as it is: _wfopen with the UTF-16 path under Windows (no ANSI code
+    page, no second UTF-8 decoder, lone surrogates included), fopen with the native bytes elsewhere. */
+std::unique_ptr<std::FILE, FileCloser> openForReading(const std::filesystem::path& filePath)
+{
+    std::FILE* file = nullptr;
+#if defined(_WIN32)
+    if (_wfopen_s(&file, filePath.c_str(), L"rb") != 0)
+        file = nullptr;
+#else
+    file = std::fopen(filePath.c_str(), "rb");
+#endif
+    return std::unique_ptr<std::FILE, FileCloser>(file);
+}
 } // namespace
 
 SceneLoadResult FbxSceneLoader::loadFromFile(const std::filesystem::path& filePath)
 {
     SceneLoadResult result;
-    if (!std::filesystem::exists(filePath))
+    std::error_code status;
+    if (!std::filesystem::exists(filePath, status))
     {
-        result.errorMessage = "File not found: " + filePath.string();
+        result.errorMessage = "File not found: " + utf8FromPath(filePath);
+        return result;
+    }
+
+    const auto file = openForReading(filePath);
+    if (!file)
+    {
+        result.errorMessage = "Cannot open FBX file: " + utf8FromPath(filePath);
         return result;
     }
 
     ufbx_load_opts options {};
     options.target_axes = ufbx_axes_right_handed_y_up;
     options.target_unit_meters = 1.0;
+    // Always FBX (no detection from the content, so a .fbx never runs the OBJ parser), and nothing
+    // referenced by the file is opened: load_external_files stays false (ufbx's default), so the
+    // file's own paths never reach the file system and need no PathPolicy check.
+    options.file_format = UFBX_FILE_FORMAT_FBX;
+    options.load_external_files = false;
 
     ufbx_error error {};
     std::unique_ptr<ufbx_scene, decltype(&ufbx_free_scene)> scene(
-        ufbx_load_file(filePath.string().c_str(), &options, &error),
+        ufbx_load_stdio(file.get(), &options, &error),
         &ufbx_free_scene);
     if (!scene)
     {
@@ -50,7 +86,7 @@ SceneLoadResult FbxSceneLoader::loadFromFile(const std::filesystem::path& filePa
     }
 
     auto mesh = std::make_shared<RoomMesh>();
-    mesh->name = filePath.stem().string();
+    mesh->name = utf8FromPath(filePath.stem());
     mesh->materials.push_back(AcousticMaterial { "Default" });
 
     std::unordered_map<const ufbx_material*, uint32_t> materialIds;

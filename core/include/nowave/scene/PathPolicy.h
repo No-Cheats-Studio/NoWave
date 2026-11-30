@@ -1,17 +1,16 @@
-// PathPolicy: which file paths from foreign data may be opened (F10, P3-11b).
+// PathPolicy: which file paths from foreign data may be opened (F10, P3-11b; moved into the core
+// in P3-11c so that the OBJ loader, the CLI and library users share it).
 //
-// A plugin state (DAW project, CLI --state, the standalone's saved state) is foreign: its
-// <ROOM type="file" id="..."> names a path that NoWave would open. Under Windows a UNC path makes
-// the system connect to an SMB server and offer the user's NTLM hash; device names, alternate
-// data streams and links lead elsewhere than the path suggests. Only local absolute paths to an
-// existing regular file pass:
+// Foreign data names paths that NoWave would open: a plugin state (<ROOM type="file" id="...">,
+// DAW project, CLI --state, the standalone's saved state) or an OBJ file (mtllib). Under Windows a
+// UNC path makes the system connect to an SMB server and offer the user's NTLM hash; device names,
+// alternate data streams and links lead elsewhere than the path suggests. Only local absolute
+// paths to an existing regular file pass:
 //   Windows: X:\... with a drive letter; no \\server, \\?\, \\.\, \??\ or // (any separator mix),
 //            no device names (CON, PRN, AUX, NUL, COM0-9, LPT0-9, superscript 1-3, CONIN$,
 //            CONOUT$; also with an extension or as a folder), no ':' after the drive (streams),
 //            no '.'/'..' or empty components, no trailing dot or space, no <>"|?* or control
-//            characters, and the name must survive the system code page unchanged (the OBJ/FBX
-//            loaders open narrow paths, so a best-fit "CON" from fullwidth letters cannot slip
-//            through). The drive must be local: SUBST/DefineDosDevice targets are followed, a
+//            characters. The drive must be local: SUBST/DefineDosDevice targets are followed, a
 //            redirector (SMB, WebDAV, RDP, ...) or GetDriveType DRIVE_REMOTE is "outside".
 //   POSIX:   /... absolute, no '//' and no '.'/'..' or empty components; every folder on the way
 //            must be on a local file system (macOS: MNT_LOCAL from the cached mount table; Linux:
@@ -25,16 +24,17 @@
 // a network: the drive is classified from its DOS device target before GetDriveType, the mount of a
 // POSIX folder before lstat.
 //
-// The direct file dialog of the user is not subject to this policy (only foreign data is).
+// Open the allowed path exactly as returned (PathCheck::path): the scene loaders open it as it is
+// (Windows: std::ifstream/_wfopen with the UTF-16 path), never through the ANSI code page.
 // Accepted residual risk: a local process could swap a component between check and open (TOCTOU);
 // such an attacker can write the user's files anyway.
 #pragma once
 
-#include <juce_core/juce_core.h>
-
 #include <filesystem>
+#include <string>
+#include <string_view>
 
-namespace nowave::state
+namespace nowave
 {
 /** Links (junctions, symlinks, SUBST drives) followed while checking one path. */
 inline constexpr int kMaxPathLinks = 32;
@@ -65,7 +65,6 @@ enum class PathProblem
     StreamOrColon,      ///< ':' after the drive (alternate data stream)
     ReservedName,       ///< CON, NUL, COM1, ... as a component, also with an extension
     TrailingDotOrSpace, ///< Windows drops them, so the name would mean another file
-    NarrowEncoding,     ///< (Windows) not representable unchanged in the system code page
     // File system (links are inspected, not followed)
     Missing,           ///< a component or the drive does not exist
     NetworkDrive,      ///< a mapped network drive, a SUBST of a UNC path or another redirector
@@ -84,19 +83,32 @@ const char* describe(PathProblem problem) noexcept;
 struct PathCheck
 {
     PathProblem problem { PathProblem::Inaccessible };
-    /** Only when allowed: exactly the checked path in the native encoding, to be opened as is. */
+    /** Only when allowed: exactly the checked path, to be opened as is. */
     std::filesystem::path path;
 
     bool allowed() const noexcept { return problem == PathProblem::None; }
 };
 
-/** The lexical rules only (pure, no file system access). None if the path passes them. */
-PathProblem lexicalPathProblem(const juce::String& path, PathStyle style);
+/**
+ * A native path from UTF-8 text (Windows: decoded to UTF-16; an invalid byte becomes U+FFFD, so
+ * the check and the open see the same path). Never throws except std::bad_alloc.
+ */
+std::filesystem::path pathFromUtf8(std::string_view utf8);
+
+/**
+ * UTF-8 text of a native path for names, messages and ufbx (Windows: a lone surrogate becomes
+ * U+FFFD; POSIX: the bytes as they are). Never goes through the ANSI code page and never throws
+ * except std::bad_alloc, unlike path::string() under MSVC.
+ */
+std::string utf8FromPath(const std::filesystem::path& path);
+
+/** The lexical rules only (pure, no file system access) on UTF-8 text. None if the path passes. */
+PathProblem lexicalPathProblem(std::string_view utf8, PathStyle style);
 
 /**
  * Lexical rules of this platform, then the file system rules (local drive or mount, links
  * inspected and their targets checked, regular file). Never throws, never follows a link before
  * its target is checked and never opens anything on a network. Thread-safe.
  */
-PathCheck checkForeignFilePath(const juce::String& path) noexcept;
-} // namespace nowave::state
+PathCheck checkForeignFilePath(const std::filesystem::path& path) noexcept;
+} // namespace nowave

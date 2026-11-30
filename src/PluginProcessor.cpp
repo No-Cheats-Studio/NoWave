@@ -1,11 +1,11 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
-#include "state/PathPolicy.h"
 #include "state/StateFormat.h"
 
 #include <nowave/generator/GeneratorLimits.h>
 #include <nowave/generator/SceneBuilder.h>
 #include <nowave/generator/SceneJson.h>
+#include <nowave/scene/PathPolicy.h>
 #include <nowave/scene/RoomPresets.h>
 #include <nowave/scene/SceneFileLoader.h>
 #include <nowave/types.h>
@@ -675,13 +675,22 @@ void NoWaveAudioProcessor::restoreRoomFromState()
         {
             // F10/P3-11b: the path comes from a foreign state, so only a local absolute path to a
             // regular file is opened (no UNC, device names, streams, links leading outside). A
-            // rejected path leaves no room; the log names the reason, never the path.
-            const auto checked = nowave::state::checkForeignFilePath(identifier);
+            // rejected path leaves no room; the log names the reason, never the path. The loader
+            // checks the OBJ's mtllib names the same way (P3-11c) and reports them as warnings.
+            const auto checked = nowave::checkForeignFilePath(nowave::pathFromUtf8(identifier.toStdString()));
             if (!checked.allowed())
+            {
                 juce::Logger::writeToLog(juce::String("NoWave: The room file of the state is not loaded: ")
-                                         + nowave::state::describe(checked.problem) + ".");
-            else if (const auto result = nowave::SceneFileLoader::loadFromFile(checked.path); result.success)
-                restored = result.mesh;
+                                         + nowave::describe(checked.problem) + ".");
+            }
+            else
+            {
+                const auto result = nowave::SceneFileLoader::loadFromFile(checked.path);
+                for (const auto& warning : result.warnings)
+                    juce::Logger::writeToLog("NoWave: " + juce::String::fromUTF8(warning.c_str()));
+                if (result.success)
+                    restored = result.mesh;
+            }
         }
         else if (type == RoomType::Scene)
         {

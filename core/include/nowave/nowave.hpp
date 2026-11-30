@@ -14,6 +14,7 @@
 #include <nowave/material/MaterialLibrary.h>
 #include <nowave/material/PbrEstimator.h>
 
+#include <nowave/scene/PathPolicy.h>
 #include <nowave/scene/RoomMesh.h>
 #include <nowave/scene/SceneFileLoader.h>
 

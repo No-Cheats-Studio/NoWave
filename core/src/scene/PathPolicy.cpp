@@ -1,4 +1,4 @@
-#include "state/PathPolicy.h"
+#include <nowave/scene/PathPolicy.h>
 
 #include <cstdint>
 #include <cstring>
@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -18,7 +19,6 @@
     #endif
     #include <windows.h>
     #include <winioctl.h>
-    #include <locale.h>
 #else
     #include <cerrno>
     #include <fstream>
@@ -31,7 +31,7 @@
     #endif
 #endif
 
-namespace nowave::state
+namespace nowave
 {
 namespace
 {
@@ -157,13 +157,73 @@ PathProblem lexicalProblem(const Text& s, PathStyle style)
     }
 }
 
-std::u32string codePoints(const juce::String& text)
+/** UTF-8 to code points; an invalid or truncated sequence gives U+FFFD per byte, never eats ASCII. */
+std::u32string decodeUtf8(std::string_view text)
 {
     std::u32string out;
-    for (auto p = text.getCharPointer(); !p.isEmpty();)
-        out.push_back(static_cast<char32_t>(p.getAndAdvance()));
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();)
+    {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        if (lead < 0x80)
+        {
+            out.push_back(lead);
+            ++i;
+            continue;
+        }
+        std::size_t length = 0;
+        char32_t value = 0;
+        if (lead >= 0xC2 && lead <= 0xDF)
+        {
+            length = 2;
+            value = lead & 0x1Fu;
+        }
+        else if (lead >= 0xE0 && lead <= 0xEF)
+        {
+            length = 3;
+            value = lead & 0x0Fu;
+        }
+        else if (lead >= 0xF0 && lead <= 0xF4)
+        {
+            length = 4;
+            value = lead & 0x07u;
+        }
+        bool valid = length != 0 && i + length <= text.size();
+        for (std::size_t k = 1; valid && k < length; ++k)
+        {
+            const auto next = static_cast<unsigned char>(text[i + k]);
+            valid = (next & 0xC0u) == 0x80u;
+            value = (value << 6) | (next & 0x3Fu);
+        }
+        if (valid && ((length == 3 && value < 0x800) || (length == 4 && (value < 0x10000 || value > 0x10FFFF))
+                      || (value >= 0xD800 && value <= 0xDFFF)))
+            valid = false;
+        out.push_back(valid ? value : static_cast<char32_t>(0xFFFD));
+        i += valid ? length : 1;
+    }
     return out;
 }
+
+#if defined(_WIN32)
+/** UTF-16 to code points; a lone surrogate stays as it is (the rules only look at ASCII). */
+std::u32string decodeUtf16(std::wstring_view text)
+{
+    std::u32string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i)
+    {
+        const char32_t unit = text[i];
+        if (unit >= 0xD800 && unit <= 0xDBFF && i + 1 < text.size() && text[i + 1] >= 0xDC00 && text[i + 1] <= 0xDFFF)
+        {
+            out.push_back(0x10000 + ((unit - 0xD800) << 10) + (static_cast<char32_t>(text[i + 1]) - 0xDC00));
+            ++i;
+        }
+        else
+            out.push_back(unit);
+    }
+    return out;
+}
+#endif
 
 #if defined(_WIN32)
 class Handle
@@ -200,42 +260,6 @@ std::wstring withoutTrailingSeparators(std::wstring path)
     while (!path.empty() && (path.back() == L'\\' || path.back() == L'/'))
         path.pop_back();
     return path;
-}
-
-/**
- * The OBJ and FBX loaders open narrow paths, which the C runtime and the standard library convert
- * with the same code page (UTF-8 if the C locale is UTF-8, otherwise the ANSI or OEM code page of
- * the file APIs). The checked wide path must come back unchanged, without best-fit replacements.
- */
-bool survivesNarrowConversion(const std::wstring& wide)
-{
-    UINT page = AreFileApisANSI() ? GetACP() : GetOEMCP();
-    #if defined(_MSC_VER)
-    if (___lc_codepage_func() == CP_UTF8)
-        page = CP_UTF8;
-    #endif
-    const bool utf8 = page == CP_UTF8;
-    const DWORD flags = utf8 ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS;
-    const int wideLength = static_cast<int>(wide.size());
-    BOOL usedDefault = FALSE;
-    const int narrowLength = WideCharToMultiByte(page, flags, wide.data(), wideLength, nullptr, 0, nullptr,
-                                                 utf8 ? nullptr : &usedDefault);
-    if (narrowLength <= 0 || usedDefault)
-        return false;
-    std::string narrow(static_cast<std::size_t>(narrowLength), '\0');
-    if (WideCharToMultiByte(page, flags, wide.data(), wideLength, narrow.data(), narrowLength, nullptr,
-                            utf8 ? nullptr : &usedDefault)
-            != narrowLength
-        || usedDefault)
-        return false;
-    const int backLength = MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, narrow.data(), narrowLength, nullptr, 0);
-    if (backLength <= 0)
-        return false;
-    std::wstring back(static_cast<std::size_t>(backLength), L'\0');
-    if (MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, narrow.data(), narrowLength, back.data(), backLength)
-        != backLength)
-        return false;
-    return back == wide;
 }
 
 bool isLocalDriveType(UINT type) noexcept
@@ -370,7 +394,7 @@ PathProblem followLink(const std::wstring& target, int& links)
 {
     if (++links > kMaxPathLinks)
         return PathProblem::TooManyLinks;
-    if (lexicalProblem(codePoints(juce::String(target.c_str())), PathStyle::Windows) != PathProblem::None)
+    if (lexicalProblem(decodeUtf16(target), PathStyle::Windows) != PathProblem::None)
         return PathProblem::LinkOutside;
     return checkWindowsPath(target, links);
 }
@@ -604,7 +628,6 @@ const char* describe(PathProblem problem) noexcept
         case PathProblem::StreamOrColon: return "the path names an alternate data stream";
         case PathProblem::ReservedName: return "the path contains a reserved device name";
         case PathProblem::TrailingDotOrSpace: return "a component of the path ends with a dot or a space";
-        case PathProblem::NarrowEncoding: return "the path cannot be represented in the system code page";
         case PathProblem::Missing: return "the file or a folder of its path does not exist";
         case PathProblem::NetworkDrive: return "the path is on a network drive";
         case PathProblem::LinkOutside: return "the path contains a link that leads outside local paths";
@@ -617,44 +640,98 @@ const char* describe(PathProblem problem) noexcept
     return "the path is not allowed";
 }
 
-PathProblem lexicalPathProblem(const juce::String& path, PathStyle style)
+std::filesystem::path pathFromUtf8(std::string_view utf8)
 {
-    if (style == PathStyle::Windows)
-        return lexicalProblem(codePoints(path), style);
-    return lexicalProblem(path.toStdString(), style);
+#if defined(_WIN32)
+    std::wstring wide;
+    wide.reserve(utf8.size());
+    for (char32_t c : decodeUtf8(utf8))
+    {
+        if (c < 0x10000)
+            wide.push_back(static_cast<wchar_t>(c));
+        else
+        {
+            c -= 0x10000;
+            wide.push_back(static_cast<wchar_t>(0xD800 + (c >> 10)));
+            wide.push_back(static_cast<wchar_t>(0xDC00 + (c & 0x3FF)));
+        }
+    }
+    return std::filesystem::path(std::move(wide));
+#else
+    return std::filesystem::path(std::string(utf8));
+#endif
 }
 
-PathCheck checkForeignFilePath(const juce::String& path) noexcept
+std::string utf8FromPath(const std::filesystem::path& path)
+{
+#if defined(_WIN32)
+    std::string out;
+    out.reserve(path.native().size());
+    for (char32_t c : decodeUtf16(path.native()))
+    {
+        if (c >= 0xD800 && c <= 0xDFFF)
+            c = 0xFFFD; // a lone surrogate has no UTF-8 form
+        if (c < 0x80)
+            out.push_back(static_cast<char>(c));
+        else if (c < 0x800)
+        {
+            out.push_back(static_cast<char>(0xC0 | (c >> 6)));
+            out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
+        }
+        else if (c < 0x10000)
+        {
+            out.push_back(static_cast<char>(0xE0 | (c >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
+        }
+        else
+        {
+            out.push_back(static_cast<char>(0xF0 | (c >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((c >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (c & 0x3F)));
+        }
+    }
+    return out;
+#else
+    return path.native();
+#endif
+}
+
+PathProblem lexicalPathProblem(std::string_view utf8, PathStyle style)
+{
+    if (style == PathStyle::Windows)
+        return lexicalProblem(decodeUtf8(utf8), style);
+    return lexicalProblem(std::string(utf8), style);
+}
+
+PathCheck checkForeignFilePath(const std::filesystem::path& path) noexcept
 {
     PathCheck result;
     try
     {
-        result.problem = lexicalPathProblem(path, nativePathStyle());
-        if (result.problem != PathProblem::None)
-            return result;
         int links = 0;
 #if defined(_WIN32)
-        const std::wstring wide(path.toWideCharPointer());
-        if (!survivesNarrowConversion(wide))
-        {
-            result.problem = PathProblem::NarrowEncoding;
+        const std::wstring& wide = path.native();
+        result.problem = lexicalProblem(decodeUtf16(wide), PathStyle::Windows);
+        if (result.problem != PathProblem::None)
             return result;
-        }
         result.problem = checkWindowsPath(wide, links);
-        if (result.allowed())
-            result.path = std::filesystem::path(wide);
 #else
+        const std::string& bytes = path.native();
+        result.problem = lexicalProblem(bytes, PathStyle::Posix);
+        if (result.problem != PathProblem::None)
+            return result;
         const auto mounts = readMounts();
         if (!mounts)
         {
             result.problem = PathProblem::Inaccessible;
             return result;
         }
-        const std::string utf8 = path.toStdString();
-        result.problem = checkPosixPath(utf8, *mounts, links);
-        if (result.allowed())
-            result.path = std::filesystem::path(utf8);
+        result.problem = checkPosixPath(bytes, *mounts, links);
 #endif
+        if (result.allowed())
+            result.path = path;
     }
     catch (...)
     {
@@ -663,4 +740,4 @@ PathCheck checkForeignFilePath(const juce::String& path) noexcept
     }
     return result;
 }
-} // namespace nowave::state
+} // namespace nowave

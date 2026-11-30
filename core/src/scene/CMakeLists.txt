@@ -1,11 +1,13 @@
 # nowave_scene: room meshes and OBJ/FBX loading. Materials live in nowave_material, the room
 # presets in nowave_generator (phase 2). Imported material names are matched against the built-in
-# material library (ImportedMaterial.h).
+# material library (ImportedMaterial.h). PathPolicy decides which paths from foreign data may be
+# opened (plugin states, OBJ mtllib); the loaders open a path as it is (Windows: wide APIs).
 
 set(NOWAVE_SCENE_PUBLIC_DIR "${NoWave_SOURCE_DIR}/core/include/nowave/scene")
 
 add_library(nowave_scene STATIC
     "${NOWAVE_SCENE_PUBLIC_DIR}/AcousticMaterial.h"
+    "${NOWAVE_SCENE_PUBLIC_DIR}/PathPolicy.h"
     "${NOWAVE_SCENE_PUBLIC_DIR}/RoomMesh.h"
     "${NOWAVE_SCENE_PUBLIC_DIR}/SceneFileLoader.h"
     FbxSceneLoader.cpp
@@ -13,6 +15,7 @@ add_library(nowave_scene STATIC
     ImportedMaterial.h
     ObjSceneLoader.cpp
     ObjSceneLoader.h
+    PathPolicy.cpp
     RoomMesh.cpp
     SceneFileLoader.cpp
 )
