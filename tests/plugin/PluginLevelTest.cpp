@@ -8,12 +8,15 @@
 // against 0 dB for SpeakerBox and PA (spread +-2.2 dB), mono into Ears or PA -2.2 to -3.4 dB
 // (spread +-2.0 dB). (The plan expected +6 dB for SpeakerBox; the P05 normalisation had already
 // removed that part.) The mixed buses (mono in / stereo out, stereo in / mono out) did not exist.
+// Sidechains (P3-08, P3-Q2): with 0 to 3 sidechains every source stays at the reference level and
+// the main input keeps its level, because the engine normalises per source group.
 
 #include "PluginTestSupport.h"
 
 #include <catch2/catch_message.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <vector>
 
@@ -93,6 +96,41 @@ void setUpCombination(NoWaveAudioProcessor& processor, const Combination& combin
     prepare(processor);
     INFO(combination.name);
     REQUIRE(waitForResult(processor) == SimulationStatus::Ready);
+}
+
+// Wet level of input bus `bus` (0 = main, 1..3 = sidechains) in dB relative to its input power per
+// channel, with the processor's current layout: unit-power noise into that bus only (uncorrelated
+// on a stereo bus), the other inputs silent. -inf for a silent output.
+double measureBusLevel(NoWaveAudioProcessor& processor, int bus, std::uint32_t seed)
+{
+    const int settle = static_cast<int>((processor.getTailLengthSeconds() + 1.0) * kSampleRate);
+    const int window = static_cast<int>(2.0 * kSampleRate);
+    int first = 0;
+    for (int b = 0; b < bus; ++b)
+        first += processor.getChannelCountOfBus(true, b);
+    const int channels = processor.getChannelCountOfBus(true, bus);
+    const int outputs = processor.getTotalNumOutputChannels();
+    REQUIRE(channels >= 1);
+    juce::AudioBuffer<float> buffer(std::max(processor.getTotalNumInputChannels(), outputs), kBlockSize);
+    juce::MidiBuffer midi;
+    Noise noise[2] { Noise(seed), Noise(seed + 7919u) };
+    double power = 0.0;
+    long long measured = 0;
+    for (int done = 0; done < settle + window; done += kBlockSize)
+    {
+        buffer.clear();
+        for (int ch = 0; ch < channels; ++ch)
+            for (int i = 0; i < kBlockSize; ++i)
+                buffer.setSample(first + ch, i, noise[ch].next());
+        processor.processBlock(buffer, midi);
+        if (done < settle)
+            continue;
+        for (int ch = 0; ch < outputs; ++ch)
+            for (int i = 0; i < kBlockSize; ++i)
+                power += static_cast<double>(buffer.getSample(ch, i)) * buffer.getSample(ch, i);
+        measured += static_cast<long long>(kBlockSize) * outputs;
+    }
+    return 10.0 * std::log10(power / static_cast<double>(measured));
 }
 
 double meanOf(const std::vector<double>& values)
@@ -199,4 +237,77 @@ TEST_CASE("Plugin level with mixed buses: stereo in / mono out and mono in / ste
         CHECK(std::abs(stereoToMono) <= 1.0);
         CHECK(std::abs(monoToStereo) <= 1.0);
     }
+}
+
+// P3-Q2 through the plugin: sidechain 1 mono Vocal, 2 stereo Speaker Box, 3 stereo Vocal, main
+// input and output stereo. Each source alone stays at the reference level (its input level,
+// +-1 dB as above); the main input keeps its level with 1, 2 and 3 sidechains (+-0.2 dB); sc{n}_gain
+// scales its source, -60 dB and sc{n}_enabled off silence it.
+TEST_CASE("Plugin level with 0 to 3 sidechains: each source +-1 dB, the main input unchanged +-0.2 dB",
+          "[plugin][level]")
+{
+    constexpr std::array<int, 3> kWidths { 1, 2, 2 };
+    constexpr std::array<SidechainType, 3> kTypes { SidechainType::Vocal, SidechainType::SpeakerBox,
+                                                    SidechainType::Vocal };
+    const auto setUp = [&](NoWaveAudioProcessor& processor, int active)
+    {
+        setUpStudio(processor);
+        setParameter(processor, ParamIDs::dryWet, 100.0f); // wet only
+        std::array<int, 3> widths { 0, 0, 0 };
+        for (std::size_t n = 0; n < static_cast<std::size_t>(active); ++n)
+        {
+            widths[n] = kWidths[n];
+            setParameter(processor, ParamIDs::sidechains[n].enabled, 1.0f);
+            setParameter(processor, ParamIDs::sidechains[n].type, static_cast<float>(kTypes[n]));
+        }
+        REQUIRE(setLayout(processor, 2, 2, widths));
+        prepare(processor);
+        REQUIRE(waitForResult(processor) == SimulationStatus::Ready);
+    };
+
+    std::array<double, 4> mainLevel {};
+    for (int active = 0; active <= 3; ++active)
+    {
+        INFO(active << " sidechains");
+        NoWaveAudioProcessor processor;
+        setUp(processor, active);
+        // The IR has the paths of the main input and of every active sidechain.
+        const auto layout = processor.getAudioBridge().routingOf(*processor.getEngine().impulseResponses());
+        CHECK((layout.slotMask & 0x1u) != 0u);
+        for (int n = 1; n <= 3; ++n)
+            CHECK(((layout.slotMask >> (kSlotsPerGroup * n)) & 0x1u) == (n <= active ? 1u : 0u));
+
+        mainLevel[static_cast<std::size_t>(active)] = measureBusLevel(processor, 0, 606u);
+        std::printf("%d sidechains: main %+6.2f dB\n", active, mainLevel[static_cast<std::size_t>(active)]);
+        if (active == 3)
+        {
+            std::array<double, 3> level {};
+            for (int n = 1; n <= 3; ++n)
+            {
+                level[static_cast<std::size_t>(n - 1)] = measureBusLevel(processor, n, 700u + static_cast<std::uint32_t>(n));
+                std::printf("sidechain %d alone: %+6.2f dB\n", n, level[static_cast<std::size_t>(n - 1)]);
+                INFO("sidechain " << n << " wet vs dry " << level[static_cast<std::size_t>(n - 1)] << " dB");
+                CHECK(std::abs(level[static_cast<std::size_t>(n - 1)]) <= 1.0);
+            }
+
+            // sc2_gain -6 dB: the same noise 6 dB quieter (the gain ramps within the settle time).
+            const auto& sc2 = ParamIDs::sidechains[1];
+            setParameter(processor, sc2.gain, -6.0f);
+            const double quieter = measureBusLevel(processor, 2, 702u);
+            INFO("sidechain 2 at -6 dB: " << quieter << " dB");
+            CHECK(std::abs(quieter - (level[1] - 6.0)) <= 0.05);
+            setParameter(processor, sc2.gain, kSidechainGainMinDb);
+            CHECK(measureBusLevel(processor, 2, 702u) < -100.0); // -60 dB mutes
+            // Switched off while its bus keeps its channels: silent.
+            setParameter(processor, ParamIDs::sidechains[2].enabled, 0.0f);
+            CHECK(measureBusLevel(processor, 3, 703u) < -100.0);
+        }
+        processor.releaseResources();
+    }
+    for (std::size_t active = 1; active < mainLevel.size(); ++active)
+    {
+        INFO(active << " sidechains: main " << mainLevel[active] << " dB, without " << mainLevel[0] << " dB");
+        CHECK(std::abs(mainLevel[active] - mainLevel[0]) <= 0.2);
+    }
+    CHECK(std::abs(mainLevel[0]) <= 1.0);
 }

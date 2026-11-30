@@ -3,10 +3,13 @@
 // global operator new/delete: JUCE (HeapBlock, AudioBuffer::setSize) and PFFFT allocate with
 // malloc directly.
 //
-// Windows only: the import table of the test program is patched once, so every call from code
-// linked into the program (plugin, JUCE, core, PFFFT) goes through a counting wrapper. Calls from
-// other DLLs are not counted. On other platforms mallocCountingAvailable() is false and the
-// counters stay 0.
+// Windows: the import table of the test program is patched once, so every call from code linked
+// into the program (plugin, JUCE, core, PFFFT) goes through a counting wrapper. Calls from other
+// DLLs are not counted.
+// glibc (Linux, P3-08): the program defines malloc, calloc, realloc, free, memalign, aligned_alloc
+// and posix_memalign itself (interposition) and forwards to glibc's __libc_* functions; every call
+// in the process is counted (valloc/pvalloc are not).
+// macOS: mallocCountingAvailable() is false and the counters stay 0.
 #pragma once
 
 #include <cstddef>
@@ -26,9 +29,9 @@ public:
     ScopedMallocCounter(const ScopedMallocCounter&) = delete;
     ScopedMallocCounter& operator=(const ScopedMallocCounter&) = delete;
 
-    /** malloc, calloc, realloc, _aligned_malloc and _aligned_realloc calls since construction. */
+    /** malloc, calloc, realloc and the aligned variants since construction. */
     std::size_t allocations() const noexcept;
-    /** free and _aligned_free calls with a non-null pointer since construction. */
+    /** free (and _aligned_free) calls with a non-null pointer since construction. */
     std::size_t deallocations() const noexcept;
 };
 } // namespace nowave::test

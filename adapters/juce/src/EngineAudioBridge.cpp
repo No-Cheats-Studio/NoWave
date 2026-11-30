@@ -310,11 +310,21 @@ EngineAudioBridge::EngineAudioBridge(EngineConfig config)
     engine_ = std::make_unique<Engine>(std::move(config));
     // Simulation thread: the serial of the IR passed in is publishedIrSerial() (P3-05); once
     // audibleIrSerial() reports it, this pair is already stored (the release follows the callback).
-    engine_->setCallbacks({}, [this](std::shared_ptr<const ImpulseResponseSet> irs)
-                          {
-                              if (irs != nullptr)
-                                  layouts.push(engine_->publishedIrSerial(), routingOf(*irs));
-                          });
+    // The status callback ends every pass that was not skipped or cancelled (passCount()).
+    engine_->setCallbacks(
+        [this](const EngineStatus&)
+        {
+            {
+                const std::lock_guard<std::mutex> lock(passMutex);
+                passes.fetch_add(1, std::memory_order_acq_rel);
+            }
+            passEnded.notify_all();
+        },
+        [this](std::shared_ptr<const ImpulseResponseSet> irs)
+        {
+            if (irs != nullptr)
+                layouts.push(engine_->publishedIrSerial(), routingOf(*irs));
+        });
 }
 
 EngineAudioBridge::~EngineAudioBridge()
@@ -373,6 +383,26 @@ bool EngineAudioBridge::prepare(double sampleRate, int maxBlockSize, BusChannels
 void EngineAudioBridge::release()
 {
     engine_->stop();
+}
+
+bool EngineAudioBridge::waitForPass(std::uint64_t after, std::chrono::milliseconds timeout,
+                                    const std::atomic<bool>* cancel) const
+{
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::max(timeout, std::chrono::milliseconds { 0 });
+    std::unique_lock<std::mutex> lock(passMutex);
+    while (passes.load(std::memory_order_acquire) <= after)
+    {
+        if (cancel != nullptr && cancel->load(std::memory_order_acquire))
+            return false;
+        const auto now = Clock::now();
+        if (now >= deadline)
+            return false;
+        const auto until = cancel != nullptr ? std::min(deadline, now + std::chrono::milliseconds { kCancelPollMs })
+                                             : deadline;
+        passEnded.wait_until(lock, until);
+    }
+    return true;
 }
 
 bool EngineAudioBridge::setSourceGain(int group, float value) noexcept

@@ -8,6 +8,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -27,13 +28,43 @@ inline void setParameter(NoWaveAudioProcessor& processor, const char* id, float 
     parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
 }
 
-/** Main input and output bus with 1 (mono) or 2 (stereo) channels; false if rejected. */
-inline bool setLayout(NoWaveAudioProcessor& processor, int inputs, int outputs)
+/** Channel set of a bus with 0 (disabled), 1 (mono), 2 (stereo) or more (discrete) channels. */
+inline juce::AudioChannelSet channelSet(int channels)
+{
+    if (channels <= 0)
+        return juce::AudioChannelSet::disabled();
+    if (channels == 1)
+        return juce::AudioChannelSet::mono();
+    if (channels == 2)
+        return juce::AudioChannelSet::stereo();
+    return juce::AudioChannelSet::discreteChannels(channels);
+}
+
+/**
+ * Bus layout as the host negotiates it: the main input, the processor's other input buses (the
+ * sidechains, P3-08) with sidechains[n - 1] channels (0 = disabled), and the output.
+ */
+inline juce::AudioProcessor::BusesLayout makeLayout(const juce::AudioProcessor& processor, int inputs, int outputs,
+                                                    std::array<int, 3> sidechains = { 0, 0, 0 })
 {
     juce::AudioProcessor::BusesLayout layout;
-    layout.inputBuses.add(inputs == 1 ? juce::AudioChannelSet::mono() : juce::AudioChannelSet::stereo());
-    layout.outputBuses.add(outputs == 1 ? juce::AudioChannelSet::mono() : juce::AudioChannelSet::stereo());
-    return processor.setBusesLayout(layout);
+    layout.inputBuses.add(channelSet(inputs));
+    for (int bus = 1; bus < processor.getBusCount(true); ++bus)
+        layout.inputBuses.add(channelSet(bus <= 3 ? sidechains[static_cast<std::size_t>(bus - 1)] : 0));
+    layout.outputBuses.add(channelSet(outputs));
+    return layout;
+}
+
+/** Main input and output with 1 (mono) or 2 (stereo) channels, sidechains off; false if rejected. */
+inline bool setLayout(NoWaveAudioProcessor& processor, int inputs, int outputs)
+{
+    return processor.setBusesLayout(makeLayout(processor, inputs, outputs));
+}
+
+/** setLayout() with sidechain n on sidechains[n - 1] channels (0 = off). */
+inline bool setLayout(NoWaveAudioProcessor& processor, int inputs, int outputs, std::array<int, 3> sidechains)
+{
+    return processor.setBusesLayout(makeLayout(processor, inputs, outputs, sidechains));
 }
 
 /** A processor on the CPU with the studio preset (and optional types), not yet prepared. */

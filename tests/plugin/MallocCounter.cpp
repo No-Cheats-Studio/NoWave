@@ -3,6 +3,8 @@
 
 #include "MallocCounter.h"
 
+#include <cstdlib> // defines __GLIBC__ on glibc
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -17,9 +19,15 @@
 
 namespace
 {
-thread_local bool tlsCounting = false;
-thread_local std::size_t tlsAllocations = 0;
-thread_local std::size_t tlsDeallocations = 0;
+#if defined(__GLIBC__) && !defined(_WIN32)
+// Initial-exec TLS: an access never calls __tls_get_addr, which may allocate (and would recurse).
+#define NOWAVE_COUNTER_TLS __attribute__((tls_model("initial-exec")))
+#else
+#define NOWAVE_COUNTER_TLS
+#endif
+thread_local bool tlsCounting NOWAVE_COUNTER_TLS = false;
+thread_local std::size_t tlsAllocations NOWAVE_COUNTER_TLS = 0;
+thread_local std::size_t tlsDeallocations NOWAVE_COUNTER_TLS = 0;
 
 #if defined(_WIN32)
 using MallocFn = void*(__cdecl*)(std::size_t);
@@ -156,8 +164,82 @@ int patchImportTable() noexcept
     }
     return patched;
 }
+#elif defined(__GLIBC__)
+void countAllocation() noexcept
+{
+    if (tlsCounting)
+        ++tlsAllocations;
+}
+
+void countDeallocation(const void* p) noexcept
+{
+    if (tlsCounting && p != nullptr)
+        ++tlsDeallocations;
+}
 #endif
 } // namespace
+
+#if !defined(_WIN32) && defined(__GLIBC__)
+// glibc (R2-6d): the test program defines the heap functions itself, so the dynamic linker binds
+// every call in the process (plugin, JUCE, core, PFFFT, libstdc++'s operator new) to these
+// wrappers; they count and forward to glibc's own implementations (__libc_*).
+extern "C"
+{
+void* __libc_malloc(std::size_t size);
+void* __libc_calloc(std::size_t count, std::size_t size);
+void* __libc_realloc(void* p, std::size_t size);
+void __libc_free(void* p);
+void* __libc_memalign(std::size_t alignment, std::size_t size);
+
+void* malloc(std::size_t size) __THROW
+{
+    countAllocation();
+    return __libc_malloc(size);
+}
+
+void* calloc(std::size_t count, std::size_t size) __THROW
+{
+    countAllocation();
+    return __libc_calloc(count, size);
+}
+
+void* realloc(void* p, std::size_t size) __THROW
+{
+    countAllocation();
+    return __libc_realloc(p, size);
+}
+
+void free(void* p) __THROW
+{
+    countDeallocation(p);
+    __libc_free(p);
+}
+
+void* memalign(std::size_t alignment, std::size_t size) __THROW
+{
+    countAllocation();
+    return __libc_memalign(alignment, size);
+}
+
+void* aligned_alloc(std::size_t alignment, std::size_t size) __THROW
+{
+    countAllocation();
+    return __libc_memalign(alignment, size);
+}
+
+int posix_memalign(void** out, std::size_t alignment, std::size_t size) __THROW
+{
+    countAllocation();
+    if (alignment < sizeof(void*) || (alignment & (alignment - 1)) != 0)
+        return 22; // EINVAL
+    void* p = __libc_memalign(alignment, size);
+    if (p == nullptr && size != 0)
+        return 12; // ENOMEM
+    *out = p;
+    return 0;
+}
+}
+#endif
 
 namespace nowave::test
 {
@@ -166,8 +248,10 @@ bool mallocCountingAvailable() noexcept
 #if defined(_WIN32)
     static const int patched = patchImportTable();
     return patched > 0 && realMalloc != nullptr && realFree != nullptr;
+#elif defined(__GLIBC__)
+    return true; // the wrappers above replace the heap functions from the start
 #else
-    return false;
+    return false; // macOS: no counter (the zone allocator cannot be interposed this simply)
 #endif
 }
 

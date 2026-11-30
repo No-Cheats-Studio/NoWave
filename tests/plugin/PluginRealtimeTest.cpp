@@ -6,6 +6,9 @@
 // while the audio runs (a moved source and a changed output type re-trace the room).
 // Before P11 ReverbEngine::processBlock resized its wet buffer (ReverbEngine.cpp:111), the JUCE
 // convolution took new IRs on the audio thread and the JUCE EQ allocated new coefficients.
+// P3-08: the same with the 4 input buses (main input and 3 sidechains with 0 to 2 channels),
+// sidechain gains and sidechains switched on and off while the audio runs. The C heap is counted on
+// Windows (import table) and under glibc (malloc interposition); macOS has no C heap counter.
 
 #include "MallocCounter.h"
 #include "PluginTestSupport.h"
@@ -105,8 +108,10 @@ bool handoverWhileRunning(NoWaveAudioProcessor& processor, juce::AudioBuffer<flo
 TEST_CASE("processBlock is allocation-free: 4 bus layouts, blocks of 1, 64, 512 and 4096 samples",
           "[plugin]")
 {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__GLIBC__)
     REQUIRE(test::mallocCountingAvailable()); // otherwise the C heap would not be checked
+#else
+    WARN("macOS: the C heap (malloc) is not counted, only operator new/delete");
 #endif
     constexpr std::array<std::array<int, 2>, 4> kLayouts { { { 2, 2 }, { 1, 1 }, { 1, 2 }, { 2, 1 } } };
     constexpr std::array<int, 4> kBlocks { 1, 64, 512, 4096 };
@@ -151,9 +156,74 @@ TEST_CASE("processBlock is allocation-free: 4 bus layouts, blocks of 1, 64, 512 
     }
 }
 
+TEST_CASE("processBlock is allocation-free with 4 input buses: sidechains, their gains and switching them",
+          "[plugin][realtime]")
+{
+#if defined(_WIN32) || defined(__GLIBC__)
+    REQUIRE(test::mallocCountingAvailable());
+#else
+    WARN("macOS: the C heap (malloc) is not counted, only operator new/delete");
+#endif
+    struct Layout
+    {
+        int main;
+        std::array<int, 3> sidechains;
+        int outputs;
+    };
+    constexpr std::array<Layout, 2> kLayouts { { { 2, { 1, 2, 2 }, 2 }, { 1, { 2, 0, 1 }, 1 } } };
+    constexpr std::array<int, 4> kBlocks { 1, 64, 512, 4096 };
+    for (const Layout& layout : kLayouts)
+    {
+        INFO("main " << layout.main << ", sidechains " << layout.sidechains[0] << "/" << layout.sidechains[1] << "/"
+                     << layout.sidechains[2] << ", out " << layout.outputs);
+        NoWaveAudioProcessor processor;
+        setUpStudio(processor);
+        for (std::size_t n = 0; n < 3; ++n)
+            setParameter(processor, ParamIDs::sidechains[n].enabled, layout.sidechains[n] > 0 ? 1.0f : 0.0f);
+        REQUIRE(setLayout(processor, layout.main, layout.outputs, layout.sidechains));
+        prepare(processor);
+        REQUIRE(waitForResult(processor) == SimulationStatus::Ready);
+
+        const int channels = std::max(processor.getTotalNumInputChannels(), layout.outputs);
+        REQUIRE(channels == std::max(layout.main + layout.sidechains[0] + layout.sidechains[1] + layout.sidechains[2],
+                                     layout.outputs));
+        juce::AudioBuffer<float> storage(channels, 4096);
+        Noise noise(5151u);
+        Counts counts;
+        runBlocks(processor, storage, kBlockSize, 1.0, noise, counts);
+        for (const int block : kBlocks)
+            runBlocks(processor, storage, block, block == 1 ? 0.05 : 0.5, noise, counts);
+
+        // Sidechain gains ramp on the audio thread; a sidechain switched off and on again and a
+        // changed sidechain type hand new IRs over while the audio runs.
+        const auto& sc1 = ParamIDs::sidechains[0];
+        setParameter(processor, sc1.gain, -12.0f);
+        runBlocks(processor, storage, kBlockSize, 0.2, noise, counts);
+        setParameter(processor, sc1.gain, kSidechainGainMinDb);
+        runBlocks(processor, storage, 64, 0.2, noise, counts);
+        setParameter(processor, sc1.gain, 6.0f);
+        runBlocks(processor, storage, 4096, 0.3, noise, counts);
+        CHECK(handoverWhileRunning(processor, storage, noise, counts,
+                                   [&] { setParameter(processor, sc1.enabled, 0.0f); }));
+        CHECK(handoverWhileRunning(processor, storage, noise, counts,
+                                   [&] { setParameter(processor, sc1.enabled, 1.0f); }));
+        CHECK(handoverWhileRunning(processor, storage, noise, counts, [&]
+                                   { setParameter(processor, sc1.type, static_cast<float>(SidechainType::SpeakerBox)); }));
+        runBlocks(processor, storage, 4096, 0.5, noise, counts);
+        processor.releaseResources();
+
+        std::printf("4 buses %d/%d/%d/%d -> %d: %d blocks, new %zu, delete %zu, malloc %zu, free %zu\n", layout.main,
+                    layout.sidechains[0], layout.sidechains[1], layout.sidechains[2], layout.outputs, counts.blocks,
+                    counts.newCalls, counts.deleteCalls, counts.mallocCalls, counts.freeCalls);
+        INFO("new " << counts.newCalls << ", delete " << counts.deleteCalls << ", malloc " << counts.mallocCalls
+                    << ", free " << counts.freeCalls << " in " << counts.blocks << " blocks");
+        CHECK(counts.total() == 0);
+    }
+}
+
 TEST_CASE("Meta-test: the plugin allocation counters see a vector and a JUCE buffer resize", "[plugin]")
 {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__GLIBC__)
     REQUIRE(test::mallocCountingAvailable());
 #endif
     juce::AudioBuffer<float> buffer(2, 16);
@@ -168,9 +238,9 @@ TEST_CASE("Meta-test: the plugin allocation counters see a vector and a JUCE buf
         mallocCalls = cHeap.allocations();
     }
     CHECK(newCalls >= 1);
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__GLIBC__)
     CHECK(mallocCalls >= 2); // the vector (operator new -> malloc) and the JUCE buffer
 #else
-    CHECK(mallocCalls == 0);
+    CHECK(mallocCalls == 0); // macOS: not counted
 #endif
 }

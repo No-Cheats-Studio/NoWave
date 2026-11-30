@@ -7,10 +7,14 @@
 #include <nowave/juce/ParameterBridge.h>
 #include <nowave/scene/RoomMesh.h>
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 class NoWaveAudioProcessor final : public juce::AudioProcessor
@@ -19,10 +23,25 @@ public:
     NoWaveAudioProcessor();
     ~NoWaveAudioProcessor() override;
 
+    /** Offline bounces wait at most this long for the simulation (P3-Q8). */
+    static constexpr std::chrono::seconds kOfflineWait { 30 };
+    /**
+     * After a handed-over change or an ended pass the engine may still start a pass for it (its
+     * 40-ms debounce): waitForSimulation() watches the status this long before it trusts it.
+     */
+    static constexpr std::chrono::milliseconds kSettle { 150 };
+
+    /**
+     * Starts the simulation thread (EngineAudioBridge::prepare) and the parameter thread, after one
+     * push of the current setup (P3-08 step 5, P3-Q12).
+     */
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
+    /** Stops the parameter thread and the simulation thread; the IR stays (P3-Q12). */
     void releaseResources() override;
 
+    /** Main input and output mono or stereo, each sidechain off, mono or stereo (Q29). */
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
+    void processorLayoutsChanged() override;
 
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) override;
     using AudioProcessor::processBlock;
@@ -54,6 +73,32 @@ public:
     const nowave::Engine& getEngine() const noexcept { return bridge.engine(); }
     /** Sources and receivers of the IR handed to the convolver last (for tests and the UI). */
     const nowave::juce_adapter::EngineAudioBridge& getAudioBridge() const noexcept { return bridge; }
+    /** The parameter polling (lifecycle tests: isRunning(), wakeups()). */
+    const nowave::juce_adapter::ParameterBridge& getParameterBridge() const noexcept { return *parameterBridge; }
+
+    /**
+     * The setup the parameter thread hands to the engine: main input, receiver and ray settings
+     * from the parameters, the sidechains enabled by sc{n}_enabled and their bus widths (plan 3.3).
+     * Lock- and allocation-free.
+     */
+    nowave::juce_adapter::ParameterBridge::Setup currentSetup() const noexcept;
+    /**
+     * Message thread (for the sources view, P3-12): the engine inputs of the current setup, i.e.
+     * the 8 source slots with their groups and the receivers (ParameterBridge::emittersOf).
+     */
+    nowave::EmitterLayout emitterSnapshot() const;
+
+    /**
+     * Not real-time (P3-Q8, the WaitReady adapter of P3-09): waits until the simulation has
+     * settled, i.e. no pass the plugin handed work to is pending or running and none started
+     * within kSettle, at most `timeout`; `cancel` (may be nullptr) aborts. True if the engine is
+     * then Ready. Without a running simulation thread (before prepareToPlay, after
+     * releaseResources) it does not wait.
+     */
+    bool waitForSimulation(std::chrono::milliseconds timeout, const std::atomic<bool>* cancel = nullptr);
+    /** OfflineRenderer::WaitReady for NoWave processors (other processors are ready at once). */
+    static bool waitReady(juce::AudioProcessor& processor, std::chrono::milliseconds timeout,
+                          const std::atomic<bool>& cancel);
 
     std::shared_ptr<const std::vector<nowave::RaySegment>> getRayPathsSnapshot() const;
 
@@ -77,6 +122,17 @@ public:
     std::shared_ptr<const nowave::RoomMesh> getRoomMesh() const;
 
 private:
+    using Setup = nowave::juce_adapter::ParameterBridge::Setup;
+
+    nowave::juce_adapter::BusChannels hostBusChannels() const;
+    void storeSidechainChannels(const nowave::juce_adapter::BusChannels& buses) noexcept;
+    /** Records a pass the engine is certain to run for a change handed over right after (P3-Q8). */
+    void expectPass() noexcept;
+    /** Starts the settle window of waitForSimulation() (a handed-over change that may trace). */
+    void noteHandover() noexcept;
+    /** Offline blocks (isNonRealtime): hands changes over and waits as P3-Q8 says. */
+    void prepareOfflineBlock();
+
     void restoreRoomFromState();
     void saveCurrentRoomAudioSettings();
     void restoreRoomAudioSettings(const juce::String& sourceType,
@@ -94,6 +150,23 @@ private:
 
     mutable std::mutex roomMeshMutex;
     std::shared_ptr<const nowave::RoomMesh> activeRoomMesh;
+    nowave::DeviceId deviceWish = nowave::DeviceId::automatic(); // message thread
+
+    // Host widths of the sidechain buses 1..3 (prepareToPlay, processorLayoutsChanged), read by
+    // the setup provider on the parameter thread.
+    std::array<std::atomic<int>, nowave::ParamIDs::kNumSidechains> sidechainChannels {};
+
+    // Simulation thread between prepareToPlay and releaseResources.
+    std::atomic<bool> simulationRunning { false };
+    // Offline wait (P3-Q8): pass count the engine owes, start of the settle window (steady_clock
+    // ticks), whether the next offline block starts fresh (after prepareToPlay, a new room or
+    // device), and the setup an offline block handed over last (audio thread, offline only).
+    std::atomic<std::uint64_t> owedPasses { 0 };
+    std::atomic<std::int64_t> settleFrom { 0 };
+    std::atomic<std::uint64_t> handoverPasses { 0 }; // pass count at the last handover
+    std::atomic<std::uint64_t> settledPasses { 0 };  // pass count at the end of the last settled wait
+    std::atomic<bool> offlineRestart { true };
+    std::optional<Setup> offlineSetup;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NoWaveAudioProcessor)
 };

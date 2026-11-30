@@ -202,13 +202,15 @@ TEST_CASE("Plugin bus layouts: input and output independently mono or stereo", "
             CHECK(processor.getTotalNumOutputChannels() == outputs);
         }
 
-    const auto layout = [](const juce::AudioChannelSet& in, const juce::AudioChannelSet& out)
+    // With the sidechain buses of the processor (off), so only the main buses decide.
+    const auto layout = [&](const juce::AudioChannelSet& in, const juce::AudioChannelSet& out)
     {
-        juce::AudioProcessor::BusesLayout result;
-        result.inputBuses.add(in);
-        result.outputBuses.add(out);
+        auto result = makeLayout(processor, 2, 2);
+        result.inputBuses.getReference(0) = in;
+        result.outputBuses.getReference(0) = out;
         return result;
     };
+    REQUIRE(processor.checkBusesLayoutSupported(layout(juce::AudioChannelSet::mono(), juce::AudioChannelSet::stereo())));
     CHECK_FALSE(processor.checkBusesLayoutSupported(
         layout(juce::AudioChannelSet::stereo(), juce::AudioChannelSet::create5point1())));
     CHECK_FALSE(processor.checkBusesLayoutSupported(

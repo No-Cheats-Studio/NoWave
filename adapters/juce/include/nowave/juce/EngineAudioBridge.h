@@ -6,8 +6,11 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace nowave::juce_adapter
@@ -200,6 +203,22 @@ public:
     /** IR serial whose routing the audio thread uses (0 before the first). Any thread. */
     std::uint64_t routingSerial() const noexcept { return routedSerial.load(std::memory_order_relaxed); }
 
+    /**
+     * Simulation passes that ended so far (P3-08, offline wait): the engine's status callback,
+     * which follows the IR callback and the release of the IR serial, so after a counted pass with
+     * an IR its kernels are handed over and audibleIrSerial() can report it. Every traced or
+     * resynthesised pass counts, with or without an IR (NoRoom, Failed); skipped rounds (no
+     * significant change) and passes cancelled by release() do not. Any thread.
+     */
+    std::uint64_t passCount() const noexcept { return passes.load(std::memory_order_acquire); }
+    /**
+     * Not real-time: waits until passCount() > after, at most `timeout`. `cancel` (may be nullptr)
+     * is polled every kCancelPollMs milliseconds. True if a pass ended, false on timeout or cancel.
+     */
+    bool waitForPass(std::uint64_t after, std::chrono::milliseconds timeout,
+                     const std::atomic<bool>* cancel = nullptr) const;
+    static constexpr int kCancelPollMs = 10;
+
     /** Routing of one IR set: active slots (bit s = slot s carries a path) and receivers. */
     struct RoutingLayout
     {
@@ -275,5 +294,10 @@ private:
 
     std::array<std::atomic<float>, routing::kMaxBuses> requestedGain {};
     std::atomic<std::uint64_t> routedSerial { 0 };
+
+    // Pass ends (status callback on the simulation thread or in a synchronous resynthesis).
+    std::atomic<std::uint64_t> passes { 0 };
+    mutable std::mutex passMutex;
+    mutable std::condition_variable passEnded;
 };
 } // namespace nowave::juce_adapter

@@ -105,6 +105,29 @@ EmitterPose poseValue(const std::atomic<float>* x,
     return pose;
 }
 
+// Parameters added in phase 3 (sidechains) carry version hint 2 (plan 3.4); 0.9.2 has 1.
+constexpr int kSidechainVersionHint = 2;
+
+/**
+ * Default poses of the sidechains (assumption A-11, P3-08-3): sidechain 1 left and sidechain 2
+ * right of the main input (1.5 m sideways; left and right as the listener hears them, i.e. +Z and
+ * -Z, see rightFromYaw), sidechain 3 behind it, each aimed at the listener at (2, 1.5, 0). Behind
+ * is 0.4 m instead of the 1.5 m of A-11: the presets are centred at the origin, the living room is
+ * 5 m and the studio 6 m wide, so x = -3.5 would lie outside them.
+ */
+struct SidechainDefault
+{
+    float x;
+    float y;
+    float z;
+    float yaw;
+};
+constexpr std::array<SidechainDefault, ParamIDs::kNumSidechains> kSidechainDefaults { {
+    { -2.0f, 1.5f, 1.5f, 69.4f },  // atan2(4, 1.5): aimed at the listener
+    { -2.0f, 1.5f, -1.5f, 110.6f },
+    { -2.4f, 1.5f, 0.0f, 90.0f },
+} };
+
 void addChoiceParam(std::vector<std::unique_ptr<juce::RangedAudioParameter>>& params,
                     const char* id,
                     const juce::String& name,
@@ -174,6 +197,20 @@ void ParameterPointers::bind(juce::AudioProcessorValueTreeState& apvts) noexcept
     paDstZ[1] = apvts.getRawParameterValue(ParamIDs::paDstRightZ);
     paDstYawDeg[1] = apvts.getRawParameterValue(ParamIDs::paDstRightYaw);
     paDstPitchDeg[1] = apvts.getRawParameterValue(ParamIDs::paDstRightPitch);
+
+    for (std::size_t n = 0; n < sidechains.size(); ++n)
+    {
+        const auto& ids = ParamIDs::sidechains[n];
+        Sidechain& sc = sidechains[n];
+        sc.enabled = apvts.getRawParameterValue(ids.enabled);
+        sc.type = apvts.getRawParameterValue(ids.type);
+        sc.x = apvts.getRawParameterValue(ids.x);
+        sc.y = apvts.getRawParameterValue(ids.y);
+        sc.z = apvts.getRawParameterValue(ids.z);
+        sc.yawDeg = apvts.getRawParameterValue(ids.yaw);
+        sc.pitchDeg = apvts.getRawParameterValue(ids.pitch);
+        sc.gainDb = apvts.getRawParameterValue(ids.gain);
+    }
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
@@ -294,6 +331,40 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
     addRotationParams(params, ParamIDs::paDstRightYaw, ParamIDs::paDstRightPitch,
                       "PA Listener Right", -90.0f);
 
+    // Sidechains 1..3 (phase 3, plan 3.4): appended with version hint 2, IDs frozen since P3-08.
+    const juce::NormalisableRange<float> posRange(-25.0f, 25.0f, 0.01f);
+    const auto metres = juce::AudioParameterFloatAttributes().withLabel("m");
+    const auto degrees = juce::AudioParameterFloatAttributes().withLabel("deg");
+    const auto decibels = juce::AudioParameterFloatAttributes().withLabel("dB").withStringFromValueFunction(
+        [](float value, int)
+        { return value <= kSidechainGainMinDb ? juce::String("-inf") : juce::String(value, 1); });
+    for (std::size_t n = 0; n < ParamIDs::sidechains.size(); ++n)
+    {
+        const auto& ids = ParamIDs::sidechains[n];
+        const SidechainDefault& pose = kSidechainDefaults[n];
+        const juce::String name = "Sidechain " + juce::String(static_cast<int>(n) + 1);
+        params.push_back(std::make_unique<juce::AudioParameterBool>(
+            juce::ParameterID{ids.enabled, kSidechainVersionHint}, name + " On", false));
+        params.push_back(std::make_unique<juce::AudioParameterChoice>(
+            juce::ParameterID{ids.type, kSidechainVersionHint}, name + " Type",
+            juce::StringArray{ "Vocal", "Speaker Box" }, static_cast<int>(SidechainType::Vocal)));
+        params.push_back(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{ids.x, kSidechainVersionHint}, name + " X", posRange, pose.x, metres));
+        params.push_back(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{ids.y, kSidechainVersionHint}, name + " Y", posRange, pose.y, metres));
+        params.push_back(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{ids.z, kSidechainVersionHint}, name + " Z", posRange, pose.z, metres));
+        params.push_back(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{ids.yaw, kSidechainVersionHint}, name + " Yaw",
+            juce::NormalisableRange<float>(-180.0f, 180.0f, 0.1f), pose.yaw, degrees));
+        params.push_back(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{ids.pitch, kSidechainVersionHint}, name + " Pitch",
+            juce::NormalisableRange<float>(-89.0f, 89.0f, 0.1f), 0.0f, degrees));
+        params.push_back(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{ids.gain, kSidechainVersionHint}, name + " Gain",
+            juce::NormalisableRange<float>(kSidechainGainMinDb, kSidechainGainMaxDb, 0.1f), 0.0f, decibels));
+    }
+
     return {params.begin(), params.end()};
 }
 
@@ -333,6 +404,38 @@ SimulationSetup makeSimulationSetup(const ParameterPointers& p) noexcept
                            choiceValue(p.soundView, SoundViewMode::Cloud, SoundViewMode::Cloud) !=
                                SoundViewMode::Off;
     return setup;
+}
+
+std::array<SourceGroupSetup, kMaxSourceGroups>
+makeSidechainGroups(const ParameterPointers& p, const std::array<int, ParamIDs::kNumSidechains>& sidechainChannels) noexcept
+{
+    std::array<SourceGroupSetup, kMaxSourceGroups> groups {};
+    for (std::size_t n = 0; n < p.sidechains.size(); ++n)
+    {
+        const auto& sc = p.sidechains[n];
+        const SidechainDefault& fallback = kSidechainDefaults[n];
+        SourceGroupSetup& group = groups[n + 1];
+        group.enabled = parameterValue(sc.enabled, 0.0f) >= 0.5f && sidechainChannels[n] >= 1;
+        group.type = choiceValue(sc.type, SidechainType::Vocal, SidechainType::SpeakerBox) == SidechainType::SpeakerBox
+                         ? OutputType::SpeakerBox
+                         : OutputType::Vocal;
+        group.pose = poseValue(sc.x, sc.y, sc.z, sc.yawDeg, sc.pitchDeg,
+                               EmitterPose { { fallback.x, fallback.y, fallback.z }, fallback.yaw, 0.0f });
+    }
+    return groups;
+}
+
+float sidechainGain(const ParameterPointers& p, int sidechain) noexcept
+{
+    if (sidechain < 1 || sidechain > ParamIDs::kNumSidechains)
+        return 0.0f;
+    const auto& sc = p.sidechains[static_cast<std::size_t>(sidechain - 1)];
+    if (parameterValue(sc.enabled, 0.0f) < 0.5f)
+        return 0.0f; // switched off: silent at once, before the IR without its paths arrives
+    const float db = parameterValue(sc.gainDb, 0.0f);
+    if (!(db > kSidechainGainMinDb)) // also NaN
+        return 0.0f;
+    return juce::Decibels::decibelsToGain(std::min(db, kSidechainGainMaxDb), kSidechainGainMinDb);
 }
 } // namespace nowave
 
