@@ -7,6 +7,8 @@
 #include <nowave/scene/RoomPresets.h>
 #include <nowave/scene/SceneFileLoader.h>
 
+#include <filesystem>
+
 namespace
 {
 constexpr int kToolbarHeight = 32;
@@ -132,9 +134,16 @@ void NoWaveAudioProcessorEditor::setSceneStatus(const juce::String& message, boo
     startScreen.setStatusMessage(message, isError);
 }
 
+nowave::SceneLoadResult NoWaveAudioProcessorEditor::loadRoomFile(const juce::File& file)
+{
+    // UTF-16 path (F11c): toStdString() would hand UTF-8 bytes to a path that reads them as ANSI,
+    // so a folder with an umlaut would not be found on Windows.
+    return nowave::SceneFileLoader::loadFromFile(std::filesystem::path(file.getFullPathName().toWideCharPointer()));
+}
+
 void NoWaveAudioProcessorEditor::loadRoomFromFile(const juce::File& file)
 {
-    const auto result = nowave::SceneFileLoader::loadFromFile(file.getFullPathName().toStdString());
+    const auto result = loadRoomFile(file);
     if (!result.success || result.mesh == nullptr)
     {
         startScreen.setStatusMessage(

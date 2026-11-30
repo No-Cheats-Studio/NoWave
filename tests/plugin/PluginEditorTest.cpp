@@ -182,3 +182,39 @@ TEST_CASE("Open Scene loads a scene file as the room and reports errors in the s
         CHECK(processor.getRoomMesh() == before);
     }
 }
+
+// A 4 x 3 x 5 m box, faces inwards.
+namespace
+{
+constexpr const char* kBoxObj = "v -2 0 -2.5\nv 2 0 -2.5\nv 2 0 2.5\nv -2 0 2.5\nv -2 3 -2.5\nv 2 3 -2.5\nv 2 3 2.5\nv -2 3 2.5\nf 1 2 3\nf 1 3 4\nf 5 7 6\nf 5 8 7\nf 1 5 6\nf 1 6 2\nf 2 6 7\nf 2 7 3\nf 3 7 8\nf 3 8 4\nf 4 8 5\nf 4 5 1\n";
+}
+
+TEST_CASE("Rooms and scenes load from a folder with umlauts in its name", "[plugin][editor][path]")
+{
+    const auto folder = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                            .getChildFile(juce::String(L"Räume_ä_p312"));
+    REQUIRE(folder.createDirectory().wasOk());
+    struct Cleanup { juce::File f; ~Cleanup() { f.deleteRecursively(); } } cleanup { folder };
+
+    NoWaveAudioProcessor processor;
+    nowave::plugintest::setUpStudio(processor);
+    NoWaveAudioProcessorEditor editor(processor);
+
+    SECTION("an OBJ room")
+    {
+        const auto obj = folder.getChildFile("box.obj");
+        REQUIRE(obj.replaceWithText(kBoxObj));
+        const auto result = NoWaveAudioProcessorEditor::loadRoomFile(obj);
+        CAPTURE(result.errorMessage);
+        CHECK(result.success);
+        CHECK(result.mesh != nullptr);
+    }
+
+    SECTION("a scene file")
+    {
+        const auto json = folder.getChildFile("room.json");
+        REQUIRE(json.replaceWithText(kSceneJson));
+        editor.openSceneFile(json);
+        CHECK(editor.getSceneStatus().startsWith("Scene loaded"));
+    }
+}

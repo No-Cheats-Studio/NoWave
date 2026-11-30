@@ -6,6 +6,8 @@
 #include "ui/StartScreenComponent.h"
 #include "ui/Viewport3DComponent.h"
 
+#include <nowave/scene/SceneFileLoader.h>
+
 #include <juce_gui_basics/juce_gui_basics.h>
 
 class NoWaveAudioProcessorEditor final : public juce::AudioProcessorEditor
@@ -22,6 +24,8 @@ public:
      * processor (setRoomScene). The error text is short and names no path.
      */
     static juce::Result loadSceneFile(NoWaveAudioProcessor& processor, const juce::File& file);
+    /** Loads an OBJ/FBX room through the UTF-16 path of the file (umlauts in folder names work). */
+    static nowave::SceneLoadResult loadRoomFile(const juce::File& file);
     /** loadSceneFile() plus the editor: shows the room, or the error in the status line. */
     void openSceneFile(const juce::File& file);
     /** Text of the scene status line (empty if none); for tests. */
