@@ -19,7 +19,9 @@
 #include <string>
 #include <vector>
 
-class NoWaveAudioProcessor final : public juce::AudioProcessor
+// Not final: the standalone's render processor derives from it to hold the message manager lock
+// while it is deleted on the render thread (src/standalone/StandaloneHost.cpp, P3-13).
+class NoWaveAudioProcessor : public juce::AudioProcessor
 {
 public:
     NoWaveAudioProcessor();

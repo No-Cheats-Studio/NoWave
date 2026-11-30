@@ -1,125 +1,87 @@
 // NoWave's own standalone application (JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP=1, set in
 // cmake/NoWavePlugin.cmake). JUCE's standalone wrapper then calls juce_CreateApplication() from
-// here instead of creating its StandaloneFilterApp.
+// here instead of creating its StandaloneFilterApp, and provides main()/WinMain.
 //
-// Scaffold (P3-01): functionally a copy of juce::StandaloneFilterApp from JUCE 8.0.6
-// (modules/juce_audio_plugin_client/juce_audio_plugin_client_Standalone.cpp, used under the AGPLv3
-// like the rest of JUCE in NoWave), so the standalone behaves exactly as before: same window, same
-// audio settings dialog, same settings file (<user app data>/NoWave.settings). The iOS parts are
-// left out. P3-13 replaces the holder and window with StandaloneHost, RoutingMatrix, LevelMeter and
-// StandaloneWindow (phase-3 plan 3.1, P3-Q6).
+// P3-13: the app runs NoWave's own host and window (StandaloneHost, StandaloneWindow) instead of
+// JUCE's StandalonePluginHolder/StandaloneFilterWindow: device and channels, routing matrix,
+// meters, file render and batch, state files (phase-3 plan 3.1, P3-Q6). The settings file and its
+// keys stay those of JUCE's standalone, so the device setup and state of NoWave 0.9.x carry over.
+//
+// Command line: --smoke creates the host and the window without opening an audio device and
+// without reading or writing the settings file, and quits after 2 s with exit code 0 (1 if the
+// window, the editor or the host is missing or a device is open).
+
+#include "standalone/StandaloneHost.h"
+#include "standalone/StandaloneWindow.h"
 
 #include <juce_audio_plugin_client/juce_audio_plugin_client.h>
-#include <juce_audio_utils/juce_audio_utils.h>
-#include <juce_gui_extra/juce_gui_extra.h>
+#include <juce_gui_basics/juce_gui_basics.h>
 
 #if JucePlugin_Build_Standalone && JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP
 
- #include <juce_audio_plugin_client/Standalone/juce_StandaloneFilterWindow.h>
+ #include <cstdio>
+ #include <memory>
 
 namespace nowave::standalone
 {
 class StandaloneApp final : public juce::JUCEApplication
 {
 public:
-    StandaloneApp()
-    {
-        juce::PropertiesFile::Options options;
+    static constexpr int kSmokeMilliseconds = 2000;
 
-        options.applicationName = juce::CharPointer_UTF8(JucePlugin_Name);
-        options.filenameSuffix = ".settings";
-        options.osxLibrarySubFolder = "Application Support";
-       #if JUCE_LINUX || JUCE_BSD
-        options.folderName = "~/.config";
-       #else
-        options.folderName = "";
-       #endif
-
-        appProperties.setStorageParameters(options);
-    }
-
-    const juce::String getApplicationName() override
-    {
-        return juce::CharPointer_UTF8(JucePlugin_Name);
-    }
-
+    const juce::String getApplicationName() override { return juce::CharPointer_UTF8(JucePlugin_Name); }
     const juce::String getApplicationVersion() override { return JucePlugin_VersionString; }
     bool moreThanOneInstanceAllowed() override { return true; }
     void anotherInstanceStarted(const juce::String&) override {}
 
-    juce::StandaloneFilterWindow* createWindow()
-    {
-        if (juce::Desktop::getInstance().getDisplays().displays.isEmpty())
-        {
-            // No displays are available, so no window will be created!
-            jassertfalse;
-            return nullptr;
-        }
-
-        const auto background = juce::LookAndFeel::getDefaultLookAndFeel().findColour(
-            juce::ResizableWindow::backgroundColourId);
-        return new juce::StandaloneFilterWindow(getApplicationName(), background,
-                                                createPluginHolder());
-    }
-
-    std::unique_ptr<juce::StandalonePluginHolder> createPluginHolder()
-    {
-        constexpr auto autoOpenMidiDevices = false;  // JUCE opens them automatically only on mobile
-
-       #ifdef JucePlugin_PreferredChannelConfigurations
-        using InOuts = juce::StandalonePluginHolder::PluginInOuts;
-        constexpr InOuts channels[] { JucePlugin_PreferredChannelConfigurations };
-        const juce::Array<InOuts> channelConfig(channels, juce::numElementsInArray(channels));
-       #else
-        const juce::Array<juce::StandalonePluginHolder::PluginInOuts> channelConfig;
-       #endif
-
-        return std::make_unique<juce::StandalonePluginHolder>(appProperties.getUserSettings(),
-                                                              false,
-                                                              juce::String {},
-                                                              nullptr,
-                                                              channelConfig,
-                                                              autoOpenMidiDevices);
-    }
-
     void initialise(const juce::String&) override
     {
-        mainWindow = juce::rawToUniquePtr(createWindow());
+        smoke = getCommandLineParameterArray().contains("--smoke");
+        host = std::make_unique<StandaloneHost>();
 
-        if (mainWindow != nullptr)
+        if (!smoke)
         {
-           #if JUCE_STANDALONE_FILTER_WINDOW_USE_KIOSK_MODE
-            juce::Desktop::getInstance().setKioskModeComponent(mainWindow.get(), false);
-           #endif
+            settings = std::make_unique<juce::PropertiesFile>(StandaloneHost::settingsFile(),
+                                                              StandaloneHost::settingsOptions());
+            const auto audioSetup = host->loadSettings(*settings);
+            if (const auto error = host->openAudioDevice(audioSetup.get()); error.isNotEmpty())
+                juce::Logger::writeToLog("NoWave: " + error); // the window offers Audio Settings
+        }
 
-            mainWindow->setVisible(true);
-        }
-        else
+        if (juce::Desktop::getInstance().getDisplays().displays.isEmpty())
         {
-            pluginHolder = createPluginHolder();
+            // No display, no window: nothing to show the user.
+            report("no display");
+            setApplicationReturnValue(1);
+            quit();
+            return;
         }
+
+        window = std::make_unique<StandaloneWindow>(*host, settings.get());
+        window->setVisible(true);
+
+        if (smoke)
+            juce::Timer::callAfterDelay(kSmokeMilliseconds, [this] { finishSmoke(); });
     }
 
     void shutdown() override
     {
-        pluginHolder = nullptr;
-        mainWindow = nullptr;
-        appProperties.saveIfNeeded();
+        window = nullptr; // the editor goes before the processor
+        if (settings != nullptr && host != nullptr)
+        {
+            host->saveSettings(*settings);
+            settings->saveIfNeeded();
+        }
+        host = nullptr;
+        settings = nullptr;
     }
 
     void systemRequestedQuit() override
     {
-        if (pluginHolder != nullptr)
-            pluginHolder->savePluginState();
-
-        if (mainWindow != nullptr)
-            mainWindow->pluginHolder->savePluginState();
-
         if (juce::ModalComponentManager::getInstance()->cancelAllModalComponents())
         {
-            juce::Timer::callAfterDelay(100, []()
-            {
-                if (auto app = juce::JUCEApplicationBase::getInstance())
+            juce::Timer::callAfterDelay(100, [] {
+                if (auto* app = juce::JUCEApplicationBase::getInstance())
                     app->systemRequestedQuit();
             });
         }
@@ -130,11 +92,30 @@ public:
     }
 
 private:
-    juce::ApplicationProperties appProperties;
-    std::unique_ptr<juce::StandaloneFilterWindow> mainWindow;
-    std::unique_ptr<juce::StandalonePluginHolder> pluginHolder;
+    static void report(const juce::String& text)
+    {
+        std::fprintf(stdout, "NoWave --smoke: %s\n", text.toRawUTF8());
+        std::fflush(stdout);
+    }
+
+    void finishSmoke()
+    {
+        const bool hasWindow = window != nullptr && window->isVisible();
+        const bool hasEditor = window != nullptr && window->editor() != nullptr;
+        const bool noDevice = host != nullptr && host->deviceManager().getCurrentAudioDevice() == nullptr;
+        const bool ok = hasWindow && hasEditor && noDevice;
+        report(juce::String("window ") + (hasWindow ? "yes" : "no") + ", editor " + (hasEditor ? "yes" : "no")
+               + ", audio device " + (noDevice ? "none" : "OPEN") + " -> " + (ok ? "ok" : "failed"));
+        setApplicationReturnValue(ok ? 0 : 1);
+        quit();
+    }
+
+    bool smoke = false;
+    std::unique_ptr<juce::PropertiesFile> settings;
+    std::unique_ptr<StandaloneHost> host;
+    std::unique_ptr<StandaloneWindow> window;
 };
-}  // namespace nowave::standalone
+} // namespace nowave::standalone
 
 // Defines juce_CreateApplication() (JucePlugin_Build_Standalone with the custom-app flag); JUCE's
 // standalone wrapper provides main()/WinMain.
