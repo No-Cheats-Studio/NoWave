@@ -16,6 +16,7 @@ nowave_add_test(nowave_tests_plugin
         PluginEngineTest.cpp
         PluginLevelTest.cpp
         PluginOfflineTest.cpp
+        PluginPathPolicyTest.cpp
         PluginRealtimeTest.cpp
         PluginRoomTest.cpp
         PluginSmokeTest.cpp

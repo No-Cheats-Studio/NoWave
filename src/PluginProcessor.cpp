@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "state/PathPolicy.h"
 #include "state/StateFormat.h"
 
 #include <nowave/generator/GeneratorLimits.h>
@@ -672,9 +673,14 @@ void NoWaveAudioProcessor::restoreRoomFromState()
         }
         else if (type == RoomType::File && identifier.isNotEmpty())
         {
-            // A-3: paths only through the existing loader (hardened in phase 4).
-            const auto result = nowave::SceneFileLoader::loadFromFile(identifier.toStdString());
-            if (result.success)
+            // F10/P3-11b: the path comes from a foreign state, so only a local absolute path to a
+            // regular file is opened (no UNC, device names, streams, links leading outside). A
+            // rejected path leaves no room; the log names the reason, never the path.
+            const auto checked = nowave::state::checkForeignFilePath(identifier);
+            if (!checked.allowed())
+                juce::Logger::writeToLog(juce::String("NoWave: The room file of the state is not loaded: ")
+                                         + nowave::state::describe(checked.problem) + ".");
+            else if (const auto result = nowave::SceneFileLoader::loadFromFile(checked.path); result.success)
                 restored = result.mesh;
         }
         else if (type == RoomType::Scene)

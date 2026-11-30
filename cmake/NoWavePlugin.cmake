@@ -76,6 +76,8 @@ target_sources(NoWave
         src/audio/ReverbEngine.h
         src/state/StateFormat.cpp
         src/state/StateFormat.h
+        src/state/PathPolicy.cpp
+        src/state/PathPolicy.h
         src/offline/OfflineRenderer.cpp
         src/offline/OfflineRenderer.h
         # Standalone app and host (P3-13). Compiled into the shared code like all plugin sources;
