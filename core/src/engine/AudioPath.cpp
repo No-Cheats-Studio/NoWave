@@ -39,9 +39,10 @@ bool AudioPath::prepare(const AudioLayout& layout)
     if (layout.maxBlockSize < kMinBlockSize || layout.maxBlockSize > kMaxBlockSize)
         return false;
     if (!convolver.prepare({ layout.sampleRate, layout.numSources, layout.numReceivers,
-                             layout.maxIrSeconds }))
+                             layout.maxIrSeconds, layout.activeInputs }))
         return false;
     current = layout;
+    current.activeInputs = convolver.limits().activeInputs; // without the ignored bits
     silentOutputs = layout.numReceivers;
     maxBlock.store(layout.maxBlockSize, std::memory_order_relaxed);
     prepared.store(true, std::memory_order_release);
@@ -60,6 +61,15 @@ void AudioPath::setMaxBlockSize(int maxBlockSize) noexcept
     catch (...)
     {
     }
+}
+
+bool AudioPath::setActiveInputs(std::uint32_t inputs)
+{
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (!prepared.load(std::memory_order_acquire) || !convolver.setActiveInputs(inputs))
+        return false;
+    current.activeInputs = convolver.limits().activeInputs;
+    return true;
 }
 
 std::uint64_t AudioPath::handOver(const ImpulseResponseSet& irs, std::uint64_t tag)

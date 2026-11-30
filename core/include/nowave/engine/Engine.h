@@ -32,8 +32,10 @@ class SimulationLoop;
  *   After a change it waits 40 ms for further changes (the latest state wins) and then traces if
  *   something changed significantly (1 cm per axis, 1 degree, pattern, count, slots, scene,
  *   settings or device). stop() cancels a running CPU trace or synthesis. Idle, the thread sleeps
- *   without a timer; it only wakes every 40 ms while faded-out kernel sets wait to be freed
- *   (review R2-5b). Release the thread with stop() while the host does not process (P3-Q12).
+ *   without a timer; it only wakes every 40 ms while a second kernel set is alive and waits to be
+ *   freed (review R2-5b). If that set outlives the longest switch (about 1 s: process() is not
+ *   called), the interval doubles up to 1 s (review R4a-M3); an input change still wakes the
+ *   thread at once. Release the thread with stop() while the host does not process (P3-Q12).
  * - simulate(): one pass on the calling thread; only while the thread is not running.
  *
  * Callbacks run on the simulation thread (with simulate() and prepare() without a running thread:
@@ -82,9 +84,17 @@ public:
      * synthesises the IR again from the cached energy response, without a new trace. Until that
      * IR is published, impulseResponses() is nullptr, tailSeconds() is 0 and a Ready status reads
      * Computing (with the thread running, the resynthesis runs there). A new block size alone
-     * changes nothing audible. False (unchanged) for values out of range.
+     * changes nothing audible. Keeps the active inputs. False (unchanged) for values out of range.
      */
     bool prepare(double sampleRate, int maxBlockSize);
+    /**
+     * As above, and only the sources in `activeInputs` keep an audio input (EngineConfig::
+     * activeInputs; bits from numSources on are ignored). Other inputs at the same sample rate
+     * re-size the convolver's delay lines and forget the input history as reset() does, while the
+     * IR keeps playing without a gap and without a resynthesis (P3-08b). False (unchanged) for
+     * values out of range or if no source is named. May throw std::bad_alloc.
+     */
+    bool prepare(double sampleRate, int maxBlockSize, std::uint32_t activeInputs);
 
     void setScene(std::shared_ptr<const RoomMesh> scene);
     /**

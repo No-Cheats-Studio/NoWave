@@ -57,7 +57,10 @@ bool significantChange(const SimulationInputs& current, const SimulationInputs& 
  * Idle load (review R2-5b, P3-02): the thread waits without a timeout while at most one kernel
  * set is alive (nothing to free) and only polls every 40 ms while more are alive. Only this
  * thread builds kernel sets while it runs, so the count cannot rise behind its back. Every
- * input change, a resynthesis request and stop() wake it through `wake`.
+ * input change, a resynthesis request and stop() wake it through `wake`. A second set that
+ * outlives the longest switch (warm-up at 44.1 kHz plus crossfade plus 250 ms) waits for a host
+ * that no longer calls process(): the poll interval then doubles up to 1 s (review R4a-M3) and
+ * starts again at 40 ms after the next wake-up with work.
  *
  * Source slots: a pass traces only the active sources (compacted), synthesises and normalises
  * them per group and expands the IR set back into the slot order with silent inactive paths.

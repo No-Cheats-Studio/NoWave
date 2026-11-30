@@ -21,6 +21,12 @@ bool validBlockSize(int maxBlockSize) noexcept
     return maxBlockSize >= kMinBlockSize && maxBlockSize <= kMaxBlockSize;
 }
 
+// The active inputs among the first numSources sources (0 if none).
+std::uint32_t inputsOf(std::uint32_t activeInputs, int numSources) noexcept
+{
+    return numSources >= 32 ? activeInputs : activeInputs & ((std::uint32_t { 1 } << numSources) - 1u);
+}
+
 void validate(const EngineConfig& config)
 {
     if (!validRate(config.sampleRate))
@@ -35,11 +41,14 @@ void validate(const EngineConfig& config)
         throw std::invalid_argument("nowave::Engine: maxIrSeconds out of range");
     if (config.cpuThreads < 0)
         throw std::invalid_argument("nowave::Engine: cpuThreads must not be negative");
+    if (inputsOf(config.activeInputs, config.numSources) == 0)
+        throw std::invalid_argument("nowave::Engine: activeInputs names none of the sources");
 }
 
 engine::AudioLayout layoutOf(const EngineConfig& config, double sampleRate, int maxBlockSize) noexcept
 {
-    return { sampleRate, maxBlockSize, config.numSources, config.numReceivers, config.maxIrSeconds };
+    return { sampleRate, maxBlockSize, config.numSources, config.numReceivers, config.maxIrSeconds,
+             inputsOf(config.activeInputs, config.numSources) };
 }
 } // namespace
 
@@ -62,20 +71,32 @@ Engine::~Engine()
 
 bool Engine::prepare(double sampleRate, int maxBlockSize)
 {
+    return prepare(sampleRate, maxBlockSize, audio->layout().activeInputs);
+}
+
+bool Engine::prepare(double sampleRate, int maxBlockSize, std::uint32_t activeInputs)
+{
     if (!validRate(sampleRate) || !validBlockSize(maxBlockSize))
         return false;
     // Keep both alive: a callback of the resynthesis may destroy this engine.
     const auto keepAudio = audio;
     const auto keepLoop = loop;
     const engine::AudioLayout current = keepAudio->layout();
+    const std::uint32_t inputs = inputsOf(activeInputs, current.numSources);
+    if (inputs == 0)
+        return false;
     if (keepAudio->isPrepared() && current.sampleRate == sampleRate)
     {
+        // Other inputs at the same rate: new delay lines, the IR keeps playing (no resynthesis).
+        if (inputs != current.activeInputs && !keepAudio->setActiveInputs(inputs))
+            return false;
         keepAudio->setMaxBlockSize(maxBlockSize);
         return true;
     }
     engine::AudioLayout layout = current;
     layout.sampleRate = sampleRate;
     layout.maxBlockSize = maxBlockSize;
+    layout.activeInputs = inputs;
     if (!keepAudio->prepare(layout))
     {
         keepLoop->log(LogLevel::Error, "NoWave: The convolver could not be prepared for "

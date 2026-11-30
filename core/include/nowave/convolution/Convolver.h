@@ -11,13 +11,24 @@
 
 namespace nowave
 {
-/** Fixed configuration of a Convolver; changing it needs a new prepare(). */
+/** Every source has an input (ConvolverLimits::activeInputs, EngineConfig::activeInputs). */
+inline constexpr std::uint32_t kAllInputs = ~std::uint32_t { 0 };
+
+/** Configuration of a Convolver; changing it needs a new prepare() (activeInputs: setActiveInputs()). */
 struct ConvolverLimits
 {
     double sampleRate = 48000.0;         // kMinSampleRate .. kMaxSampleRate
     int numSources = 1;                  // input channels, 1 .. kMaxSources
     int numReceivers = 1;                // output channels, 1 .. kMaxReceivers
     double maxIrSeconds = kMaxIrSeconds; // longest impulse response, (0, kMaxIrSeconds]
+    /**
+     * Sources with an input, bit s = source s (bits from numSources on are ignored; at least one
+     * of the others must be set). Only they are convolved and hold an FFT delay line (about
+     * 2 floats per IR sample each, the largest part of the audio-side memory, review R4a-M1);
+     * the input of the other sources is ignored, so their paths sound silent. limits() reports
+     * the mask without the ignored bits.
+     */
+    std::uint32_t activeInputs = kAllInputs;
 };
 
 /** What the audio side is doing with the kernel sets (see Convolver::phase()). */
@@ -36,16 +47,17 @@ enum class ConvolverPhase
  * uniformly partitioned FFT stages of growing block size (64 ... 16384). A stage with block size B
  * starts at tap 2B, so its work can be spread over B / 64 ticks of 64 samples and is finished
  * before its first output sample is due. Any host block size works, also sizes that change from
- * call to call. All sources share one frequency-domain delay line per stage.
+ * call to call. Each stage keeps one frequency-domain delay line per source with an input
+ * (ConvolverLimits::activeInputs).
  *
  * Sparse kernel sets: makeKernels() stores only the paths whose impulse response has a non-zero
  * sample (an all-zero path is empty and sounds silent, exactly as in a dense convolution).
  * Memory (kernelSetBytes()) and the per-path work (FIR head, multiply-accumulate of every
  * partition) scale with the stored paths, the inverse FFTs with the receivers that have one.
- * The forward FFT still runs for every source: the delay line stays complete, so a path that
- * only a later set stores has its full input history. Work per block and stage ~ numSources
- * forward FFTs + storedPaths x partitions multiply-accumulates + receivers-with-paths inverse
- * FFTs; per sample storedPaths x kHeadLength FIR taps.
+ * The forward FFT still runs for every source with an input: the delay line stays complete, so a
+ * path that only a later set stores has its full input history. Work per block and stage ~
+ * sources-with-an-input forward FFTs + storedPaths x partitions multiply-accumulates +
+ * receivers-with-paths inverse FFTs; per sample storedPaths x kHeadLength FIR taps.
  *
  * Kernel handover: makeKernels() (any non-real-time thread) -> submit() (one producer thread,
  * e.g. the simulation thread) -> the audio thread takes the newest submitted set at the start of
@@ -85,6 +97,17 @@ public:
      */
     bool prepare(const ConvolverLimits& limits);
 
+    /**
+     * Not real-time; like prepare() never concurrently with any other member. Gives the sources in
+     * `inputs` (see ConvolverLimits::activeInputs) their delay lines and frees the others, and
+     * forgets the input history as reset() does (a running warm-up or crossfade finishes at once).
+     * The kernel sets stay, also a pending one, and so do their tags: the IR keeps playing without
+     * a gap. True if prepared and at least one of the first numSources bits is set (an unchanged
+     * mask changes nothing, the history stays); false otherwise (unchanged). May throw
+     * std::bad_alloc, the convolver is then unchanged.
+     */
+    bool setActiveInputs(std::uint32_t inputs);
+
     bool isPrepared() const noexcept;
     const ConvolverLimits& limits() const noexcept;
     /** Longest accepted impulse response in samples. */
@@ -99,12 +122,6 @@ public:
      * sample rate, length <= maxIrLength(), data size).
      */
     std::unique_ptr<KernelSet> makeKernels(const ImpulseResponseSet& irs) const;
-
-    /**
-     * Paths makeKernels() would store for `irs`: those with at least one non-zero sample (0 for
-     * an empty set or one with fewer samples than numPaths() x length). Any thread.
-     */
-    static int storedPathCount(const ImpulseResponseSet& irs) noexcept;
 
     /**
      * Hands a kernel set to the audio thread together with the caller's tag (see audibleTag()).

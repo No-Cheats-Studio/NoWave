@@ -1427,6 +1427,178 @@ TEST_CASE("Idle load: with a finished IR the simulation thread sleeps without a 
     CHECK(engine.stop());
 }
 
+TEST_CASE("Idle load without process() calls: a second kernel set that outlives any switch stretches the poll "
+          "to 1 s, a change still wakes at once (R4a-M3)",
+          "[engine][idle]")
+{
+    Engine engine(cpuConfig(2, 2));
+    engine.setScene(studio());
+    engine.setSettings(quickSettings());
+    setStereoEmitters(engine);
+    std::atomic<int> irCalls { 0 };
+    engine.setCallbacks({}, [&](std::shared_ptr<const ImpulseResponseSet>) { ++irCalls; });
+    REQUIRE(engine.start());
+    REQUIRE(waitFor([&] { return irCalls.load() == 1 && engine.status().status == SimulationStatus::Ready; }, 30.0));
+
+    AudioBuffers buffers(2, 2, 512);
+    buffers.fillNoise(7);
+    const auto play = [&](int blocks)
+    {
+        for (int i = 0; i < blocks; ++i)
+            engine.process(buffers.in.data(), buffers.out.data(), 512);
+    };
+    play(20); // the first IR takes over at once (no input history yet)
+    REQUIRE(waitFor([&] { return engine.status().liveKernelSets == 1; }, 5.0));
+
+    // The host stops calling process() (muted track, suspended plugin); a move brings a second IR
+    // that waits for the audio thread, so two kernel sets stay alive.
+    setStereoEmitters(engine, 0.3f);
+    REQUIRE(waitFor([&] { return irCalls.load() == 2 && engine.status().status == SimulationStatus::Ready; }, 30.0));
+    CHECK(engine.status().liveKernelSets == 2);
+
+    // 1) The longest switch (warm-up at 44.1 kHz plus crossfade) ends after about 0.77 s with a
+    //    processing audio thread; about 1 s later the poll has stretched to 1 s (before the fix:
+    //    every 40 ms, about 50 wake-ups in 2 s).
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    const std::uint64_t before = engine::testing::simulationWakeups();
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const std::uint64_t stretched = engine::testing::simulationWakeups() - before;
+    UNSCOPED_INFO("wake-ups in 2 s, second set waiting for process(): " << stretched);
+    CHECK(stretched <= 4);
+    CHECK(engine.status().liveKernelSets == 2);
+
+    // 2) A change still wakes the thread at once (not after the stretched poll) and is traced.
+    const std::uint64_t beforeChange = engine::testing::simulationWakeups();
+    const Clock::time_point changedAt = Clock::now();
+    setStereoEmitters(engine, 0.6f);
+    REQUIRE(waitFor([&] { return engine::testing::simulationWakeups() > beforeChange; }, 2.0));
+    const double wakeDelay = std::chrono::duration<double>(Clock::now() - changedAt).count();
+    UNSCOPED_INFO("wake-up after the change: " << wakeDelay << " s");
+    CHECK(wakeDelay < 0.2);
+    REQUIRE(waitFor([&] { return irCalls.load() == 3; }, 30.0));
+
+    // 3) The host processes again: the switch runs and the old set is freed.
+    CHECK(waitFor(
+        [&]
+        {
+            play(4);
+            return engine.status().liveKernelSets == 1;
+        },
+        5.0));
+    CHECK(engine.stop());
+}
+
+// ------------------------------------------------------------- active inputs (R4a-M1, P3-08b)
+namespace
+{
+// Largest deviation of out[r][0 .. length) from the direct convolution of the inputs in `inputs`
+// (bit s = source s) with the IR set, relative to the peak of that convolution.
+double deviationFromDirect(const ImpulseResponseSet& irs, const AudioBuffers& buffers, std::uint32_t inputs,
+                           int length, double& peak)
+{
+    double worst = 0.0;
+    peak = 0.0;
+    for (int r = 0; r < irs.numReceivers; ++r)
+        for (int n = 0; n < length; ++n)
+        {
+            double expected = 0.0;
+            for (int s = 0; s < irs.numSources; ++s)
+            {
+                if ((inputs & (1u << s)) == 0)
+                    continue;
+                const float* h = irs.path(r, s);
+                const float* x = buffers.input[static_cast<std::size_t>(s)].data();
+                for (int k = 0; k <= n && k < irs.length; ++k)
+                    expected += static_cast<double>(h[k]) * x[n - k];
+            }
+            peak = std::max(peak, std::abs(expected));
+            worst = std::max(worst, std::abs(expected - buffers.output[static_cast<std::size_t>(r)][static_cast<std::size_t>(n)]));
+        }
+    return peak > 0.0 ? worst / peak : 1.0;
+}
+} // namespace
+
+TEST_CASE("prepare() with other active inputs at the same rate: no resynthesis, the IR plays on from the first "
+          "sample, a source without an input is silent (R4a-M1)",
+          "[engine][inputs]")
+{
+    EngineConfig config = cpuConfig(kMaxSources, 2);
+    config.activeInputs = 0x03; // the main group only: sidechain 1 (slot 2) has no input yet
+    Engine engine(config);
+    engine.setScene(studio());
+    engine.setSettings(quickSettings());
+    const EmitterLayout layout = slottedStereo({ OutputType::Vocal, std::nullopt, std::nullopt });
+    REQUIRE(engine.setEmitters(layout.sources, layout.receivers, layout.slots));
+    const SimulationResult result = engine.simulate();
+    INFO(result.error);
+    REQUIRE(result.status == SimulationStatus::Ready);
+    const auto irs = engine.impulseResponses();
+    REQUIRE(irs != nullptr);
+    REQUIRE(pathEnergy(*irs, 0, 2) > 0.0); // the sidechain is traced, it only lacks an input
+
+    constexpr int kLength = 4096;
+    AudioBuffers buffers(kMaxSources, 2, kLength);
+    const auto playAll = [&]
+    {
+        for (int pos = 0; pos < kLength; pos += 512)
+        {
+            const float* in[kMaxSources] {};
+            float* out[2] { buffers.out[0] + pos, buffers.out[1] + pos };
+            for (int s = 0; s < kMaxSources; ++s)
+                in[s] = buffers.in[static_cast<std::size_t>(s)] + pos;
+            engine.process(in, out, 512);
+        }
+    };
+
+    // The first IR takes over at once (no input history): from the first sample the convolution of
+    // the main group alone, although every input carries noise.
+    buffers.fillNoise(11);
+    playAll();
+    double peak = 0.0;
+    const double mainOnly = deviationFromDirect(*irs, buffers, 0x03, kLength, peak);
+    UNSCOPED_INFO("main group only: deviation " << mainOnly << " of the peak " << peak);
+    CHECK(peak > 0.0);
+    CHECK(mainOnly <= 1.0e-3);
+
+    // Invalid masks change nothing.
+    CHECK_FALSE(engine.prepare(48000.0, 512, 0u));
+    CHECK_FALSE(engine.prepare(48000.0, 512, 0x100u)); // only bits from numSources on
+
+    // Sidechain 1 gets an input: same rate, so no new pass and no new kernel set; the input history
+    // is forgotten (as reset()) and the IR plays on from the first sample, now with slot 2.
+    const EngineStatus before = engine.status();
+    const std::uint64_t audible = engine.audibleIrSerial();
+    REQUIRE(engine.prepare(48000.0, 512, 0x07));
+    buffers.fillNoise(12);
+    playAll();
+    CHECK(engine.impulseResponses() == irs);
+    CHECK(engine.audibleIrSerial() == audible);
+    CHECK(engine.status().syntheses == before.syntheses);
+    CHECK(engine.status().traces == before.traces);
+    const double withSidechain = deviationFromDirect(*irs, buffers, 0x07, kLength, peak);
+    UNSCOPED_INFO("with sidechain 1: deviation " << withSidechain << " of the peak " << peak);
+    CHECK(withSidechain <= 1.0e-3);
+
+    // prepare() without a mask keeps the inputs.
+    REQUIRE(engine.prepare(48000.0, 256));
+    buffers.fillNoise(13);
+    engine.reset();
+    playAll();
+    CHECK(deviationFromDirect(*irs, buffers, 0x07, kLength, peak) <= 1.0e-3);
+
+    // A new rate prepares from scratch with the mask: the IR is synthesised again (here on the
+    // calling thread, no thread runs).
+    const std::uint64_t synthesesBefore = engine.status().syntheses;
+    REQUIRE(engine.prepare(96000.0, 512, 0x03));
+    CHECK(engine.status().syntheses == synthesesBefore + 1);
+    CHECK(engine.impulseResponses() != irs);
+
+    // The configuration must name a source.
+    EngineConfig none = cpuConfig(2, 1);
+    none.activeInputs = 0x04;
+    CHECK_THROWS_AS(Engine(none), std::invalid_argument);
+}
+
 TEST_CASE("stop() and start() with unchanged inputs keep the IR and Ready and do not trace again (P3-Q12)",
           "[engine][idle]")
 {
@@ -1775,6 +1947,19 @@ int activeSlots(const EmitterLayout& layout)
     return static_cast<int>(std::count_if(layout.slots.begin(), layout.slots.end(),
                                           [](const SourceSlot& slot) { return slot.active; }));
 }
+
+/** Paths of the set with a non-zero sample (the ones a sparse kernel set stores). */
+int nonZeroPaths(const ImpulseResponseSet& irs)
+{
+    int count = 0;
+    for (int r = 0; r < irs.numReceivers; ++r)
+        for (int s = 0; s < irs.numSources; ++s)
+        {
+            const float* h = irs.path(r, s);
+            count += std::any_of(h, h + irs.length, [](float v) { return v != 0.0f; }) ? 1 : 0;
+        }
+    return count;
+}
 } // namespace
 
 TEST_CASE("Memory budget with occupied paths: 8 x 2 at 192 kHz, 2 active slots keep the whole IR, 16 paths are shortened",
@@ -1815,7 +2000,7 @@ TEST_CASE("Memory budget with occupied paths: 8 x 2 at 192 kHz, 2 active slots k
     INFO(a.error);
     REQUIRE(a.status == SimulationStatus::Ready);
     const ImpulseResponseSet& irsTwo = *a.impulseResponses;
-    CHECK(Convolver::storedPathCount(irsTwo) == 4);
+    CHECK(nonZeroPaths(irsTwo) == 4);
     CHECK_FALSE(a.irTruncated);
     CHECK_FALSE(engine.status().irTruncated);
     CHECK(budgetUse(4, irsTwo.length) <= budget);
@@ -1825,7 +2010,7 @@ TEST_CASE("Memory budget with occupied paths: 8 x 2 at 192 kHz, 2 active slots k
     INFO(b.error);
     REQUIRE(b.status == SimulationStatus::Ready);
     const ImpulseResponseSet& irsAll = *b.impulseResponses;
-    CHECK(Convolver::storedPathCount(irsAll) == kBudgetPaths);
+    CHECK(nonZeroPaths(irsAll) == kBudgetPaths);
     CHECK(b.irTruncated);
     CHECK(engine.status().irTruncated);
     INFO("16-path IR " << irsAll.length << " samples");

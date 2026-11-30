@@ -34,14 +34,28 @@ private:
     std::size_t size_ = 0;
 };
 
-/** Time-domain input of all sources: power-of-two ring indexed by the absolute sample time. */
+/**
+ * Sources with an input (Convolver limits, review R4a-M1): only they have a row in the input ring
+ * and in the frequency-domain delay lines. Rows are dense and follow the source order.
+ */
+struct InputMap
+{
+    int count = 0;                 // sources with an input (rows)
+    int rowOf[kMaxSources] {};     // row of source s, -1 = no input (silent source)
+    int sourceOf[kMaxSources] {};  // source of row i < count
+
+    /** Map of the sources in `mask` among the first numSources (bit s = source s). */
+    static InputMap of(std::uint32_t mask, int numSources) noexcept;
+};
+
+/** Time-domain input of the sources with an input: power-of-two ring indexed by the absolute sample time. */
 struct InputRing
 {
-    std::vector<float> samples; // numSources x size
+    std::vector<float> samples; // rows (InputMap::count) x size
     std::int64_t size = 0;
 
-    float* channel(int source) noexcept { return samples.data() + source * size; }
-    const float* channel(int source) const noexcept { return samples.data() + source * size; }
+    float* channel(int row) noexcept { return samples.data() + row * size; }
+    const float* channel(int row) const noexcept { return samples.data() + row * size; }
 };
 
 /** The partition spectra a kernel set holds for one stage; partitions == 0: no part. */
@@ -61,9 +75,10 @@ struct StageKernels
  * complete at time (j + 1) B; its work (forward FFT per source, complex multiply-accumulate per
  * path and partition, inverse FFT per receiver) is spread over the B / 64 ticks up to (j + 2) B,
  * which is exactly when its B output samples [(j + 2) B, (j + 3) B) start. One frequency-domain
- * delay line per source serves both kernel slots (old and new set during a crossfade). The
- * multiply-accumulates run only for the stored paths of a slot's set, the inverse FFTs only for
- * receivers with at least one stored path; the outputs of other receivers are never written.
+ * delay line per source with an input serves both kernel slots (old and new set during a
+ * crossfade). The multiply-accumulates run only for the stored paths of a slot's set whose source
+ * has an input, the inverse FFTs only for receivers with at least one stored path; the outputs of
+ * other receivers are never written.
  */
 class FftStage
 {
@@ -76,7 +91,15 @@ public:
     FftStage& operator=(const FftStage&) = delete;
 
     /** Allocates for the largest layout this stage will see. Not real-time. */
-    bool prepare(const StageLayout& maxLayout, int numSources, int numReceivers);
+    bool prepare(const StageLayout& maxLayout, const InputMap& inputs, int numReceivers);
+
+    /** Not real-time: a zeroed delay line for `rows` sources with an input (may throw bad_alloc). */
+    AlignedFloats makeDelayLine(int rows) const;
+    /**
+     * Not real-time, not concurrently with tick(): takes over `delayLine` (from makeDelayLine with
+     * inputs.count rows) and forgets all blocks as reset() does. Never throws.
+     */
+    void setInputs(const InputMap& inputs, AlignedFloats delayLine) noexcept;
 
     int blockSize() const noexcept { return blockSize_; }
     int maxPartitions() const noexcept { return maxPartitions_; }
@@ -122,7 +145,7 @@ private:
         bool alive[kSlots] {};     // cleared when the slot's set is replaced mid-window
         int numSteps = 0;
         int nextStep = 0;
-        Cursor cursor;             // slot step at nextStep (once nextStep >= numSources)
+        Cursor cursor;             // slot step at nextStep (once nextStep >= inputs_.count)
         double totalCost = 0.0;
         double doneCost = 0.0;
     };
@@ -135,7 +158,7 @@ private:
     void runStep(int step, const InputRing& input) noexcept;
     void finishWindow() noexcept;
 
-    float* fdl(int source, std::int64_t block) noexcept;
+    float* fdl(int row, std::int64_t block) noexcept;
     float* accumulator(int slot, int receiver) noexcept;
     float* output(int slot, int receiver, int half) noexcept;
     const float* output(int slot, int receiver, int half) const noexcept;
@@ -145,12 +168,12 @@ private:
     int fftSize_ = 0;
     int ticksPerBlock_ = 0;
     int maxPartitions_ = 0;
-    int numSources_ = 0;
+    InputMap inputs_;           // sources with an input: the rows of fdl_ and of the input ring
     int numReceivers_ = 0;
     double fftCost_ = 0.0;
     double macCost_ = 0.0;
 
-    AlignedFloats fdl_;         // numSources x maxPartitions x 2B
+    AlignedFloats fdl_;         // inputs_.count x maxPartitions x 2B
     AlignedFloats accumulators_; // kSlots x numReceivers x 2B
     AlignedFloats outputs_;     // kSlots x numReceivers x 2 halves x B
     AlignedFloats scratch_;     // 2B

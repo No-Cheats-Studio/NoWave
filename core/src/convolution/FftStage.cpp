@@ -46,6 +46,20 @@ AlignedFloats& AlignedFloats::operator=(AlignedFloats&& other) noexcept
     return *this;
 }
 
+// ------------------------------------------------------------------------------------ InputMap
+InputMap InputMap::of(std::uint32_t mask, int numSources) noexcept
+{
+    InputMap map;
+    for (int s = 0; s < kMaxSources; ++s)
+    {
+        const bool input = s < numSources && (mask & (std::uint32_t { 1 } << s)) != 0;
+        map.rowOf[s] = input ? map.count : -1;
+        if (input)
+            map.sourceOf[map.count++] = s;
+    }
+    return map;
+}
+
 // ------------------------------------------------------------------------------------ FftStage
 FftStage::~FftStage()
 {
@@ -53,16 +67,16 @@ FftStage::~FftStage()
         pffft_destroy_setup(setup_);
 }
 
-bool FftStage::prepare(const StageLayout& maxLayout, int numSources, int numReceivers)
+bool FftStage::prepare(const StageLayout& maxLayout, const InputMap& inputs, int numReceivers)
 {
     blockSize_ = maxLayout.blockSize;
     fftSize_ = 2 * blockSize_;
     ticksPerBlock_ = blockSize_ / PartitionPlan::kTickSize;
     maxPartitions_ = maxLayout.partitions;
-    numSources_ = numSources;
+    inputs_ = inputs;
     numReceivers_ = numReceivers;
     if (ticksPerBlock_ < 1 || blockSize_ % PartitionPlan::kTickSize != 0 || maxPartitions_ < 1
-        || numSources < 1 || numReceivers < 1 || numReceivers > kMaxReceivers
+        || inputs.count < 1 || numReceivers < 1 || numReceivers > kMaxReceivers
         || pffft_is_valid_size(fftSize_, PFFFT_REAL) == 0)
         return false;
 
@@ -73,7 +87,7 @@ bool FftStage::prepare(const StageLayout& maxLayout, int numSources, int numRece
         return false;
 
     const auto n = static_cast<std::size_t>(fftSize_);
-    fdl_ = AlignedFloats(static_cast<std::size_t>(numSources) * maxPartitions_ * n);
+    fdl_ = makeDelayLine(inputs.count);
     accumulators_ = AlignedFloats(kSlots * static_cast<std::size_t>(numReceivers) * n);
     outputs_ = AlignedFloats(kSlots * static_cast<std::size_t>(numReceivers) * n);
     scratch_ = AlignedFloats(n);
@@ -85,6 +99,19 @@ bool FftStage::prepare(const StageLayout& maxLayout, int numSources, int numRece
     macCost_ = 1.0;
     reset();
     return true;
+}
+
+AlignedFloats FftStage::makeDelayLine(int rows) const
+{
+    return AlignedFloats(static_cast<std::size_t>(std::max(rows, 0)) * static_cast<std::size_t>(maxPartitions_)
+                         * static_cast<std::size_t>(fftSize_));
+}
+
+void FftStage::setInputs(const InputMap& inputs, AlignedFloats delayLine) noexcept
+{
+    inputs_ = inputs;
+    fdl_ = std::move(delayLine);
+    reset();
 }
 
 void FftStage::transformPartition(const float* taps, int count, float* spectrum, float* scratch,
@@ -115,9 +142,9 @@ void FftStage::clearSlot(int slot) noexcept
     validFrom_[slot] = -1;
 }
 
-float* FftStage::fdl(int source, std::int64_t block) noexcept
+float* FftStage::fdl(int row, std::int64_t block) noexcept
 {
-    const auto index = static_cast<std::size_t>(source) * maxPartitions_
+    const auto index = static_cast<std::size_t>(row) * maxPartitions_
                        + static_cast<std::size_t>(block % maxPartitions_);
     return fdl_.data() + index * fftSize_;
 }
@@ -140,14 +167,14 @@ const float* FftStage::output(int slot, int receiver, int half) const noexcept
            + static_cast<std::size_t>(half) * blockSize_;
 }
 
-// Steps of one block, in order: [forward FFT per source] then, per taking-part slot and receiver
-// with stored paths, [MAC per stored path and partition][inverse FFT].
+// Steps of one block, in order: [forward FFT per source with an input] then, per taking-part slot
+// and receiver with stored paths, [MAC per stored path and partition][inverse FFT].
 void FftStage::beginWindow(std::int64_t block, const StageKernels (&kernels)[kSlots]) noexcept
 {
     window_ = Window {};
     window_.block = block;
-    window_.numSteps = numSources_;
-    window_.totalCost = numSources_ * fftCost_;
+    window_.numSteps = inputs_.count;
+    window_.totalCost = inputs_.count * fftCost_;
     for (int a = 0; a < kSlots; ++a)
     {
         if (kernels[a].partitions <= 0 || kernels[a].receiverPaths == nullptr)
@@ -208,7 +235,7 @@ void FftStage::advanceCursor() noexcept
 
 double FftStage::stepCost(int step) const noexcept
 {
-    if (step < numSources_)
+    if (step < inputs_.count)
         return fftCost_;
     const Cursor& c = window_.cursor;
     if (c.slot >= kSlots)
@@ -221,13 +248,13 @@ void FftStage::runStep(int step, const InputRing& input) noexcept
 {
     const std::int64_t j = window_.block;
     const std::int64_t B = blockSize_;
-    if (step < numSources_)
+    if (step < inputs_.count)
     {
-        // Forward FFT of input samples [jB - B, jB + B) (zero before time 0), for every source:
-        // the delay line stays complete, whichever paths the next set stores.
-        const int s = step;
+        // Forward FFT of input samples [jB - B, jB + B) (zero before time 0), for every source
+        // with an input: the delay line stays complete, whichever paths the next set stores.
+        const int row = step;
         float* frame = scratch_.data();
-        const float* ring = input.channel(s);
+        const float* ring = input.channel(row);
         const std::int64_t mask = input.size - 1;
         for (std::int64_t i = 0; i < 2 * B;)
         {
@@ -244,7 +271,7 @@ void FftStage::runStep(int step, const InputRing& input) noexcept
             std::memcpy(frame + i, ring + at, sizeof(float) * static_cast<std::size_t>(run));
             i += run;
         }
-        pffft_transform(setup_, frame, fdl(s, j), work_.data(), PFFFT_FORWARD);
+        pffft_transform(setup_, frame, fdl(row, j), work_.data(), PFFFT_FORWARD);
         return;
     }
 
@@ -260,18 +287,21 @@ void FftStage::runStep(int step, const InputRing& input) noexcept
     {
         const int path = first + c.term / partitions; // stored path
         const int p = c.term % partitions;
-        const int s = window_.pathSources[a][path];
+        const int row = inputs_.rowOf[window_.pathSources[a][path]];
         const float* h = window_.spectra[a]
                          + (static_cast<std::size_t>(path) * partitions + p) * fftSize_;
         if (c.term == 0)
         {
             // First term (first stored path, p = 0, always a valid block): overwrite.
-            pffft_zconvolve_scale(setup_, fdl(s, j), h, acc, 1.0f);
+            if (row < 0)
+                std::fill(acc, acc + fftSize_, 0.0f); // a source without an input is silent
+            else
+                pffft_zconvolve_scale(setup_, fdl(row, j), h, acc, 1.0f);
             return;
         }
-        if (j - p < 0)
-            return; // block before time 0: silent input
-        pffft_zconvolve_accumulate(setup_, fdl(s, j - p), h, acc, 1.0f);
+        if (j - p < 0 || row < 0)
+            return; // block before time 0, or a source without an input: silent
+        pffft_zconvolve_accumulate(setup_, fdl(row, j - p), h, acc, 1.0f);
         return;
     }
     // Inverse FFT; the last B samples of the circular result are the block's output.

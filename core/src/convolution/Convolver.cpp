@@ -28,6 +28,7 @@ namespace nowave
 using convolution::AlignedFloats;
 using convolution::FftStage;
 using convolution::FirHead;
+using convolution::InputMap;
 using convolution::InputRing;
 using convolution::PartitionPlan;
 using convolution::RetireQueue;
@@ -91,12 +92,20 @@ bool pathIsStored(const float* h, int length) noexcept
     return false;
 }
 
+// The active inputs among the first numSources sources (0 if none).
+std::uint32_t inputMask(std::uint32_t inputs, int numSources) noexcept
+{
+    const std::uint32_t all = numSources >= 32 ? kAllInputs : (std::uint32_t { 1 } << numSources) - 1u;
+    return inputs & all;
+}
+
 bool validLimits(const ConvolverLimits& l) noexcept
 {
     return l.sampleRate >= kMinSampleRate && l.sampleRate <= kMaxSampleRate
            && l.numSources >= 1 && l.numSources <= kMaxSources && l.numReceivers >= 1
            && l.numReceivers <= kMaxReceivers && std::isfinite(l.maxIrSeconds)
-           && l.maxIrSeconds > 0.0 && l.maxIrSeconds <= kMaxIrSeconds;
+           && l.maxIrSeconds > 0.0 && l.maxIrSeconds <= kMaxIrSeconds
+           && inputMask(l.activeInputs, l.numSources) != 0;
 }
 } // namespace
 
@@ -130,8 +139,9 @@ struct Convolver::Impl
     std::atomic<std::uint64_t> audible { 0 }; // tag of the fading-in or playing set
 
     // ---- audio thread
+    InputMap inputs;                // sources with an input (rows of the ring and delay lines)
     InputRing ring;
-    FirHead head;
+    FirHead head;                   // all numSources (small); sources without an input stay unread
     KernelSet* slots[FftStage::kSlots] {};
     int active = 0;                 // slot that plays; the other one is incoming (or empty)
     KernelSet* heldBack = nullptr;  // retired set waiting for room in the retire queue
@@ -271,10 +281,11 @@ struct Convolver::Impl
         const std::int64_t mask = ring.size - 1;
         const std::int64_t at = time & mask;
         const std::int64_t first = std::min<std::int64_t>(n, ring.size - at);
-        for (int s = 0; s < limits.numSources; ++s)
+        for (int row = 0; row < inputs.count; ++row)
         {
+            const int s = inputs.sourceOf[row];
             const float* x = in[s] + offset;
-            float* r = ring.channel(s);
+            float* r = ring.channel(row);
             std::memcpy(r + at, x, sizeof(float) * static_cast<std::size_t>(first));
             if (first < n)
                 std::memcpy(r, x + first, sizeof(float) * static_cast<std::size_t>(n - first));
@@ -301,6 +312,8 @@ struct Convolver::Impl
                 continue;
             for (int i = first; i < last; ++i)
             {
+                if (inputs.rowOf[pathSources[i]] < 0)
+                    continue; // a source without an input is silent
                 const float* taps = set->data_.get()
                                     + static_cast<std::size_t>(i) * Convolver::kHeadLength;
                 FirHead::accumulate(taps, set->headLength_, head.segment(pathSources[i]), y, n);
@@ -372,6 +385,8 @@ bool Convolver::prepare(const ConvolverLimits& limits)
         return false;
 
     m.limits = limits;
+    m.limits.activeInputs = inputMask(limits.activeInputs, limits.numSources);
+    m.inputs = InputMap::of(m.limits.activeInputs, limits.numSources);
     m.maxIrLength = static_cast<int>(std::ceil(limits.maxIrSeconds * limits.sampleRate - 1e-6));
     const long fade = std::lround(kCrossfadeSeconds * limits.sampleRate);
     m.fadeLength = std::max(1, static_cast<int>(fade));
@@ -381,7 +396,7 @@ bool Convolver::prepare(const ConvolverLimits& limits)
     for (const auto& layout : m.maxPlan.stages)
     {
         auto stage = std::make_unique<FftStage>();
-        if (!stage->prepare(layout, limits.numSources, limits.numReceivers))
+        if (!stage->prepare(layout, m.inputs, limits.numReceivers))
         {
             m.stages.clear();
             return false;
@@ -395,7 +410,7 @@ bool Convolver::prepare(const ConvolverLimits& limits)
     while (ringSize < 3 * static_cast<std::int64_t>(largestBlock) + 2 * kTick)
         ringSize <<= 1;
     m.ring.size = ringSize;
-    m.ring.samples.assign(static_cast<std::size_t>(ringSize) * limits.numSources, 0.0f);
+    m.ring.samples.assign(static_cast<std::size_t>(ringSize) * static_cast<std::size_t>(m.inputs.count), 0.0f);
     m.head.prepare(limits.numSources);
     m.mix.assign(static_cast<std::size_t>(FftStage::kSlots) * limits.numReceivers * kTick, 0.0f);
 
@@ -405,6 +420,40 @@ bool Convolver::prepare(const ConvolverLimits& limits)
     m.fadeStart = -1;
     m.audible.store(0, std::memory_order_release);
     m.prepared = true;
+    return true;
+}
+
+bool Convolver::setActiveInputs(std::uint32_t inputs)
+{
+    Impl& m = *impl_;
+    if (!m.prepared)
+        return false;
+    const std::uint32_t mask = inputMask(inputs, m.limits.numSources);
+    if (mask == 0)
+        return false;
+    if (mask == m.limits.activeInputs)
+        return true;
+
+    // Allocate everything first: a std::bad_alloc leaves the convolver as it was.
+    const InputMap map = InputMap::of(mask, m.limits.numSources);
+    std::vector<AlignedFloats> delayLines;
+    delayLines.reserve(m.stages.size());
+    for (const auto& stage : m.stages)
+        delayLines.push_back(stage->makeDelayLine(map.count));
+    std::vector<float> ring(static_cast<std::size_t>(m.ring.size) * static_cast<std::size_t>(map.count), 0.0f);
+
+    // Commit (no throw from here): as reset(), with the new rows. The kernel sets stay.
+    if (m.phase != ConvolverPhase::Idle)
+        m.switchToIncoming(); // without input history the new set is complete at once
+    m.publishAudible(m.active);
+    for (std::size_t k = 0; k < m.stages.size(); ++k)
+        m.stages[k]->setInputs(map, std::move(delayLines[k]));
+    m.ring.samples.swap(ring);
+    m.inputs = map;
+    m.limits.activeInputs = mask;
+    m.time = 0;
+    m.fadeStart = -1;
+    m.head.reset();
     return true;
 }
 
@@ -503,20 +552,6 @@ std::unique_ptr<KernelSet> Convolver::makeKernels(const ImpulseResponseSet& irs)
             }
         }
     return set;
-}
-
-int Convolver::storedPathCount(const ImpulseResponseSet& irs) noexcept
-{
-    if (irs.empty())
-        return 0;
-    const auto paths = static_cast<std::size_t>(irs.numPaths());
-    if (irs.data.size() < paths * static_cast<std::size_t>(irs.length))
-        return 0;
-    int count = 0;
-    for (int r = 0; r < irs.numReceivers; ++r)
-        for (int s = 0; s < irs.numSources; ++s)
-            count += pathIsStored(irs.path(r, s), irs.length) ? 1 : 0;
-    return count;
 }
 
 bool Convolver::submit(std::unique_ptr<KernelSet> kernels, std::uint64_t tag)

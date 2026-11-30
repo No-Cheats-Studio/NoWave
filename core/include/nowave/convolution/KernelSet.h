@@ -41,16 +41,6 @@ public:
 
     /** Paths in the path list: those with at least one non-zero sample (0 .. sources x receivers). */
     int storedPaths() const noexcept { return static_cast<int>(pathSources_.size()); }
-    /** True if the path from `source` to `receiver` is in the path list. */
-    bool hasPath(int receiver, int source) const noexcept
-    {
-        if (receiver < 0 || receiver >= numReceivers_ || receiverPaths_.empty())
-            return false;
-        for (int i = receiverPaths_[receiver]; i < receiverPaths_[receiver + 1]; ++i)
-            if (pathSources_[i] == source)
-                return true;
-        return false;
-    }
 
     /** Number of KernelSet objects alive in the process (diagnostics and tests). */
     static int liveCount() noexcept;

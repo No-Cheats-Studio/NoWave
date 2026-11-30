@@ -24,12 +24,22 @@ struct EngineConfig
     int numReceivers = 1;              // audio outputs, 1 .. kMaxReceivers
     double maxIrSeconds = kMaxIrSeconds; // longest impulse response, (0, kMaxIrSeconds]
     /**
+     * Sources with an audio input, bit s = source s (bits from numSources on are ignored, at least
+     * one of the others must be set; prepare() may change it). The convolver keeps an FFT delay
+     * line only for these, about 2 floats per IR sample each (with maxIrSeconds = 10 s about
+     * 3.8 MB per source at 48 kHz); the input of the other sources is ignored and their paths
+     * sound silent (review R4a-M1: the plugin gives the slots of a sidechain an input only while
+     * its bus has channels). The IR set keeps numSources x numReceivers paths either way.
+     */
+    std::uint32_t activeInputs = ~std::uint32_t { 0 };
+    /**
      * Memory of the impulse responses (decision E2, review R1-W4): the IR length is chosen so that
      * Engine::kIrCopies IR sets of numSources x numReceivers paths plus Engine::kMaxLiveKernelSets
      * kernel sets (partition spectra, about twice the IR size) of the occupied paths fit. Occupied
      * are the paths of the active sources to the receivers (P3-05); silent paths of inactive slots
      * or missing emitters cost no kernel memory. Longer IRs are shortened and flagged
-     * (EngineStatus::irTruncated). The FFT delay lines of the convolver are not counted. Kernel
+     * (EngineStatus::irTruncated). The FFT delay lines of the convolver (activeInputs) are not
+     * counted. Kernel
      * sets of an earlier IR with more occupied paths may stay alive beside the new ones until
      * their crossfade has ended.
      */

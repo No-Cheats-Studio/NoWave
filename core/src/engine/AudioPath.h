@@ -19,6 +19,7 @@ struct AudioLayout
     int numSources = 1;
     int numReceivers = 1;
     double maxIrSeconds = kMaxIrSeconds;
+    std::uint32_t activeInputs = kAllInputs; // sources with an input (ConvolverLimits::activeInputs)
 };
 
 /**
@@ -58,6 +59,13 @@ public:
     bool prepare(const AudioLayout& layout);
     /** Only the block size (the convolver works with any block size). */
     void setMaxBlockSize(int maxBlockSize) noexcept;
+    /**
+     * Not real-time; like prepare() never concurrently with process() or reset(). Only the sources
+     * with an input (Convolver::setActiveInputs()): the kernel sets stay, the input history is
+     * forgotten. False (unchanged) if not prepared or no source of the layout is in `inputs`.
+     * May throw std::bad_alloc (unchanged).
+     */
+    bool setActiveInputs(std::uint32_t inputs);
 
     /**
      * Non-real-time. Builds the kernels and submits them with `tag` (see audibleTag()); the audio

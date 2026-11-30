@@ -19,6 +19,8 @@ add_library(nowave_test_support STATIC
     support/Shoebox.cpp
     support/Shoebox.h
     support/AllocationCounter.h
+    support/ProcessMemory.cpp
+    support/ProcessMemory.h
 )
 target_include_directories(nowave_test_support PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(nowave_test_support PRIVATE nowave_compile_options)

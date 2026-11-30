@@ -32,6 +32,17 @@ constexpr float kRotationChangeDeltaDeg = 1.0f;  // angle between the old and th
 constexpr auto kDebounce = std::chrono::milliseconds(40);
 constexpr double kIrDynamicRangeDb = 60.0;       // IR ends 60 dB below the maximum (E2)
 
+// Idle load while a second kernel set lives (review R4a-M3): a processing audio thread ends the
+// longest switch (warm-up at the lowest rate plus the crossfade, about 0.77 s) well within
+// kFadeOutLimit. A second set that lives longer means the host does not call process(): the poll
+// interval then doubles from kDebounce up to kMaxFadeOutPoll. Input changes wake the thread at once.
+constexpr auto kFadeOutMargin = std::chrono::milliseconds(250);
+constexpr auto kFadeOutLimit = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                   std::chrono::duration<double>((Convolver::kMaxWarmUpSamples / kMinSampleRate)
+                                                                 + Convolver::kCrossfadeSeconds))
+                               + kFadeOutMargin;
+constexpr auto kMaxFadeOutPoll = std::chrono::milliseconds(1000);
+
 static_assert(Engine::kMaxLiveKernelSets == AudioPath::kMaxLiveKernelSets);
 
 glm::vec3 axisOf(const Emitter& emitter) noexcept
@@ -350,6 +361,9 @@ void SimulationLoop::run()
 {
     simulationThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     std::uint64_t seenGeneration = 0; // inputGeneration starts at 1: the first round passes
+    using Clock = std::chrono::steady_clock;
+    std::optional<Clock::time_point> fadingSince; // a second kernel set lives since then
+    Clock::duration fadePoll = kDebounce;
     while (true)
     {
         bool changed = false;
@@ -362,14 +376,33 @@ void SimulationLoop::run()
             const auto workPending = [&]
             { return stopRequested || inputGeneration != seenGeneration || resynthesisRequested; };
             // Idle load (review R2-5b): with at most one kernel set alive there is nothing to
-            // free, so sleep until notified; otherwise poll for faded-out sets as before.
+            // free, so sleep until notified; otherwise poll for faded-out sets, every kDebounce
+            // during a switch and ever more rarely once it lasts longer than any switch can
+            // (R4a-M3: the host stopped calling process(), the set waits for the audio thread).
             if (audio->liveKernelSets() <= 1)
+            {
+                fadingSince.reset();
+                fadePoll = kDebounce;
                 wake.wait(lock, workPending);
+            }
             else
-                wake.wait_for(lock, kDebounce, workPending);
+            {
+                const Clock::time_point now = Clock::now();
+                if (!fadingSince)
+                    fadingSince = now;
+                else if (now - *fadingSince >= kFadeOutLimit)
+                    fadePoll = std::min<Clock::duration>(2 * fadePoll, kMaxFadeOutPoll);
+                wake.wait_for(lock, fadePoll, workPending);
+            }
             testing::noteSimulationWakeup();
             if (stopRequested)
                 break;
+            if (workPending())
+            {
+                // A pass may hand a new set over: its switch gets the full time again.
+                fadingSince.reset();
+                fadePoll = kDebounce;
+            }
             changed = inputGeneration != seenGeneration;
             if (changed)
             {
@@ -1000,7 +1033,7 @@ bool SimulationLoop::fallBackToCpu(const std::string& reason)
 
 // Longest IR (samples per path) whose memory fits the budget (decision E2, review R1-W4, P3-05):
 // kIrCopies IR sets of all configured paths (the IR set format is dense) plus kMaxLiveKernelSets
-// kernel sets of the occupied paths (sparse sets store only those, Convolver::storedPathCount()):
+// kernel sets of the occupied paths (sparse sets store only paths with a non-zero sample):
 //   kIrCopies * S * R * L * 4 B + kMaxLiveKernelSets * kernelSetBytes(occupiedPaths, L).
 // occupiedPaths bounds the stored paths of the coming set (an all-zero traced path is not stored
 // either). Each pass stays within the budget; kernel sets of an earlier pass with more occupied

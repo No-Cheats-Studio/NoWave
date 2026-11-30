@@ -2,13 +2,15 @@
 // convolution for all IR lengths, block sizes and sample rates, zero latency, the linear 25 ms
 // crossfade, allocation freedom of the audio thread and the lock-free kernel handover under
 // stress. Phase-3 plan, P3-03: sparse kernel sets ([sparse]: only non-zero paths are stored) and
-// the tag per set ([serial]: audibleTag()). All tests use only the public interface (Convolver,
-// KernelSet).
+// the tag per set ([serial]: audibleTag()). P3-08b: sources with an input ([inputs]: delay lines
+// only for them, the measured memory, setActiveInputs()). All tests use only the public interface
+// (Convolver, KernelSet).
 
 #include <nowave/ImpulseResponseSet.h>
 #include <nowave/convolution/Convolver.h>
 
 #include "support/AllocationCounter.h"
+#include "support/ProcessMemory.h"
 
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -1058,16 +1060,9 @@ TEST_CASE("A sparse set sounds like the dense convolution with its zero paths",
         const auto kernels = conv.makeKernels(irs);
         REQUIRE(kernels != nullptr);
         INFO(c.name);
+        // The count and the equality below with every source fed pin the path list down: a
+        // missing listed path or a wrong one changes the output, an extra one the count.
         CHECK(kernels->storedPaths() == static_cast<int>(c.paths.size()));
-        CHECK(Convolver::storedPathCount(irs) == static_cast<int>(c.paths.size()));
-        for (int r = 0; r < c.receivers; ++r)
-            for (int s = 0; s < c.sources; ++s)
-            {
-                const bool listed = std::any_of(c.paths.begin(), c.paths.end(),
-                                                [&](const PathIndex& p)
-                                                { return p.receiver == r && p.source == s; });
-                CHECK(kernels->hasPath(r, s) == listed);
-            }
         CHECK(kernels->memoryBytes()
               == Convolver::kernelSetBytes(static_cast<int>(c.paths.size()), c.length));
 
@@ -1138,17 +1133,18 @@ TEST_CASE("Sparse sets hold memory only for their stored paths", "[convolution][
     CHECK(sparse->memoryBytes() < dense->memoryBytes() / 4);
 
     // Exactly zero is empty (also -0.0f); any other value keeps the path, however small.
-    ImpulseResponseSet edge;
-    edge.sampleRate = rate;
-    edge.resize(2, 8, 1000);
-    edge.path(0, 3)[500] = -0.0f;
-    edge.path(1, 7)[999] = 1e-30f;
-    CHECK(Convolver::storedPathCount(edge) == 1);
-    const auto edgeSet = conv.makeKernels(edge);
-    REQUIRE(edgeSet != nullptr);
-    CHECK(edgeSet->storedPaths() == 1);
-    CHECK(edgeSet->hasPath(1, 7));
-    CHECK_FALSE(edgeSet->hasPath(0, 3));
+    ImpulseResponseSet negativeZero;
+    negativeZero.sampleRate = rate;
+    negativeZero.resize(2, 8, 1000);
+    negativeZero.path(0, 3)[500] = -0.0f;
+    const auto negativeZeroSet = conv.makeKernels(negativeZero);
+    REQUIRE(negativeZeroSet != nullptr);
+    CHECK(negativeZeroSet->storedPaths() == 0);
+    ImpulseResponseSet tiny = negativeZero;
+    tiny.path(1, 7)[999] = 1e-30f;
+    const auto tinySet = conv.makeKernels(tiny);
+    REQUIRE(tinySet != nullptr);
+    CHECK(tinySet->storedPaths() == 1);
 
     ImpulseResponseSet zeros;
     zeros.sampleRate = rate;
@@ -1157,7 +1153,6 @@ TEST_CASE("Sparse sets hold memory only for their stored paths", "[convolution][
     REQUIRE(zeroSet != nullptr);
     CHECK(zeroSet->storedPaths() == 0);
     CHECK(zeroSet->memoryBytes() == 0);
-    CHECK(Convolver::storedPathCount(zeros) == 0);
     CHECK(Convolver::kernelSetBytes(3, 0) == 0);
 }
 
@@ -1363,4 +1358,192 @@ TEST_CASE("A set replaced while waiting never reports its tag", "[convolution][s
     std::vector<std::uint64_t> distinct = seen;
     distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
     CHECK(distinct == std::vector<std::uint64_t> { 0, 1, 3, 4, 6 });
+}
+
+// -------------------------------------------- sources with an input (P3-08b, review R4a-M1)
+namespace
+{
+// Runs a convolver with every input (`all`, the reference) and one with fewer inputs (`some`)
+// over the same blocks. `some` gets noise on every source, `all` only on the sources in `fed`
+// (silence elsewhere), so a source without an input must sound silent. Records the largest
+// |some - all| and the peak of `all`, and counts the heap use of some.process().
+class InputPair
+{
+public:
+    static constexpr int kSources = 8;
+    static constexpr int kReceivers = 2;
+    static constexpr int kMaxBlock = 8192;
+
+    InputPair(Convolver& all, Convolver& some)
+        : inAll(kSources * kMaxBlock), inSome(kSources * kMaxBlock), outAll(kReceivers * kMaxBlock),
+          outSome(kReceivers * kMaxBlock), all_(all), some_(some)
+    {
+    }
+
+    void run(std::uint32_t fed, int samples, BlockSizes& sizes)
+    {
+        const float* pa[kSources];
+        const float* ps[kSources];
+        float* oa[kReceivers];
+        float* os[kReceivers];
+        for (int s = 0; s < kSources; ++s)
+        {
+            pa[s] = inAll.data() + s * kMaxBlock;
+            ps[s] = inSome.data() + s * kMaxBlock;
+        }
+        for (int r = 0; r < kReceivers; ++r)
+        {
+            oa[r] = outAll.data() + r * kMaxBlock;
+            os[r] = outSome.data() + r * kMaxBlock;
+        }
+        for (int done = 0; done < samples;)
+        {
+            const int n = std::min(sizes.next(), samples - done);
+            for (int s = 0; s < kSources; ++s)
+                for (int i = 0; i < n; ++i)
+                {
+                    const float v = noiseAt(500u + static_cast<std::uint64_t>(s), position + i);
+                    inSome[static_cast<std::size_t>(s * kMaxBlock + i)] = v;
+                    inAll[static_cast<std::size_t>(s * kMaxBlock + i)] = ((fed >> s) & 1u) != 0 ? v : 0.0f;
+                }
+            all_.process(pa, oa, n);
+            {
+                test::ScopedAllocationCounter counter;
+                some_.process(ps, os, n);
+                heapUse += counter.allocations() + counter.deallocations();
+            }
+            for (int r = 0; r < kReceivers; ++r)
+                for (int i = 0; i < n; ++i)
+                {
+                    const double a = oa[r][i];
+                    maxError = std::max(maxError, std::abs(static_cast<double>(os[r][i]) - a));
+                    peak = std::max(peak, std::abs(a));
+                }
+            position += n;
+            done += n;
+        }
+    }
+
+    double maxError = 0.0;
+    double peak = 0.0;
+    std::size_t heapUse = 0;
+    std::int64_t position = 0;
+
+private:
+    std::vector<float> inAll, inSome, outAll, outSome;
+    Convolver& all_;
+    Convolver& some_;
+};
+} // namespace
+
+TEST_CASE("Active inputs: a source without an input is silent, the others sound as with every input",
+          "[convolution][inputs]")
+{
+    const double rate = 48000.0;
+    const auto irs = makeSet(rate, 2, 8, 6000, 401); // all 16 paths carry an impulse response
+    constexpr std::uint32_t kFed = 0b00100011u;     // sources 0, 1 and 5
+    Convolver all;
+    Convolver some;
+    REQUIRE(all.prepare({ rate, 8, 2, 0.25 }));
+    REQUIRE(some.prepare({ rate, 8, 2, 0.25, kFed | 0xff00u })); // bits from numSources on are ignored
+    CHECK(all.limits().activeInputs == 0xffu);
+    CHECK(some.limits().activeInputs == kFed);
+    REQUIRE(all.submit(all.makeKernels(irs)));
+    REQUIRE(some.submit(some.makeKernels(irs)));
+
+    InputPair pair(all, some);
+    BlockSizes sizes = BlockSizes::random(402);
+    pair.run(kFed, 30000, sizes);
+    INFO("max deviation " << pair.maxError << ", peak " << pair.peak);
+    CHECK(pair.peak > 1.0);
+    CHECK(pair.maxError <= 1e-6 * pair.peak);
+    CHECK(pair.heapUse == 0);
+
+    // At least one of the sources must have an input.
+    Convolver none;
+    CHECK_FALSE(none.prepare({ rate, 8, 2, 0.25, 0u }));
+    CHECK_FALSE(none.prepare({ rate, 2, 1, 0.25, 0b100u })); // only a source beyond numSources
+    CHECK_FALSE(none.isPrepared());
+    CHECK_FALSE(none.setActiveInputs(0b1u)); // not prepared
+}
+
+TEST_CASE("setActiveInputs() keeps the kernel sets and plays on as after reset(), also mid-switch",
+          "[convolution][inputs]")
+{
+    const double rate = 48000.0;
+    const auto setA = makeSet(rate, 2, 8, 6000, 411);
+    const auto setB = makeSet(rate, 2, 8, 6000, 412);
+    Convolver all;
+    Convolver some;
+    REQUIRE(all.prepare({ rate, 8, 2, 0.25 }));
+    REQUIRE(some.prepare({ rate, 8, 2, 0.25, 0b11u })); // the main input of the plugin only
+    REQUIRE(all.submit(all.makeKernels(setA), 1));
+    REQUIRE(some.submit(some.makeKernels(setA), 1));
+    InputPair pair(all, some);
+    BlockSizes sizes = BlockSizes::random(413);
+    pair.run(0b11u, 20000, sizes);
+    CHECK(some.audibleTag() == 1);
+
+    // A new set starts its warm-up; the inputs change in the middle of the switch (a sidechain
+    // bus gets channels: prepareToPlay). The reference forgets its history at the same sample.
+    REQUIRE(all.submit(all.makeKernels(setB), 2));
+    REQUIRE(some.submit(some.makeKernels(setB), 2));
+    pair.run(0b11u, 300, sizes);
+    REQUIRE(some.phase() == ConvolverPhase::WarmingUp);
+    REQUIRE(some.setActiveInputs(0xffu));
+    all.reset();
+    CHECK(some.limits().activeInputs == 0xffu);
+    CHECK(some.phase() == ConvolverPhase::Idle);
+    CHECK(some.audibleTag() == 2); // the incoming set plays at once, as after reset()
+    CHECK(some.liveKernelSets() == all.liveKernelSets());
+    pair.run(0xffu, 20000, sizes); // from the first sample on: no gap, no fade from silence
+
+    // Back to one input; an unchanged mask changes nothing (the history stays).
+    REQUIRE(some.setActiveInputs(0b1u));
+    all.reset();
+    pair.run(0b1u, 10000, sizes);
+    REQUIRE(some.setActiveInputs(0b1u | 0x100u)); // same inputs: no reset, so no reset() in `all`
+    pair.run(0b1u, 10000, sizes);
+    INFO("max deviation " << pair.maxError << ", peak " << pair.peak);
+    CHECK(pair.peak > 1.0);
+    CHECK(pair.maxError <= 1e-6 * pair.peak);
+    CHECK(pair.heapUse == 0);
+
+    // Rejected masks leave everything as it was.
+    CHECK_FALSE(some.setActiveInputs(0u));
+    CHECK_FALSE(some.setActiveInputs(0x100u)); // no source of the 8
+    CHECK(some.limits().activeInputs == 0b1u);
+    pair.run(0b1u, 5000, sizes);
+    CHECK(pair.maxError <= 1e-6 * pair.peak);
+}
+
+TEST_CASE("Memory of Convolver::prepare grows with the sources that have an input (R4a-M1)",
+          "[convolution][inputs][memory]")
+{
+    if (!test::processMemoryBytes())
+        SKIP("the system reports no process memory");
+    const auto prepared = [](const ConvolverLimits& limits)
+    {
+        const std::size_t before = *test::processMemoryBytes();
+        Convolver conv;
+        REQUIRE(conv.prepare(limits));
+        const std::size_t after = *test::processMemoryBytes();
+        return after > before ? static_cast<double>(after - before) / 1.0e6 : 0.0;
+    };
+    for (const double rate : { 48000.0, 192000.0 })
+    {
+        const double twoByTwo = prepared({ rate, 2, 2, kMaxIrSeconds });
+        const double allEight = prepared({ rate, 8, 2, kMaxIrSeconds });
+        const double mainOnly = prepared({ rate, 8, 2, kMaxIrSeconds, 0b11u });
+        const double withSidechain = prepared({ rate, 8, 2, kMaxIrSeconds, 0b1111u });
+        WARN("Convolver::prepare at " << rate << " Hz, 10 s: 2x2 " << twoByTwo << " MB, 8x2 all inputs "
+                                      << allEight << " MB, 8x2 main input " << mainOnly
+                                      << " MB, 8x2 main + 1 sidechain " << withSidechain << " MB");
+        // 8 x 2 with the 2 slots of the main input costs what 2 x 2 costs; every further input
+        // pair adds its delay lines (about 2 floats per IR sample per source).
+        CHECK(mainOnly <= 1.1 * twoByTwo + 1.0);
+        CHECK(allEight >= 2.8 * mainOnly);
+        CHECK(withSidechain >= 1.6 * mainOnly);
+        CHECK(withSidechain <= 2.4 * mainOnly);
+    }
 }
