@@ -196,6 +196,7 @@ void SimulationLoop::setScene(std::shared_ptr<const RoomMesh> scene)
         const std::lock_guard<std::mutex> lock(inputMutex);
         inputs.scene = std::move(scene);
         ++inputGeneration;
+        testing::noteSimulationInput(); // test hook (P3-17), see run()
     }
     wake.notify_all();
 }
@@ -235,6 +236,7 @@ bool SimulationLoop::storeEmitters(std::span<const Emitter> sources, std::span<c
         const std::lock_guard<std::mutex> lock(inputMutex);
         inputs.emitters = std::move(layout);
         ++inputGeneration;
+        testing::noteSimulationInput(); // test hook (P3-17), see run()
     }
     wake.notify_all();
     return true;
@@ -246,6 +248,7 @@ void SimulationLoop::setSettings(const SimulationSettings& settings)
         const std::lock_guard<std::mutex> lock(inputMutex);
         inputs.settings = clamped(settings);
         ++inputGeneration;
+        testing::noteSimulationInput(); // test hook (P3-17), see run()
     }
     wake.notify_all();
 }
@@ -266,6 +269,7 @@ void SimulationLoop::setDevice(const DeviceId& device)
         wantedDevice = device;
         ++deviceGeneration;
         ++inputGeneration;
+        testing::noteSimulationInput(); // test hook (P3-17), see run()
     }
     wake.notify_all();
 }
@@ -375,6 +379,10 @@ void SimulationLoop::run()
             std::unique_lock<std::mutex> lock(inputMutex);
             const auto workPending = [&]
             { return stopRequested || inputGeneration != seenGeneration || resynthesisRequested; };
+            // Test hook (P3-17): nothing due, so every change so far is taken and its pass is over;
+            // the setters count the changes under the same lock.
+            if (!workPending())
+                testing::noteSimulationIdle();
             // Idle load (review R2-5b): with at most one kernel set alive there is nothing to
             // free, so sleep until notified; otherwise poll for faded-out sets, every kDebounce
             // during a switch and ever more rarely once it lasts longer than any switch can

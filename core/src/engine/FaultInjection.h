@@ -6,6 +6,9 @@
 // Counters (phase 3, P3-02): the simulation threads count how often they wake up (idle load,
 // review R2-5b) and how many sources they hand to the raytracer (inactive slots are not traced).
 // Counting only, process-wide, one relaxed atomic increment per event; safe in release builds.
+// P3-17: they also count the input changes and note which of them a thread has fully handled, so
+// that tests wait for an idle thread instead of guessing it from timings (one atomic operation per
+// input change or idle moment, under the input lock).
 #pragma once
 
 #include <cstdint>
@@ -32,6 +35,21 @@ void injectFault(FaultPoint point);
 void noteSimulationWakeup() noexcept;
 /** Wake-ups of all simulation threads since the process started. Any thread. */
 std::uint64_t simulationWakeups() noexcept;
+
+/** An input of a simulation changed (scene, emitters, settings, device); under its input lock. */
+void noteSimulationInput() noexcept;
+/**
+ * A simulation thread found no work due (no input change it has not taken, no resynthesis, no
+ * stop) right before it waits, under its input lock: every change so far is taken and its pass is
+ * over (P3-17).
+ */
+void noteSimulationIdle() noexcept;
+/**
+ * True while no input change came after the latest idle moment of a simulation thread, so the
+ * thread has handled every change and waits. Process-wide: meant for tests with one engine. Any
+ * thread; acquire order, so the caller also sees what the thread published before (status, IR).
+ */
+bool simulationIdle() noexcept;
 
 /** A raytrace was started for `sources` sources (CPU or GPU, also the CPU retry after a GPU failure). */
 void noteTracedSources(std::uint64_t sources) noexcept;

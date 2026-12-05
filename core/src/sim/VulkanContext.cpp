@@ -245,7 +245,8 @@ bool VulkanContext::createInstance() noexcept
     {
         apiVersion = volkGetInstanceVersion() >= VK_API_VERSION_1_1 ? VK_API_VERSION_1_1
                                                                     : VK_API_VERSION_1_0;
-        VkApplicationInfo applicationInfo { VK_STRUCTURE_TYPE_APPLICATION_INFO };
+        VkApplicationInfo applicationInfo {};
+        applicationInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         applicationInfo.pApplicationName = "NoWave";
         applicationInfo.applicationVersion =
             VK_MAKE_VERSION(NOWAVE_VERSION_MAJOR, NOWAVE_VERSION_MINOR, NOWAVE_VERSION_PATCH);
@@ -271,7 +272,8 @@ bool VulkanContext::createInstance() noexcept
             { return std::strcmp(e.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0; });
         const char* enabledExtensions[] = { VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME };
 
-        VkInstanceCreateInfo createInfo { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+        VkInstanceCreateInfo createInfo {};
+        createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         createInfo.pApplicationInfo = &applicationInfo;
         if (portabilityEnumeration)
         {
@@ -346,8 +348,10 @@ std::vector<VulkanContext::Candidate> VulkanContext::enumerateCandidates() const
         if (apiVersion >= VK_API_VERSION_1_1 && properties.apiVersion >= VK_API_VERSION_1_1 &&
             instanceTable.vkGetPhysicalDeviceProperties2 != nullptr)
         {
-            VkPhysicalDeviceIDProperties idProperties { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
-            VkPhysicalDeviceProperties2 properties2 { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+            VkPhysicalDeviceIDProperties idProperties {};
+            idProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+            VkPhysicalDeviceProperties2 properties2 {};
+            properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
             properties2.pNext = &idProperties;
             instanceTable.vkGetPhysicalDeviceProperties2(handle, &properties2);
             const bool allZero = std::all_of(std::begin(idProperties.deviceUUID),
@@ -391,7 +395,8 @@ std::vector<VulkanContext::Candidate> VulkanContext::enumerateCandidates() const
 bool VulkanContext::createLogicalDevice(const Candidate& candidate) noexcept
 {
     constexpr float queuePriority = 1.0f;
-    VkDeviceQueueCreateInfo queueInfo { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
+    VkDeviceQueueCreateInfo queueInfo {};
+    queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     queueInfo.queueFamilyIndex = candidate.computeQueueFamily;
     queueInfo.queueCount = 1;
     queueInfo.pQueuePriorities = &queuePriority;
@@ -399,7 +404,8 @@ bool VulkanContext::createLogicalDevice(const Candidate& candidate) noexcept
     // A device that reports VK_KHR_portability_subset (MoltenVK) must have it enabled.
     const char* enabledExtensions[] = { kPortabilitySubsetExtension };
     VkPhysicalDeviceFeatures features {};
-    VkDeviceCreateInfo createInfo { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+    VkDeviceCreateInfo createInfo {};
+    createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     createInfo.queueCreateInfoCount = 1;
     createInfo.pQueueCreateInfos = &queueInfo;
     createInfo.pEnabledFeatures = &features;
@@ -431,7 +437,8 @@ bool VulkanContext::createLogicalDevice(const Candidate& candidate) noexcept
 
 bool VulkanContext::createCommandPool() noexcept
 {
-    VkCommandPoolCreateInfo createInfo { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    VkCommandPoolCreateInfo createInfo {};
+    createInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     createInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT |
                        VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
     createInfo.queueFamilyIndex = computeQFI;

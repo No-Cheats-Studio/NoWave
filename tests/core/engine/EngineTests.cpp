@@ -63,6 +63,17 @@ bool waitFor(const std::function<bool()>& done, double seconds)
     return true;
 }
 
+/**
+ * Waits until the simulation thread has found no work due after the latest input change (test
+ * hook, P3-17): every change made before the call is taken and its pass is over or skipped, also
+ * if that happened before the call. Timings cannot tell this: between two passes the status is
+ * Ready while the next pass is already due. For tests with one engine (the hook is process-wide).
+ */
+bool waitUntilThreadIdle(double seconds)
+{
+    return waitFor([] { return engine::testing::simulationIdle(); }, seconds);
+}
+
 std::shared_ptr<const RoomMesh> studio()
 {
     static const std::shared_ptr<const RoomMesh> mesh = RoomPresets::createMesh(RoomPresetId::Studio);
@@ -346,21 +357,10 @@ TEST_CASE("Debounce: 10 rapid changes give at most 3 simulations", "[engine]")
         setStereoEmitters(engine, 0.05f * static_cast<float>(i));
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
     }
-    // Wait until the thread has been idle for a while.
-    std::uint64_t traces = first;
-    REQUIRE(waitFor(
-        [&]
-        {
-            const std::uint64_t now = engine.status().traces;
-            if (now != traces)
-            {
-                traces = now;
-                return false;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(400));
-            return engine.status().traces == now && engine.status().status == SimulationStatus::Ready;
-        },
-        30.0));
+    // Wait until the thread has taken every change and its passes are over (P3-17: "traces
+    // unchanged for 400 ms and Ready" also held in the 40 ms debounce before a pass already due).
+    REQUIRE(waitUntilThreadIdle(30.0));
+    CHECK(engine.status().status == SimulationStatus::Ready);
     const std::uint64_t afterBurst = engine.status().traces - first;
     INFO("simulations after 10 changes: " << afterBurst);
     CHECK(afterBurst >= 1);
@@ -376,7 +376,7 @@ TEST_CASE("Debounce: 10 rapid changes give at most 3 simulations", "[engine]")
         const EmitterLayout layout = makeEmitterLayout(types);
         REQUIRE(engine.setEmitters(layout.sources, layout.receivers));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    REQUIRE(waitUntilThreadIdle(30.0)); // the thread has taken the change
     CHECK(engine.status().traces - first == afterBurst);
     CHECK(engine.stop());
 }
@@ -549,12 +549,24 @@ TEST_CASE("Kernel handover under stress: moving emitters while the audio thread 
         }
     };
     // Phase 1: fast changes while the audio runs. Phase 2: the audio stalls (no set retires),
-    // the changes go on: the flow control must keep the number of kernel sets bounded.
+    // the changes go on: the flow control must keep the number of kernel sets bounded. Each phase
+    // lasts at least 1.5 s and until two IRs were handed over in it, at most 30 s (P3-17: waits
+    // for the IRs instead of counting them in a fixed time; an unoptimised build needs about a
+    // second per pass).
+    constexpr int kIrsPerPhase = 2;
+    std::array<int, 2> phaseIrs {};
     for (int phase = 0; phase < 2; ++phase)
     {
         audioPaused = phase == 1;
-        const auto end = Clock::now() + std::chrono::milliseconds(1500);
-        for (int i = 0; Clock::now() < end; ++i)
+        const int irsBefore = irCalls.load();
+        const auto start = Clock::now();
+        const auto busy = [&]
+        {
+            const auto elapsed = Clock::now() - start;
+            return elapsed < std::chrono::seconds(30)
+                   && (elapsed < std::chrono::milliseconds(1500) || irCalls.load() - irsBefore < kIrsPerPhase);
+        };
+        for (int i = 0; busy(); ++i)
         {
             setStereoEmitters(engine, 0.02f * static_cast<float>(i % 40));
             for (int k = 0; k < 6; ++k)
@@ -563,6 +575,7 @@ TEST_CASE("Kernel handover under stress: moving emitters while the audio thread 
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
         }
+        phaseIrs[static_cast<std::size_t>(phase)] = irCalls.load() - irsBefore;
     }
     audioPaused = false;
     std::this_thread::sleep_for(std::chrono::milliseconds(300)); // the audio thread catches up
@@ -571,8 +584,11 @@ TEST_CASE("Kernel handover under stress: moving emitters while the audio thread 
     audioRuns = false;
     audioThread.join();
 
-    INFO("IRs " << irCalls.load() << ", traces " << engine.status().traces << ", most kernel sets alive "
-                << maxLive.load() << ", samples processed " << processed.load());
+    INFO("IRs " << irCalls.load() << " (audio runs " << phaseIrs[0] << ", audio stalls " << phaseIrs[1]
+                << "), traces " << engine.status().traces << ", most kernel sets alive " << maxLive.load()
+                << ", samples processed " << processed.load());
+    CHECK(phaseIrs[0] >= kIrsPerPhase);
+    CHECK(phaseIrs[1] >= kIrsPerPhase);
     CHECK(irCalls.load() >= 4);
     CHECK(finite);
     CHECK(maxLive.load() <= Engine::kMaxLiveKernelSets);
@@ -1799,8 +1815,17 @@ TEST_CASE("IR serials under stress: the audio thread sees only serials the IR ca
             }
         });
 
-    const auto end = Clock::now() + std::chrono::milliseconds(1500);
-    for (int i = 1; Clock::now() < end; ++i)
+    // Changes every 30 ms for at least 1.5 s and until kIrs IRs were reported, at most 30 s (P3-17:
+    // waits for the IRs instead of counting them in a fixed time; an unoptimised build needs about
+    // a second per pass).
+    constexpr std::size_t kIrs = 4;
+    const auto start = Clock::now();
+    const auto busy = [&]
+    {
+        const auto elapsed = Clock::now() - start;
+        return elapsed < std::chrono::seconds(30) && (elapsed < std::chrono::milliseconds(1500) || log.count() < kIrs);
+    };
+    for (int i = 1; busy(); ++i)
     {
         setStereoEmitters(*engine, 0.02f * static_cast<float>(i % 40));
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -1820,7 +1845,7 @@ TEST_CASE("IR serials under stress: the audio thread sees only serials the IR ca
     const std::vector<std::uint64_t> serials = log.all();
     INFO("IR callbacks " << serials.size() << ", last serial " << (serials.empty() ? 0 : serials.back())
                          << ", last audible " << lastSeen.load());
-    CHECK(serials.size() >= 4);
+    CHECK(serials.size() >= kIrs);
     CHECK(std::adjacent_find(serials.begin(), serials.end(), [](std::uint64_t a, std::uint64_t b) { return b <= a; })
           == serials.end());
     CHECK(settled);
