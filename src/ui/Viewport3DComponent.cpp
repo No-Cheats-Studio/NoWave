@@ -1,15 +1,21 @@
 ﻿#include "ui/Viewport3DComponent.h"
 #include "ui/Palette.h"
 #include "viewport/Camera.h"
+#include "viewport/RoomDrawData.h"
+#include "viewport/TextureAssignment.h"
 
 #include <nowave/engine/SimulationSetup.h>
+#include <nowave/material/MaterialLibrary.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <glm/geometric.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <glm/mat4x4.hpp>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace nowave
@@ -19,12 +25,13 @@ namespace
 constexpr float kCameraSpeed = 2.5f;     // metres per second
 constexpr float kFastCameraSpeed = 7.5f; // metres per second while Shift is held
 
+// Overlay shader: sources and receivers (lit, uniform colour), ray paths, sound cloud, direction
+// display and the room wireframe (flat uniform colour). Vertex layout: GLVertex.
 constexpr const char* kVertexShader = R"(
 #version 330 core
 layout (location = 0) in vec3 aPosition;
 layout (location = 1) in vec3 aNormal;
-layout (location = 2) in float aSurfaceType;
-layout (location = 3) in float aRayEnergy;
+layout (location = 2) in float aRayEnergy;
 
 uniform mat4 uMvp;
 uniform mat4 uModel;
@@ -32,16 +39,11 @@ uniform int uRayMode;
 uniform float uPointScale;
 
 out vec3 vNormal;
-out vec3 vWorldPos;
-flat out int vSurfaceType;
 out float vRayEnergy;
 
 void main()
 {
-    vec4 worldPos = uModel * vec4(aPosition, 1.0);
-    vWorldPos = worldPos.xyz;
     vNormal = mat3(uModel) * aNormal;
-    vSurfaceType = int(aSurfaceType + 0.5);
     vRayEnergy = aRayEnergy;
     gl_Position = uMvp * vec4(aPosition, 1.0);
     if (uRayMode == 2 || uRayMode == 4)
@@ -52,14 +54,11 @@ void main()
 constexpr const char* kFragmentShader = R"(
 #version 330 core
 in vec3 vNormal;
-in vec3 vWorldPos;
-flat in int vSurfaceType;
 in float vRayEnergy;
 
 uniform vec3 uColor;
 uniform float uAlpha;
 uniform int uUseLighting;
-uniform int uUseMaterialTexture;
 uniform int uRayMode;
 uniform vec3 uRamp[5];
 
@@ -70,164 +69,6 @@ vec3 levelRamp(float t)
     float s = clamp(t, 0.0, 1.0) * 4.0;
     int i = min(int(s), 3);
     return mix(uRamp[i], uRamp[i + 1], s - float(i));
-}
-
-float hash21(vec2 p)
-{
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}
-
-float valueNoise(vec2 p)
-{
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i);
-    float b = hash21(i + vec2(1.0, 0.0));
-    float c = hash21(i + vec2(0.0, 1.0));
-    float d = hash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-float fbm(vec2 p)
-{
-    return 0.6 * valueNoise(p) + 0.4 * valueNoise(p * 2.7 + vec2(3.1, 1.7));
-}
-
-vec2 surfaceUV(vec3 position, vec3 normal)
-{
-    vec3 n = abs(normalize(normal));
-    if (n.y > 0.6)
-        return position.xz;
-    if (n.x > n.z)
-        return position.zy;
-    return position.xy;
-}
-
-// uv is in metres (see surfaceUV), so all scales below are real-world sizes.
-vec3 proceduralMaterial(int type, vec2 uv)
-{
-    if (type == 1)
-    {
-        // Ashlar masonry: 0.60 x 0.30 m blocks, staggered courses, 12 mm joints
-        vec2 blockSize = vec2(0.60, 0.30);
-        vec2 blockUv = uv / blockSize;
-        blockUv.x += mod(floor(blockUv.y), 2.0) * 0.5;
-        vec2 cell = floor(blockUv);
-        vec2 local = fract(blockUv);
-        float edge = min(min(local.x, 1.0 - local.x) * blockSize.x,
-                         min(local.y, 1.0 - local.y) * blockSize.y);
-        float joint = 1.0 - smoothstep(0.004, 0.009, edge);
-        float tone = hash21(cell + 17.0);
-        float grain = fbm(uv * 8.0);
-        vec3 stone = mix(vec3(0.33, 0.34, 0.36), vec3(0.62, 0.62, 0.60),
-                         tone * 0.5 + grain * 0.35);
-        return mix(stone, vec3(0.50, 0.49, 0.47), joint * 0.85);
-    }
-    if (type == 2)
-    {
-        // Curtain-wall panes 1.35 x 1.80 m with thin aluminium frames
-        vec2 paneSize = vec2(1.35, 1.80);
-        vec2 pane = fract(uv / paneSize);
-        vec2 frameDist = min(pane, 1.0 - pane) * paneSize;
-        float frame = 1.0 - smoothstep(0.02, 0.035, min(frameDist.x, frameDist.y));
-        float sky = 0.5 + 0.5 * sin(uv.x * 0.9 + uv.y * 0.35);
-        float haze = fbm(uv * 0.7);
-        vec3 glass = mix(vec3(0.08, 0.25, 0.33), vec3(0.32, 0.55, 0.63),
-                         sky * 0.4 + haze * 0.3);
-        return mix(glass, vec3(0.07, 0.09, 0.10), frame);
-    }
-    if (type == 3)
-    {
-        // Running bond: 215 x 65 mm bricks with 10 mm mortar joints
-        vec2 brickSize = vec2(0.215, 0.065);
-        vec2 brickUv = uv / brickSize;
-        brickUv.x += mod(floor(brickUv.y), 2.0) * 0.5;
-        vec2 cell = floor(brickUv);
-        vec2 local = fract(brickUv);
-        vec2 edgeDist = min(local, 1.0 - local) * brickSize;
-        float mortar = 1.0 - smoothstep(0.004, 0.008, min(edgeDist.x, edgeDist.y));
-        float tone = hash21(cell + 3.7);
-        float fleck = valueNoise(uv * 160.0);
-        vec3 fired = mix(vec3(0.42, 0.17, 0.09), vec3(0.64, 0.31, 0.19),
-                         tone * 0.7 + fleck * 0.3);
-        return mix(fired, vec3(0.60, 0.58, 0.54), mortar);
-    }
-    if (type == 4)
-    {
-        // Floor-style planks, 0.14 m wide with fine seams and lengthwise grain
-        float plankWidth = 0.14;
-        float across = fract(uv.x / plankWidth);
-        float seam = 1.0 - smoothstep(0.0, 0.0025, min(across, 1.0 - across) * plankWidth);
-        float plankTone = hash21(vec2(floor(uv.x / plankWidth), 5.0));
-        float streak = valueNoise(vec2(uv.x * 140.0, uv.y * 2.5));
-        float figure = fbm(vec2(uv.x * 20.0, uv.y * 0.8));
-        vec3 wood = mix(vec3(0.30, 0.16, 0.08), vec3(0.58, 0.36, 0.19),
-                        plankTone * 0.5 + streak * 0.3 + figure * 0.2);
-        return mix(wood, vec3(0.14, 0.07, 0.035), seam * 0.9);
-    }
-    if (type == 5)
-    {
-        // Velour: vertical folds about 0.12 m apart with a fine pile texture
-        float fold = 0.5 + 0.5 * cos(uv.x * 52.0);
-        float shade = 0.55 + 0.45 * fold;
-        float pile = valueNoise(uv * vec2(110.0, 35.0));
-        return vec3(0.36, 0.08, 0.13) * shade * (0.88 + 0.18 * pile);
-    }
-    if (type == 6)
-    {
-        // Mineral wool: irregular fibres at the centimetre scale, subtle tonal drift
-        float tone = fbm(uv * 3.0);
-        float fibres = valueNoise(uv * vec2(70.0, 45.0));
-        float strands = valueNoise(uv * vec2(150.0, 100.0));
-        vec3 base = mix(vec3(0.55, 0.46, 0.28), vec3(0.78, 0.68, 0.44), tone);
-        return base * (0.80 + 0.14 * fibres + 0.08 * strands);
-    }
-    if (type == 7)
-    {
-        // Poured concrete: 2.4 x 1.2 m formwork panels with tie holes and surface mottling
-        vec2 panel = fract(uv / vec2(2.4, 1.2));
-        vec2 panelEdge = min(panel, 1.0 - panel) * vec2(2.4, 1.2);
-        float seam = 1.0 - smoothstep(0.003, 0.008, min(panelEdge.x, panelEdge.y));
-        float mottling = fbm(uv * 2.0);
-        float pores = step(0.93, valueNoise(uv * 60.0));
-        vec3 concrete = mix(vec3(0.38, 0.39, 0.40), vec3(0.58, 0.58, 0.57), mottling);
-        concrete *= 1.0 - 0.18 * pores;
-        return mix(concrete, vec3(0.24, 0.25, 0.26), seam * 0.8);
-    }
-    if (type == 8)
-    {
-        // Carpet: dense pile at the millimetre scale, subtle large-scale tonal drift
-        float pile = valueNoise(uv * 220.0);
-        float weave = 0.5 + 0.5 * sin(uv.x * 900.0) * sin(uv.y * 900.0);
-        float drift = fbm(uv * 1.5);
-        vec3 base = mix(vec3(0.20, 0.23, 0.30), vec3(0.28, 0.32, 0.40), drift);
-        return base * (0.80 + 0.14 * pile + 0.08 * weave);
-    }
-    if (type == 9)
-    {
-        // Painted plaster: near-flat off-white with faint trowel marks
-        float trowel = fbm(uv * 1.1);
-        float grain = valueNoise(uv * 90.0);
-        vec3 paint = mix(vec3(0.78, 0.76, 0.71), vec3(0.86, 0.84, 0.79), trowel);
-        return paint * (0.97 + 0.04 * grain);
-    }
-    if (type == 10)
-    {
-        // Suspended ceiling: 0.60 x 0.60 m tiles in a metal grid, fine perforation
-        vec2 tile = fract(uv / 0.6);
-        vec2 gridDist = min(tile, 1.0 - tile) * 0.6;
-        float grid = 1.0 - smoothstep(0.006, 0.012, min(gridDist.x, gridDist.y));
-        vec2 hole = fract(uv * 55.0) - 0.5;
-        float perforation = 1.0 - smoothstep(0.10, 0.16, length(hole));
-        float tone = hash21(floor(uv / 0.6) + 11.0);
-        vec3 board = mix(vec3(0.80, 0.80, 0.77), vec3(0.88, 0.88, 0.85), tone);
-        board *= 1.0 - 0.22 * perforation;
-        return mix(board, vec3(0.62, 0.64, 0.66), grid);
-    }
-    return vec3(0.42, 0.46, 0.52);
 }
 
 void main()
@@ -268,25 +109,129 @@ void main()
         return;
     }
 
-    vec3 n = normalize(vNormal);
-    vec3 lightDir = normalize(vec3(0.4, 0.9, 0.3));
-    float diff = abs(dot(n, lightDir));
-    float shade = 0.35 + 0.65 * diff;
-    vec3 baseColor = uUseMaterialTexture != 0
-                         ? proceduralMaterial(vSurfaceType, surfaceUV(vWorldPos, n))
-                         : vec3(1.0);
-    float alpha = uAlpha * (vSurfaceType == 2 && uUseMaterialTexture != 0 ? 0.55 : 1.0);
-    FragColor = vec4(baseColor * uColor * shade, alpha);
+    float lengthN = length(vNormal);
+    vec3 n = lengthN > 0.0 ? vNormal / lengthN : vec3(0.0, 1.0, 0.0);
+    float shade = 0.35 + 0.65 * abs(dot(n, normalize(vec3(0.4, 0.9, 0.3))));
+    FragColor = vec4(uColor * shade, uAlpha);
 }
 )";
 
+// Room shader (phase-4 plan 3.4): the surfaces of viewport::buildRoomDrawData. Vertex layout:
+// viewport::DrawVertex (position, normal, layer, tileSizeM, tint). A layer >= 0 multiplies the
+// tint with the colour map of that layer of the texture array, projected onto the surface in world
+// metres (the planar projection of the former procedural shader) and repeated every tileSizeM;
+// a layer < 0 draws the tint flat. Same light as the markers; gamma space as before (no sRGB).
+constexpr const char* kRoomVertexShader = R"(
+#version 330 core
+layout (location = 0) in vec3 aPosition;
+layout (location = 1) in vec3 aNormal;
+layout (location = 2) in float aLayer;
+layout (location = 3) in float aTileSize;
+layout (location = 4) in vec4 aTint;
+
+uniform mat4 uMvp;
+uniform mat4 uModel;
+
+out vec3 vNormal;
+out vec3 vWorldPos;
+out vec4 vTint;
+out float vTileSize;
+flat out float vLayer;
+
+void main()
+{
+    vWorldPos = (uModel * vec4(aPosition, 1.0)).xyz;
+    vNormal = mat3(uModel) * aNormal;
+    vTint = aTint;
+    vTileSize = aTileSize;
+    vLayer = aLayer;
+    gl_Position = uMvp * vec4(aPosition, 1.0);
+}
+)";
+
+constexpr const char* kRoomFragmentShader = R"(
+#version 330 core
+in vec3 vNormal;
+in vec3 vWorldPos;
+in vec4 vTint;
+in float vTileSize;
+flat in float vLayer;
+
+uniform float uAlpha;
+uniform sampler2DArray uTextures;
+
+out vec4 FragColor;
+
+vec2 surfaceUV(vec3 position, vec3 normal)
+{
+    vec3 n = abs(normal);
+    if (n.y > 0.6)
+        return position.xz;
+    if (n.x > n.z)
+        return position.zy;
+    return position.xy;
+}
+
+void main()
+{
+    float lengthN = length(vNormal);
+    vec3 n = lengthN > 0.0 ? vNormal / lengthN : vec3(0.0, 1.0, 0.0);
+    float shade = 0.35 + 0.65 * abs(dot(n, normalize(vec3(0.4, 0.9, 0.3))));
+    // Sampled outside the branch: mipmap derivatives need all fragments of a quad.
+    vec3 texel = texture(uTextures, vec3(surfaceUV(vWorldPos, n) / max(vTileSize, 0.01), max(vLayer, 0.0))).rgb;
+    vec3 base = vTint.rgb * (vLayer >= 0.0 ? texel : vec3(1.0));
+    FragColor = vec4(base * shade, uAlpha * vTint.a);
+}
+)";
+
+// Fallback room shader (invariant 7): no texture, the tint flat. The room is then built without
+// layers, so every surface has its flat colour.
+constexpr const char* kRoomFlatFragmentShader = R"(
+#version 330 core
+in vec3 vNormal;
+in vec3 vWorldPos;
+in vec4 vTint;
+in float vTileSize;
+flat in float vLayer;
+
+uniform float uAlpha;
+
+out vec4 FragColor;
+
+void main()
+{
+    float lengthN = length(vNormal);
+    vec3 n = lengthN > 0.0 ? vNormal / lengthN : vec3(0.0, 1.0, 0.0);
+    float shade = 0.35 + 0.65 * abs(dot(n, normalize(vec3(0.4, 0.9, 0.3))));
+    FragColor = vec4(vTint.rgb * shade, uAlpha * vTint.a);
+}
+)";
+
+// Appended to the textured room shader by the test hook: a compile error on every GL driver.
+constexpr const char* kForcedShaderError = "\n#error forced by Viewport3DComponent::setRoomShaderFailureForTesting\n";
+
+/** Vertex of the overlay geometry (markers, direction arrows, ray paths, cloud). */
 struct GLVertex
 {
     float px, py, pz;
     float nx, ny, nz;
-    float surfaceType { 0.0f };
     float rayEnergy { 1.0f };
 };
+
+/**
+ * Compiles and links one program; on failure writes one log line (the driver's message, no paths)
+ * and returns nullptr. Render thread, context active.
+ */
+std::unique_ptr<juce::OpenGLShaderProgram> buildProgram(juce::OpenGLContext& context, const juce::String& vertex,
+                                                        const juce::String& fragment, const char* name)
+{
+    auto program = std::make_unique<juce::OpenGLShaderProgram>(context);
+    if (program->addVertexShader(vertex) && program->addFragmentShader(fragment) && program->link())
+        return program;
+    juce::Logger::writeToLog(juce::String("NoWave viewport: the ") + name + " shader failed to build: "
+                             + program->getLastError().trim());
+    return nullptr;
+}
 } // namespace
 
 Viewport3DComponent::Viewport3DComponent(const ParameterPointers& paramPointers,
@@ -399,6 +344,22 @@ void Viewport3DComponent::requestCapture(int width, int height, CaptureCallback 
     captureRequests.push_back({ width, height, std::move(callback) });
 }
 
+Viewport3DComponent::RoomShading Viewport3DComponent::getRoomShading() const noexcept
+{
+    return roomShading.load();
+}
+
+Viewport3DComponent::TextureStats Viewport3DComponent::getTextureStats() const
+{
+    const std::lock_guard<std::mutex> lock(textureStatsMutex);
+    return textureStats;
+}
+
+void Viewport3DComponent::setRoomShaderFailureForTesting(bool fail) noexcept
+{
+    failRoomShaderForTesting.store(fail);
+}
+
 void Viewport3DComponent::paint(juce::Graphics& g)
 {
     juce::ignoreUnused(g);
@@ -491,35 +452,66 @@ void Viewport3DComponent::newOpenGLContextCreated()
 {
     using namespace juce::gl;
 
-    shader = std::make_unique<juce::OpenGLShaderProgram>(openGLContext);
-    shader->addVertexShader(kVertexShader);
-    shader->addFragmentShader(kFragmentShader);
-    shader->link();
-
-    uMvpLoc = glGetUniformLocation(shader->getProgramID(), "uMvp");
-    uModelLoc = glGetUniformLocation(shader->getProgramID(), "uModel");
-    uColorLoc = glGetUniformLocation(shader->getProgramID(), "uColor");
-    uAlphaLoc = glGetUniformLocation(shader->getProgramID(), "uAlpha");
-    uUseLightingLoc = glGetUniformLocation(shader->getProgramID(), "uUseLighting");
-    uUseMaterialTextureLoc =
-        glGetUniformLocation(shader->getProgramID(), "uUseMaterialTexture");
-    uRayModeLoc = glGetUniformLocation(shader->getProgramID(), "uRayMode");
-    uPointScaleLoc = glGetUniformLocation(shader->getProgramID(), "uPointScale");
-
-    std::array<float, 15> ramp {};
-    for (size_t i = 0; i < 5; ++i)
+    // Compile and link results are checked (until P4-04 a failed link drew nothing, without a log).
+    shader = buildProgram(openGLContext, kVertexShader, kFragmentShader, "overlay");
+    if (shader != nullptr)
     {
-        const auto colour = palette::rgb(palette::argb::levelRamp[i]);
-        ramp[i * 3] = colour.r;
-        ramp[i * 3 + 1] = colour.g;
-        ramp[i * 3 + 2] = colour.b;
+        uMvpLoc = glGetUniformLocation(shader->getProgramID(), "uMvp");
+        uModelLoc = glGetUniformLocation(shader->getProgramID(), "uModel");
+        uColorLoc = glGetUniformLocation(shader->getProgramID(), "uColor");
+        uAlphaLoc = glGetUniformLocation(shader->getProgramID(), "uAlpha");
+        uUseLightingLoc = glGetUniformLocation(shader->getProgramID(), "uUseLighting");
+        uRayModeLoc = glGetUniformLocation(shader->getProgramID(), "uRayMode");
+        uPointScaleLoc = glGetUniformLocation(shader->getProgramID(), "uPointScale");
+
+        std::array<float, 15> ramp {};
+        for (size_t i = 0; i < 5; ++i)
+        {
+            const auto colour = palette::rgb(palette::argb::levelRamp[i]);
+            ramp[i * 3] = colour.r;
+            ramp[i * 3 + 1] = colour.g;
+            ramp[i * 3 + 2] = colour.b;
+        }
+        shader->use();
+        glUniform3fv(glGetUniformLocation(shader->getProgramID(), "uRamp"), 5, ramp.data());
     }
-    shader->use();
-    glUniform3fv(glGetUniformLocation(shader->getProgramID(), "uRamp"), 5, ramp.data());
+    createRoomShader();
 
     createMarkerGeometry();
     createDirectionGeometry();
     createRayGeometry();
+
+    // A new context (also after a re-attach) uploads the current room and its textures again.
+    const std::lock_guard<std::mutex> lock(meshMutex);
+    meshDirty = true;
+}
+
+void Viewport3DComponent::createRoomShader()
+{
+    using namespace juce::gl;
+
+    juce::String textured(kRoomFragmentShader);
+    if (failRoomShaderForTesting.load())
+        textured << kForcedShaderError;
+    roomShader = buildProgram(openGLContext, kRoomVertexShader, textured, "textured room");
+    RoomShading shading = RoomShading::Textured;
+    if (roomShader == nullptr)
+    {
+        roomShader = buildProgram(openGLContext, kRoomVertexShader, kRoomFlatFragmentShader, "flat room");
+        shading = roomShader != nullptr ? RoomShading::Flat : RoomShading::None;
+    }
+    if (roomShader != nullptr)
+    {
+        const GLuint program = roomShader->getProgramID();
+        roomMvpLoc = glGetUniformLocation(program, "uMvp");
+        roomModelLoc = glGetUniformLocation(program, "uModel");
+        roomAlphaLoc = glGetUniformLocation(program, "uAlpha");
+        roomTexturesLoc = glGetUniformLocation(program, "uTextures"); // -1 in the flat shader
+        roomShader->use();
+        if (roomTexturesLoc >= 0)
+            glUniform1i(roomTexturesLoc, 0); // texture unit 0
+    }
+    roomShading.store(shading);
 }
 
 void Viewport3DComponent::openGLContextClosing()
@@ -527,6 +519,8 @@ void Viewport3DComponent::openGLContextClosing()
     destroyBuffers();
     textureLibrary.release();
     shader.reset();
+    roomShader.reset();
+    roomShading.store(RoomShading::None);
 }
 
 void Viewport3DComponent::createMarkerGeometry()
@@ -658,9 +652,6 @@ void Viewport3DComponent::createRayGeometry()
     glEnableVertexAttribArray(2);
     glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(GLVertex),
                           reinterpret_cast<const void*>(6 * sizeof(float)));
-    glEnableVertexAttribArray(3);
-    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(GLVertex),
-                          reinterpret_cast<const void*>(7 * sizeof(float)));
     glBindVertexArray(0);
 }
 
@@ -690,50 +681,95 @@ void Viewport3DComponent::uploadPendingMeshIfNeeded()
     roomVertexCount = 0;
 
     if (meshCopy == nullptr || !meshCopy->isValid())
+    {
+        textureLibrary.upload({}); // no room: free the texture array
         return;
+    }
 
     roomBoundsMin = meshCopy->bounds.min;
     roomBoundsMax = meshCopy->bounds.max;
 
-    std::vector<GLVertex> gpuVerts;
-    gpuVerts.reserve(meshCopy->triangles.size() * 3);
-
-    for (const auto& tri : meshCopy->triangles)
+    // Room surfaces with their colour maps (phase-4 plan 3.4). A map that is not embedded
+    // (nowave-cli) or fails to decode or upload gets no layer: the room is built again without it,
+    // at most twice, then without any map (invariant 7). The flat fallback shader takes no maps.
+    using viewport::TextureAssignment;
+    const bool textured = roomShading.load() == RoomShading::Textured;
+    std::vector<std::string> failed;
+    const auto build = [&meshCopy, &failed](bool withMaps)
     {
-        const Vertex& v0 = meshCopy->vertices[tri.i0];
-        const Vertex& v1 = meshCopy->vertices[tri.i1];
-        const Vertex& v2 = meshCopy->vertices[tri.i2];
-        const float surfaceType = tri.materialId < meshCopy->materials.size()
-                                      ? static_cast<float>(meshCopy->materials[tri.materialId].texture)
-                                      : static_cast<float>(SurfaceTexture::Neutral);
+        TextureAssignment textures(MaterialLibrary::builtIn(),
+                                   [withMaps, &failed](std::string_view file)
+                                   {
+                                       return withMaps && TextureLibrary::isEmbedded(file)
+                                              && std::find(failed.begin(), failed.end(), file) == failed.end();
+                                   });
+        return viewport::buildRoomDrawData(*meshCopy, {}, textures);
+    };
 
-        gpuVerts.push_back({ v0.position.x, v0.position.y, v0.position.z,
-                             v0.normal.x, v0.normal.y, v0.normal.z, surfaceType });
-        gpuVerts.push_back({ v1.position.x, v1.position.y, v1.position.z,
-                             v1.normal.x, v1.normal.y, v1.normal.z, surfaceType });
-        gpuVerts.push_back({ v2.position.x, v2.position.y, v2.position.z,
-                             v2.normal.x, v2.normal.y, v2.normal.z, surfaceType });
+    bool layersChanged = false;
+    double decodeMilliseconds = 0.0;
+    double uploadMilliseconds = 0.0;
+    const auto upload = [&](const viewport::DrawBatch& drawn)
+    {
+        const TextureLibrary::UploadReport report = textureLibrary.upload(drawn.layers);
+        layersChanged = layersChanged || report.changed;
+        decodeMilliseconds += report.decodeMilliseconds;
+        uploadMilliseconds += report.uploadMilliseconds;
+        failed.insert(failed.end(), report.failed.begin(), report.failed.end());
+        return report.failed.empty();
+    };
+
+    viewport::DrawBatch batch = build(textured);
+    if (!upload(batch))
+    {
+        batch = build(textured); // without the failed maps
+        if (!upload(batch))
+        {
+            batch = build(false);
+            upload(batch);
+        }
+    }
+    {
+        const std::lock_guard<std::mutex> lock(textureStatsMutex);
+        textureStats.layers = static_cast<int>(textureLibrary.layers().size());
+        textureStats.failed = static_cast<int>(failed.size());
+        if (layersChanged) // an unchanged layer list keeps the timings of its upload
+        {
+            textureStats.decodeMilliseconds = decodeMilliseconds;
+            textureStats.uploadMilliseconds = uploadMilliseconds;
+        }
     }
 
-    roomVertexCount = static_cast<GLsizei>(gpuVerts.size());
+    if (batch.vertices.empty())
+        return;
+    roomVertexCount = static_cast<GLsizei>(batch.vertices.size());
 
+    using viewport::DrawVertex;
     glGenVertexArrays(1, &roomVao);
     glGenBuffers(1, &roomVbo);
     glBindVertexArray(roomVao);
     glBindBuffer(GL_ARRAY_BUFFER, roomVbo);
     glBufferData(GL_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(gpuVerts.size() * sizeof(GLVertex)),
-                 gpuVerts.data(),
+                 static_cast<GLsizeiptr>(batch.vertices.size() * sizeof(DrawVertex)),
+                 batch.vertices.data(),
                  GL_STATIC_DRAW);
 
+    // Locations of kRoomVertexShader; the overlay shader reads 0 (position) for the wireframe.
     glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GLVertex), nullptr);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                          reinterpret_cast<const void*>(offsetof(DrawVertex, position)));
     glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(GLVertex),
-                          reinterpret_cast<const void*>(3 * sizeof(float)));
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                          reinterpret_cast<const void*>(offsetof(DrawVertex, normal)));
     glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(GLVertex),
-                          reinterpret_cast<const void*>(6 * sizeof(float)));
+    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                          reinterpret_cast<const void*>(offsetof(DrawVertex, layer)));
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                          reinterpret_cast<const void*>(offsetof(DrawVertex, tileSizeM)));
+    glEnableVertexAttribArray(4);
+    glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                          reinterpret_cast<const void*>(offsetof(DrawVertex, tint)));
     glBindVertexArray(0);
 }
 
@@ -846,9 +882,9 @@ void Viewport3DComponent::uploadRayPathsIfNeeded()
                     (segment.start[3] + segment.end[3]) * 0.5f, 0.0f, 1.0f);
                 const size_t bin = energy < 0.15f ? 0u : (energy < 0.5f ? 1u : 2u);
                 energyBins[bin].push_back({ segment.start[0], segment.start[1], segment.start[2],
-                                            0.0f, 1.0f, 0.0f, 0.0f, energy });
+                                            0.0f, 1.0f, 0.0f, energy });
                 energyBins[bin].push_back({ segment.end[0], segment.end[1], segment.end[2],
-                                            0.0f, 1.0f, 0.0f, 0.0f, energy });
+                                            0.0f, 1.0f, 0.0f, energy });
             }
             for (size_t bin = 0; bin < energyBins.size(); ++bin)
             {
@@ -928,7 +964,7 @@ void Viewport3DComponent::uploadRayPathsIfNeeded()
                         if (t < minT)
                             continue;
                         const glm::vec3 c = cellCentre(x, y, z);
-                        sprites.push_back({ c.x, c.y, c.z, 0.0f, 1.0f, 0.0f, 0.0f, t });
+                        sprites.push_back({ c.x, c.y, c.z, 0.0f, 1.0f, 0.0f, t });
 
                         // Arrow: direction of travel; length shows how directional the field is.
                         const float flowLength = glm::length(flow[index]);
@@ -944,8 +980,8 @@ void Viewport3DComponent::uploadRayPathsIfNeeded()
                         const glm::vec3 wing = side * (h * 0.12f);
                         const auto line = [&](const glm::vec3& p0, const glm::vec3& p1)
                         {
-                            arrows.push_back({ p0.x, p0.y, p0.z, 0.0f, 1.0f, 0.0f, 0.0f, t });
-                            arrows.push_back({ p1.x, p1.y, p1.z, 0.0f, 1.0f, 0.0f, 0.0f, t });
+                            arrows.push_back({ p0.x, p0.y, p0.z, 0.0f, 1.0f, 0.0f, t });
+                            arrows.push_back({ p1.x, p1.y, p1.z, 0.0f, 1.0f, 0.0f, t });
                         };
                         line(tail, tip);
                         line(tip, headBase + wing);
@@ -1007,7 +1043,7 @@ void Viewport3DComponent::uploadRayPathsIfNeeded()
                                           std::sin(elevation),
                                           -std::cos(elevation) * std::cos(azimuth));
                         const glm::vec3 pos = receiver + d * sphereRadius;
-                        vertices.push_back({ pos.x, pos.y, pos.z, 0.0f, 1.0f, 0.0f, 0.0f, t });
+                        vertices.push_back({ pos.x, pos.y, pos.z, 0.0f, 1.0f, 0.0f, t });
                     }
                 }
             }
@@ -1071,7 +1107,7 @@ void Viewport3DComponent::destroyBuffers()
 
 void Viewport3DComponent::renderOpenGL()
 {
-    if (shader == nullptr)
+    if (shader == nullptr && roomShader == nullptr)
     {
         renderPendingCaptures(false);
         return;
@@ -1151,7 +1187,10 @@ void Viewport3DComponent::drawScene(int width, int height)
     using namespace juce::gl;
 
     glViewport(0, 0, width, height);
+    // Review R4b N7: since 14313ae the palette colours of background, wireframe and rays were
+    // computed but never set (black background, white wireframe and rays).
     const glm::vec3 clear = palette::rgb(palette::argb::background);
+    glClearColor(clear.r, clear.g, clear.b, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
@@ -1161,35 +1200,45 @@ void Viewport3DComponent::drawScene(int width, int height)
     const viewport::CameraPose pose = getCameraPose();
     const glm::mat4 vp = viewport::viewProjection(pose, aspect);
     const float tanHalfFov = std::tan(glm::radians(pose.fovDeg * 0.5f));
-
-    shader->use();
+    const glm::mat4 identity(1.0f);
 
     if (roomVao != 0 && roomVertexCount > 0)
     {
-        const glm::mat4 identity(1.0f);
-        glUniformMatrix4fv(uMvpLoc, 1, GL_FALSE, glm::value_ptr(vp));
-        glUniformMatrix4fv(uModelLoc, 1, GL_FALSE, glm::value_ptr(identity));
-        glUniform1i(uRayModeLoc, 0);
-
-        // Solid shaded room interior
         glBindVertexArray(roomVao);
-        glUniform3f(uColorLoc, 1.0f, 1.0f, 1.0f);
-        glUniform1f(uAlphaLoc, 0.65f);
-        glUniform1i(uUseLightingLoc, 1);
-        glUniform1i(uUseMaterialTextureLoc, 1);
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-        glDrawArrays(GL_TRIANGLES, 0, roomVertexCount);
-
-        // Subtle wireframe overlay for spatial depth
-        const glm::vec3 wire = palette::rgb(palette::argb::roomWireframe);
-        glUniform1f(uAlphaLoc, 0.45f);
-        glUniform1i(uUseLightingLoc, 0);
-        glUniform1i(uUseMaterialTextureLoc, 0);
-        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-        glDrawArrays(GL_TRIANGLES, 0, roomVertexCount);
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        if (roomShader != nullptr)
+        {
+            // Solid shaded room interior with its colour maps (or flat colours).
+            roomShader->use();
+            glUniformMatrix4fv(roomMvpLoc, 1, GL_FALSE, glm::value_ptr(vp));
+            glUniformMatrix4fv(roomModelLoc, 1, GL_FALSE, glm::value_ptr(identity));
+            glUniform1f(roomAlphaLoc, 0.65f);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, textureLibrary.textureId());
+            glDrawArrays(GL_TRIANGLES, 0, roomVertexCount);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+        }
+        if (shader != nullptr)
+        {
+            // Subtle wireframe overlay for spatial depth
+            shader->use();
+            glUniformMatrix4fv(uMvpLoc, 1, GL_FALSE, glm::value_ptr(vp));
+            glUniformMatrix4fv(uModelLoc, 1, GL_FALSE, glm::value_ptr(identity));
+            glUniform1i(uRayModeLoc, 0);
+            const glm::vec3 wire = palette::rgb(palette::argb::roomWireframe);
+            glUniform3f(uColorLoc, wire.r, wire.g, wire.b);
+            glUniform1f(uAlphaLoc, 0.45f);
+            glUniform1i(uUseLightingLoc, 0);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            glDrawArrays(GL_TRIANGLES, 0, roomVertexCount);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        }
         glBindVertexArray(0);
     }
+
+    if (shader == nullptr)
+        return; // markers, rays and cloud need the overlay shader
+    shader->use();
 
     const bool showRays = params.showRayPaths != nullptr &&
                           params.showRayPaths->load(std::memory_order_relaxed) >= 0.5f;
@@ -1201,11 +1250,9 @@ void Viewport3DComponent::drawScene(int width, int height)
         uploadRayPathsIfNeeded();
         if (rayPathVao != 0 && rayPathVertexCount > 0)
         {
-            const glm::mat4 identity(1.0f);
             glUniformMatrix4fv(uMvpLoc, 1, GL_FALSE, glm::value_ptr(vp));
             glUniformMatrix4fv(uModelLoc, 1, GL_FALSE, glm::value_ptr(identity));
             glUniform1i(uUseLightingLoc, 0);
-            glUniform1i(uUseMaterialTextureLoc, 0);
             glBindVertexArray(rayPathVao);
 
             GLfloat supportedWidths[2] { 1.0f, 1.0f };
@@ -1230,6 +1277,8 @@ void Viewport3DComponent::drawScene(int width, int height)
             glDisable(GL_DEPTH_TEST);
             if (showRays)
             {
+                const glm::vec3 rayColour = palette::rgb(palette::argb::rayPath); // N7, see above
+                glUniform3f(uColorLoc, rayColour.r, rayColour.g, rayColour.b);
                 glUniform1f(uAlphaLoc, 0.9f);
                 glUniform1i(uRayModeLoc, 1);
                 const GLfloat widths[] { 1.0f, 1.5f, 2.0f };
@@ -1268,7 +1317,6 @@ void Viewport3DComponent::drawScene(int width, int height)
     {
         glUniform1i(uRayModeLoc, 0);
         glUniform1i(uUseLightingLoc, 1);
-        glUniform1i(uUseMaterialTextureLoc, 0);
         glUniform1f(uAlphaLoc, 1.0f);
 
         const auto drawObject = [&](const glm::vec3& position,

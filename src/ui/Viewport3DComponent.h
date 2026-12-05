@@ -59,13 +59,40 @@ public:
      * on-screen size and display scale) and hands the opaque RGB image to `callback`, always
      * asynchronously on the message thread. The child components (labels, buttons) are not in it.
      * An invalid image means failure: size outside 1..kMaxCaptureSize, no framebuffer, or no
-     * shader. Requests wait for the first rendered frame: while the GL context renders nothing (no
+     * usable shader. Requests wait for the first rendered frame: while the GL context renders nothing (no
      * peer, component hidden) the callback is not called, and requests still pending when the
      * viewport is destroyed are dropped without a call; a request rendered just before can still be
      * delivered afterwards, so the callback must not rely on the viewport. Several requests are
      * served in one frame.
      */
     void requestCapture(int width, int height, CaptureCallback callback);
+
+    /** How the room surfaces are drawn (the result of compiling and linking the room shaders). */
+    enum class RoomShading
+    {
+        None,     // no GL context yet, or no room shader could be built (the room is not drawn)
+        Textured, // colour maps of the texture array (phase-4 plan 3.4)
+        Flat      // fallback shader: flat colours per viewport style (invariant 7)
+    };
+    /** Any thread: the room shading of the current GL context. */
+    RoomShading getRoomShading() const noexcept;
+
+    /** Texture work of the last room upload (render thread writes, any thread reads). */
+    struct TextureStats
+    {
+        int layers = 0;                  // layers of the texture array
+        int failed = 0;                  // colour maps drawn flat (not embedded, broken, GL error)
+        double decodeMilliseconds = 0.0; // JPEG decoding of the last change of the layer list
+        double uploadMilliseconds = 0.0; // GL upload and mipmaps of that change
+    };
+    TextureStats getTextureStats() const;
+
+    /**
+     * Test hook ([.gl] tests): the textured room shader is compiled with an error, so the next GL
+     * context takes the error path (log line, fallback shader, flat colours). Call it before the
+     * context is created (before the component is shown); it stays for later contexts.
+     */
+    void setRoomShaderFailureForTesting(bool fail) noexcept;
 
     void paint(juce::Graphics& g) override;
     void resized() override;
@@ -85,6 +112,8 @@ private:
     /** Render thread: serves the capture requests (all of them invalid if `canDraw` is false). */
     void renderPendingCaptures(bool canDraw);
     juce::Image renderCapture(int width, int height);
+    /** Render thread: compiles and links the room shaders (textured, else flat; checked). */
+    void createRoomShader();
     void uploadPendingMeshIfNeeded();
     void uploadRayPathsIfNeeded();
     /** Polls the emitter provider on the message thread; the render thread reads the copy. */
@@ -111,8 +140,13 @@ private:
     std::unique_ptr<EmitterPoller> emitterPoller;
 
     juce::OpenGLContext openGLContext;
-    std::unique_ptr<juce::OpenGLShaderProgram> shader;
+    std::unique_ptr<juce::OpenGLShaderProgram> shader;     // markers, rays, cloud, room wireframe
+    std::unique_ptr<juce::OpenGLShaderProgram> roomShader; // room surfaces (viewport::DrawVertex)
+    std::atomic<RoomShading> roomShading { RoomShading::None };
+    std::atomic<bool> failRoomShaderForTesting { false };
     TextureLibrary textureLibrary;
+    mutable std::mutex textureStatsMutex;
+    TextureStats textureStats;
 
     struct CaptureRequest
     {
@@ -128,9 +162,12 @@ private:
     GLint uColorLoc { -1 };
     GLint uAlphaLoc { -1 };
     GLint uUseLightingLoc { -1 };
-    GLint uUseMaterialTextureLoc { -1 };
     GLint uRayModeLoc { -1 };
     GLint uPointScaleLoc { -1 };
+    GLint roomMvpLoc { -1 };
+    GLint roomModelLoc { -1 };
+    GLint roomAlphaLoc { -1 };
+    GLint roomTexturesLoc { -1 };
 
     GLuint roomVao { 0 };
     GLuint roomVbo { 0 };

@@ -109,7 +109,7 @@ struct SceneStats
 {
     juce::Colour corner;       // top-left pixel: background where no geometry is in view
     double lumaDeviation = 0;  // standard deviation of the luma over all pixels
-    double centreDistance = 0; // |mean colour of the central 9x9 pixels - corner| (sum of channels)
+    double centreDistance = 0; // |mean colour of the central 9x9 pixels - palette::background| (sum of channels)
     int wireWhite = 0;         // pixels = white at alpha 0.45 over the corner colour (+-2)
     int wirePalette = 0;       // pixels = palette::roomWireframe at alpha 0.45 over the corner colour (+-2)
 };
@@ -164,8 +164,11 @@ SceneStats statsOf(const juce::Image& image)
             b += colour.getBlue();
             ++n;
         }
-    stats.centreDistance = std::abs(r / n - stats.corner.getRed()) + std::abs(g / n - stats.corner.getGreen())
-                           + std::abs(b / n - stats.corner.getBlue());
+    // Against the clear colour, not the corner: since P4-04 (N7) the background is palette::background,
+    // and in the listener views the corner shows the room as well (a flat colour map there).
+    const juce::Colour background(nowave::palette::argb::background);
+    stats.centreDistance = std::abs(r / n - background.getRed()) + std::abs(g / n - background.getGreen())
+                           + std::abs(b / n - background.getBlue());
     return stats;
 }
 

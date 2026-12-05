@@ -1,8 +1,22 @@
-// Material -> look of a room surface in the viewport (phase-4 plan 3.2/3.4; P4-04 implements).
-// Stub since P4-01: every material gets the flat fallback colour, no texture layer.
+// Material -> look of a room surface in the viewport (phase-4 plan 3.2/3.4, P4-04).
 //
-// Threads: one instance per user (not shared); no global state. Errors: none, an unknown material
-// gets the fallback look. Limits (P4-04): at most 24 layers per instance.
+// A material with a texture reference in the library (MaterialDefinition::texture, looked up by
+// AcousticMaterial::id) gets a layer of the room's texture array: the colour map
+// "<asset>_color.jpg" (resources/textures, P4-03a), its tile size, an opaque white tint. Layers are
+// handed out on first use, in that order; materials with the same asset share one layer.
+// Everything else gets a flat colour by the viewport style (AcousticMaterial::texture):
+//  - glass is always tinted and translucent (alpha kGlassAlpha), never textured;
+//  - the built-in materials without a reference use the fallback table of TextureAssignment.cpp
+//    (P4-03b: glass light blue, linoleum a flat tone, audience the layer of upholstery);
+//  - imported and C API materials (empty id), unknown ids and user materials whose colour map is
+//    not available get the flat style colour;
+//  - after kMaxLayers distinct assets, further assets get the flat style colour.
+// `available` decides which colour maps exist (the viewport passes the embedded ones; nowave-cli
+// embeds none, a decode failure removes one). Without it every referenced map counts as available.
+//
+// Threads: one instance per user (not shared); look() modifies it. No global state; the library
+// must outlive the instance (MaterialLibrary::builtIn() always does). Errors: none, every material
+// gets a look. Limits: at most kMaxLayers layers per instance.
 #pragma once
 
 #include "viewport/ViewportTypes.h"
@@ -12,7 +26,10 @@
 
 #include <glm/vec4.hpp>
 
+#include <cstddef>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nowave::viewport
@@ -22,22 +39,39 @@ struct SurfaceLook
 {
     float layer = -1.0f;
     float tileSizeM = 1.0f;
-    glm::vec4 tint { 0.42f, 0.46f, 0.52f, 1.0f }; // fallback colour of the former procedural shader
+    glm::vec4 tint { 0.42f, 0.46f, 0.52f, 1.0f }; // flat colour of the style Neutral
 };
 
 class TextureAssignment
 {
 public:
-    explicit TextureAssignment(const MaterialLibrary& library = MaterialLibrary::builtIn());
+    /** Most layers one instance hands out (plan 3.4: <= 24 layers of 1024^2 RGBA8, <= 134 MB). */
+    static constexpr std::size_t kMaxLayers = 24;
+    /** Opacity of glass (plan 3.4, the procedural shader's value since phase 1). */
+    static constexpr float kGlassAlpha = 0.55f;
 
-    /** Look of a material; assigns a new layer on first use of an asset (P4-04). */
+    /** True if the colour map with this file name can be drawn; called once per new asset. */
+    using Availability = std::function<bool(std::string_view file)>;
+
+    explicit TextureAssignment(const MaterialLibrary& library = MaterialLibrary::builtIn(),
+                               Availability available = {});
+
+    /** Look of a material; assigns a new layer on first use of an available asset. */
     SurfaceLook look(const AcousticMaterial& material);
 
-    /** Assets of the layers handed out so far, index = layer. */
+    /** Colour map files of the layers handed out so far, index = layer ("Bricks059_color.jpg"). */
     const std::vector<std::string>& layers() const noexcept;
+
+    /** File name of the colour map of an asset id: "<asset>_color.jpg" (naming rule of P4-03a). */
+    static std::string colourMapFile(std::string_view asset);
+
+    /** Flat colour (with alpha) of a viewport style; out-of-range values give the Neutral colour. */
+    static glm::vec4 styleColour(SurfaceTexture style) noexcept;
 
 private:
     const MaterialLibrary* library;
-    std::vector<std::string> layerAssets;
+    Availability available;
+    std::vector<std::string> layerFiles;
+    std::vector<std::string> unavailableFiles; // asked once each
 };
 } // namespace nowave::viewport
