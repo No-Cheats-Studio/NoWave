@@ -134,9 +134,8 @@ bool VulkanRaytracer::createPipeline()
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
 
-    VkDescriptorSetLayoutCreateInfo setLayoutInfo {
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
-    };
+    VkDescriptorSetLayoutCreateInfo setLayoutInfo {};
+    setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     setLayoutInfo.bindingCount = kDescriptorCount;
     setLayoutInfo.pBindings = bindings;
     if (vk().vkCreateDescriptorSetLayout(context.getDevice(), &setLayoutInfo, nullptr,
@@ -146,7 +145,8 @@ bool VulkanRaytracer::createPipeline()
         return false;
     }
 
-    VkPipelineLayoutCreateInfo layoutInfo { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    VkPipelineLayoutCreateInfo layoutInfo {};
+    layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     layoutInfo.setLayoutCount = 1;
     layoutInfo.pSetLayouts = &descriptorSetLayout;
     if (vk().vkCreatePipelineLayout(context.getDevice(), &layoutInfo, nullptr,
@@ -156,7 +156,8 @@ bool VulkanRaytracer::createPipeline()
         return false;
     }
 
-    VkShaderModuleCreateInfo shaderInfo { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    VkShaderModuleCreateInfo shaderInfo {};
+    shaderInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     shaderInfo.codeSize = shaders::kRaytracerSPVSizeBytes;
     shaderInfo.pCode = reinterpret_cast<const uint32_t*>(shaders::kRaytracerSPV);
     VkShaderModule shaderModule = VK_NULL_HANDLE;
@@ -166,14 +167,14 @@ bool VulkanRaytracer::createPipeline()
         return false;
     }
 
-    VkPipelineShaderStageCreateInfo stageInfo {
-        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
-    };
+    VkPipelineShaderStageCreateInfo stageInfo {};
+    stageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     stageInfo.module = shaderModule;
     stageInfo.pName = "main";
 
-    VkComputePipelineCreateInfo pipelineInfo { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    VkComputePipelineCreateInfo pipelineInfo {};
+    pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipelineInfo.stage = stageInfo;
     pipelineInfo.layout = pipelineLayout;
     const VkResult pipelineResult = vk().vkCreateComputePipelines(
@@ -188,7 +189,8 @@ bool VulkanRaytracer::createPipeline()
     VkDescriptorPoolSize poolSize {};
     poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     poolSize.descriptorCount = kDescriptorCount;
-    VkDescriptorPoolCreateInfo poolInfo { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    VkDescriptorPoolCreateInfo poolInfo {};
+    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.maxSets = 1;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
@@ -199,7 +201,8 @@ bool VulkanRaytracer::createPipeline()
         return false;
     }
 
-    VkDescriptorSetAllocateInfo allocInfo { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    VkDescriptorSetAllocateInfo allocInfo {};
+    allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     allocInfo.descriptorPool = descriptorPool;
     allocInfo.descriptorSetCount = 1;
     allocInfo.pSetLayouts = &descriptorSetLayout;
@@ -218,7 +221,8 @@ bool VulkanRaytracer::createBuffer(VkDeviceSize size,
 {
     constexpr VkMemoryPropertyFlags kHostVisible =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    VkBufferCreateInfo bufferInfo { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkBufferCreateInfo bufferInfo {};
+    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bufferInfo.size = size;
     bufferInfo.usage = usage;
     if (memory == Memory::DeviceLocal)
@@ -249,7 +253,8 @@ bool VulkanRaytracer::createBuffer(VkDeviceSize size,
     }
     buffer.flags = context.memoryTypeFlags(memoryType);
 
-    VkMemoryAllocateInfo allocInfo { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkMemoryAllocateInfo allocInfo {};
+    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocInfo.allocationSize = requirements.size;
     allocInfo.memoryTypeIndex = memoryType;
     if (vk().vkAllocateMemory(context.getDevice(), &allocInfo, nullptr, &buffer.memory) != VK_SUCCESS)
@@ -272,7 +277,8 @@ bool VulkanRaytracer::createBuffer(VkDeviceSize size,
 template <typename Record>
 bool VulkanRaytracer::submitAndWait(Record&& record, const char* what)
 {
-    VkCommandBufferAllocateInfo allocInfo { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    VkCommandBufferAllocateInfo allocInfo {};
+    allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     allocInfo.commandPool = context.getCommandPool();
     allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     allocInfo.commandBufferCount = 1;
@@ -283,7 +289,8 @@ bool VulkanRaytracer::submitAndWait(Record&& record, const char* what)
         return false;
     }
 
-    VkCommandBufferBeginInfo beginInfo { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkCommandBufferBeginInfo beginInfo {};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     bool success = vk().vkBeginCommandBuffer(commandBuffer, &beginInfo) == VK_SUCCESS;
     if (success)
@@ -294,7 +301,8 @@ bool VulkanRaytracer::submitAndWait(Record&& record, const char* what)
     VkResult result = VK_SUCCESS;
     if (success)
     {
-        VkSubmitInfo submitInfo { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        VkSubmitInfo submitInfo {};
+        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &commandBuffer;
         result = vk().vkQueueSubmit(context.getComputeQueue(), 1, &submitInfo, VK_NULL_HANDLE);
@@ -481,7 +489,8 @@ bool VulkanRaytracer::dispatch(uint32_t workCount, const RaytraceParameters& par
     const auto barrier = [&](VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStage,
                              VkAccessFlags srcAccess, VkPipelineStageFlags dstStage, VkAccessFlags dstAccess)
     {
-        VkMemoryBarrier memoryBarrier { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        VkMemoryBarrier memoryBarrier {};
+        memoryBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         memoryBarrier.srcAccessMask = srcAccess;
         memoryBarrier.dstAccessMask = dstAccess;
         vk().vkCmdPipelineBarrier(commandBuffer, srcStage, dstStage, 0, 1, &memoryBarrier, 0, nullptr,
