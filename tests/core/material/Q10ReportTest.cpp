@@ -126,7 +126,7 @@ TEST_CASE("Q10 report: scattering from the height and normal maps of the built-i
 
     const MaterialLibrary& library = MaterialLibrary::builtIn();
     std::size_t reported = 0;
-    line("id | class | asset | tile m | depth m | sigma(height) mm | sigma(normal) mm | residual | old (125..4k) | height-new | normal-new");
+    line("%s", "id | class | asset | tile m | depth m | sigma(height) mm | sigma(normal) mm | residual | old (125..4k) | height-new | normal-new");
     for (std::size_t i = 0; i < library.size(); ++i)
     {
         const MaterialDefinition& material = library.at(i);
