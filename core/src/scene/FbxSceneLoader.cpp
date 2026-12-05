@@ -1,17 +1,18 @@
 #include "scene/FbxSceneLoader.h"
 
 #include "scene/ImportedMaterial.h"
+#include "scene/SceneLoadSupport.h"
 
 #include <nowave/scene/PathPolicy.h>
 
 #include <ufbx.h>
 
 #include <glm/geometric.hpp>
-#include <cstdio>
+#include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
-#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -25,43 +26,12 @@ glm::vec3 toGlm(const ufbx_vec3& value) noexcept
              static_cast<float>(value.y),
              static_cast<float>(value.z) };
 }
-
-struct FileCloser
-{
-    void operator()(std::FILE* file) const noexcept { std::fclose(file); }
-};
-
-/** Opens the file by its path as it is: _wfopen with the UTF-16 path under Windows (no ANSI code
-    page, no second UTF-8 decoder, lone surrogates included), fopen with the native bytes elsewhere. */
-std::unique_ptr<std::FILE, FileCloser> openForReading(const std::filesystem::path& filePath)
-{
-    std::FILE* file = nullptr;
-#if defined(_WIN32)
-    if (_wfopen_s(&file, filePath.c_str(), L"rb") != 0)
-        file = nullptr;
-#else
-    file = std::fopen(filePath.c_str(), "rb");
-#endif
-    return std::unique_ptr<std::FILE, FileCloser>(file);
-}
 } // namespace
 
-SceneLoadResult FbxSceneLoader::loadFromFile(const std::filesystem::path& filePath)
+SceneLoadResult FbxSceneLoader::loadFromBytes(std::string bytes, const std::filesystem::path& filePath,
+                                              const SceneLoadLimits& limits)
 {
     SceneLoadResult result;
-    std::error_code status;
-    if (!std::filesystem::exists(filePath, status))
-    {
-        result.errorMessage = "File not found: " + utf8FromPath(filePath);
-        return result;
-    }
-
-    const auto file = openForReading(filePath);
-    if (!file)
-    {
-        result.errorMessage = "Cannot open FBX file: " + utf8FromPath(filePath);
-        return result;
-    }
 
     ufbx_load_opts options {};
     options.target_axes = ufbx_axes_right_handed_y_up;
@@ -71,18 +41,44 @@ SceneLoadResult FbxSceneLoader::loadFromFile(const std::filesystem::path& filePa
     // file's own paths never reach the file system and need no PathPolicy check.
     options.file_format = UFBX_FILE_FORMAT_FBX;
     options.load_external_files = false;
+    // P4-Q5: ufbx counts the memory of each allocator against its limit and stops with
+    // UFBX_ERROR_MEMORY_LIMIT (a hostile file can declare arrays far larger than itself). 0 would
+    // mean "no limit" to ufbx.
+    const std::size_t memoryLimit = std::max<std::size_t>(limits.maxParserMemoryBytes, 1);
+    options.temp_allocator.memory_limit = memoryLimit;
+    options.result_allocator.memory_limit = memoryLimit;
 
     ufbx_error error {};
     std::unique_ptr<ufbx_scene, decltype(&ufbx_free_scene)> scene(
-        ufbx_load_stdio(file.get(), &options, &error),
+        ufbx_load_memory(bytes.data(), bytes.size(), &options, &error),
         &ufbx_free_scene);
+    std::string().swap(bytes); // the scene holds its own data
     if (!scene)
     {
-        result.errorMessage = error.description.data != nullptr
-                                  ? std::string(error.description.data,
-                                                error.description.length)
-                                  : "Failed to parse FBX file.";
+        if (error.type == UFBX_ERROR_MEMORY_LIMIT)
+            result.errorMessage = "The room file needs more than " + detail::describeBytes(memoryLimit)
+                                  + " of memory to load.";
+        else
+            result.errorMessage = error.description.data != nullptr
+                                      ? std::string(error.description.data, error.description.length)
+                                      : "Failed to parse FBX file.";
         return result;
+    }
+
+    // P4-Q5: the triangles of every mesh instance, counted before anything is converted.
+    std::size_t triangleCount = 0; // stays <= maxTriangles
+    for (size_t nodeIndex = 0; nodeIndex < scene->nodes.count; ++nodeIndex)
+    {
+        const ufbx_node* node = scene->nodes.data[nodeIndex];
+        if (node == nullptr || node->mesh == nullptr)
+            continue;
+        if (node->mesh->num_triangles > limits.maxTriangles - triangleCount)
+        {
+            result.errorMessage = "The room file has more than " + detail::describeCount(limits.maxTriangles)
+                                  + " triangles.";
+            return result;
+        }
+        triangleCount += node->mesh->num_triangles;
     }
 
     auto mesh = std::make_shared<RoomMesh>();

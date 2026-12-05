@@ -9,7 +9,9 @@
 #include "standalone/StandaloneWindow.h"
 #include "support/AllocationCounter.h"
 
+#include <nowave/scene/PathPolicy.h>
 #include <nowave/scene/RoomPresets.h>
+#include <nowave/scene/SceneFileLoader.h>
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -27,6 +29,7 @@
 #include <functional>
 #include <ios>
 #include <random>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -587,6 +590,48 @@ TEST_CASE("Standalone state file: written as the blob, loaded back identical, ho
         CHECK(sameParameters(host.processor(), fresh.processor()));
         CHECK(valueOf(host, ParamIDs::dryWet) == valueOf(fresh, ParamIDs::dryWet));
     }
+}
+
+TEST_CASE("Standalone state file: saved and loaded in a folder with umlauts, with a room file from there",
+          "[standalone][state][unicode]")
+{
+    // P4-02: "Räume_ü" (UTF-8 in the source). The state file goes through juce::File (UTF-16 on
+    // Windows); the room path inside the state is UTF-8 and the processor opens it through the wide APIs.
+    TempFolder temp;
+    const auto folder = temp.folder.getChildFile(juce::String(juce::CharPointer_UTF8("R\xc3\xa4ume_\xc3\xbc")));
+    REQUIRE(folder.createDirectory());
+    const auto room = folder.getChildFile(juce::String(juce::CharPointer_UTF8("raum_\xc3\xbc.obj")));
+    REQUIRE(room.replaceWithText("v -2 0 -2.5\nv 2 0 -2.5\nv 2 0 2.5\nv -2 0 2.5\n"
+                                 "v -2 3 -2.5\nv 2 3 -2.5\nv 2 3 2.5\nv -2 3 2.5\n"
+                                 "f 1 2 3\nf 1 3 4\nf 5 7 6\nf 5 8 7\nf 1 5 6\nf 1 6 2\n"
+                                 "f 2 6 7\nf 2 7 3\nf 3 7 8\nf 3 8 4\nf 4 8 5\nf 4 5 1\n"));
+    const auto loadedRoom = SceneFileLoader::loadFromFile(pathFromUtf8(room.getFullPathName().toStdString()));
+    REQUIRE(loadedRoom.success);
+
+    StandaloneHost host;
+    host.nowaveProcessor().setDevice(DeviceId::cpu());
+    setParameter(host, ParamIDs::dryWet, 35.0f);
+    host.nowaveProcessor().setRoomMesh(loadedRoom.mesh, "file", room.getFullPathName());
+
+    const auto file = folder.getChildFile(juce::String(juce::CharPointer_UTF8("zustand_\xc3\xa4")) + kStateFileExtension);
+    REQUIRE(host.saveStateFile(file).wasOk());
+    CHECK(bytesOf(file) == host.getState());
+
+    StandaloneHost other;
+    const auto loaded = other.loadStateFile(file);
+    INFO(loaded.getErrorMessage());
+    REQUIRE(loaded.wasOk());
+    // Parameters, not the bytes: with a room the per-room settings are taken again from the live
+    // parameters (dst/src_eq_mid_freq 999.99994 -> 1000.0), as in the preset-room section above.
+    CHECK(sameParameters(host.processor(), other.processor()));
+    const auto reloaded = other.getState();
+    const std::string reloadedText(static_cast<const char*>(reloaded.getData()), reloaded.getSize());
+    CHECK(reloadedText.find("R&#228;ume_&#252;") != std::string::npos); // the room path, XML-escaped
+    CHECK(reloadedText.find("raum_&#252;.obj\"") != std::string::npos);
+    const auto restoredRoom = other.nowaveProcessor().getRoomMesh();
+    REQUIRE(restoredRoom != nullptr); // the room file of the state was found in the umlaut folder
+    CHECK(restoredRoom->triangles.size() == 12);
+    CHECK(other.renderBlocker().isEmpty());
 }
 
 TEST_CASE("Standalone settings: device setup, input mute, routing and plugin state in a properties file",

@@ -756,6 +756,60 @@ TEST_CASE("nowave-cli --scene renders a scene file; a broken scene is a file pro
     }
 }
 
+TEST_CASE("nowave-cli reads --state, the room file of the state and --scene from a folder with umlauts",
+          "[cli][unicode]")
+{
+    // P4-02: "Räume_ü" (UTF-8 in the source); the arguments come from the wide command line, the
+    // room path of the state is UTF-8 in the state and opened through the wide APIs.
+    TempFolder temp;
+    const auto folder = temp / juce::String(juce::CharPointer_UTF8("R\xc3\xa4ume_\xc3\xbc"));
+    REQUIRE(folder.createDirectory());
+    const auto input = folder.getChildFile("in.wav");
+    REQUIRE(writeMono(input, makeInput(1, 100, 480, 0.02), kRate));
+    const auto out = folder.getChildFile(juce::String(juce::CharPointer_UTF8("aus_\xc3\xa4.wav")));
+
+    SECTION("--state with a file room in the same folder")
+    {
+        const auto room = folder.getChildFile(juce::String(juce::CharPointer_UTF8("raum_\xc3\xbc.obj")));
+        REQUIRE(room.replaceWithText("v -2 0 -2.5\nv 2 0 -2.5\nv 2 0 2.5\nv -2 0 2.5\n"
+                                     "v -2 3 -2.5\nv 2 3 -2.5\nv 2 3 2.5\nv -2 3 2.5\n"
+                                     "f 1 2 3\nf 1 3 4\nf 5 7 6\nf 5 8 7\nf 1 5 6\nf 1 6 2\n"
+                                     "f 2 6 7\nf 2 7 3\nf 3 7 8\nf 3 8 4\nf 4 8 5\nf 4 5 1\n"));
+        const auto roomPath = room.getFullPathName();
+        REQUIRE_FALSE(roomPath.containsAnyOf("&<>\"")); // goes into an XML attribute as it is
+        const auto xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?> <NOWAVE_STATE stateFormat=\"1\" nowaveVersion=\"1.0.0\" "
+                         "gpuDevice=\"cpu\"><PARAM id=\"dry_wet\" value=\"100.0\"/><ROOM type=\"file\" id=\""
+                         + roomPath.toStdString() + "\"/></NOWAVE_STATE>";
+        const auto blob = stateBlob(xml);
+        const auto state = folder.getChildFile(juce::String(juce::CharPointer_UTF8("zustand_\xc3\xa4.nwstate")));
+        REQUIRE(state.replaceWithData(blob.getData(), blob.getSize()));
+
+        const auto run = runCli({ "render", "--in", input.getFullPathName(), "--out", out.getFullPathName(), "--state",
+                                  state.getFullPathName(), "--device", "cpu", "--tail", "0.25" },
+                                120000);
+        INFO(run.output);
+        REQUIRE(run.finished);
+        CHECK(run.exitCode == 0); // a refused or unreadable room of the state would be exit 2
+        const auto audio = readAudio(out);
+        REQUIRE(audio.ok);
+        CHECK(audio.data.size() == kInputSamples + 12000);
+    }
+    SECTION("--scene")
+    {
+        const auto scene = folder.getChildFile(juce::String(juce::CharPointer_UTF8("szene_\xc3\xbc.json")));
+        REQUIRE(scene.replaceWithText(kSceneJson));
+        const auto run = runCli({ "render", "--in", input.getFullPathName(), "--out", out.getFullPathName(), "--scene",
+                                  scene.getFullPathName(), "--device", "cpu", "--tail", "0.25" },
+                                120000);
+        INFO(run.output);
+        REQUIRE(run.finished);
+        CHECK(run.exitCode == 0);
+        const auto audio = readAudio(out);
+        REQUIRE(audio.ok);
+        CHECK(energyFrom(audio.data, kTailFrom) > 1e-6);
+    }
+}
+
 TEST_CASE("The shared code reads and writes only WAV and AIFF (no FLAC, no Ogg Vorbis)", "[cli]")
 {
     juce::AudioFormatManager formats;

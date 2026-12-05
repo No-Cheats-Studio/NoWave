@@ -1,6 +1,7 @@
 #include "scene/ObjSceneLoader.h"
 
 #include "scene/ImportedMaterial.h"
+#include "scene/SceneLoadSupport.h"
 
 #include <nowave/scene/PathPolicy.h>
 
@@ -8,8 +9,10 @@
 #include <tiny_obj_loader.h>
 
 #include <algorithm>
-#include <fstream>
+#include <cstdint>
+#include <istream>
 #include <map>
+#include <set>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -31,6 +34,174 @@ namespace
 {
 // An mtllib name longer than any allowed path is refused before it is decoded.
 constexpr std::size_t kMaxMaterialLibraryName = 32767;
+
+// Fixed guards against hostile OBJ text (P4-02, documented at SceneLoadLimits). tinyobjloader's ear
+// clipping of a polygon with n corners takes up to ~n^3/3 steps (each of the n - 3 cuts may try every
+// corner, each try may test every corner); the corners cubed of all polygons with 5 or more corners
+// may sum to 1024^3, so that work stays bounded. Measured (P4-02 bench, Release): one convex
+// 1024-gon 11 ms, eight 512-gons 14 ms.
+constexpr std::uint64_t kMaxPolygonWork = std::uint64_t { 1024 } * 1024 * 1024;
+// Different mtllib names one OBJ may try (each one is a PathPolicy check on the file system).
+constexpr std::size_t kMaxMaterialLibraries = 256;
+// Materials of all material libraries of one OBJ; tinyobjloader keeps ~1.8 KB per material, so a
+// 4 MiB MTL of "newmtl a" lines alone would take ~1.2 GB.
+constexpr std::size_t kMaxMaterials = 16384;
+
+bool isBlank(char character) noexcept
+{
+    return character == ' ' || character == '\t';
+}
+
+struct ObjTextScan
+{
+    std::uintmax_t triangles = 0;       // n - 2 per polygon of n corners, 1 below 3 corners
+    std::uint64_t polygonWork = 0;      // sum of n^3 over polygons with 5+ corners, saturating
+    bool materialLibrariesCut = false;  // an mtllib line named more than kMaxMaterialLibraries
+};
+
+/** Corners of an 'f' statement as tinyobjloader reads them: blank-separated tokens up to the end of
+    the line or a NUL (each token is one corner; a token it cannot read fails the whole file). */
+std::uint64_t countCorners(const std::string& text, std::size_t from, std::size_t end) noexcept
+{
+    std::uint64_t corners = 0;
+    bool inToken = false;
+    for (std::size_t i = from; i < end; ++i)
+    {
+        const bool blank = isBlank(text[i]);
+        if (!blank && !inToken)
+            ++corners;
+        inToken = !blank;
+    }
+    return corners;
+}
+
+/**
+ * Cuts an mtllib line after kMaxMaterialLibraries names (a NUL ends the line for the parser), so a
+ * hostile line of millions of names is never split into millions of strings. Names are counted like
+ * tinyobjloader's SplitString: separated by ' ', a backslash escapes the next character.
+ */
+bool cutMaterialLibraryNames(std::string& text, std::size_t from, std::size_t end) noexcept
+{
+    std::size_t names = 0;
+    bool inName = false;
+    bool escaping = false;
+    for (std::size_t i = from; i < end; ++i)
+    {
+        const char character = text[i];
+        if (escaping)
+        {
+            escaping = false;
+            inName = true;
+        }
+        else if (character == '\\')
+        {
+            escaping = true;
+        }
+        else if (character == ' ')
+        {
+            if (inName && ++names == kMaxMaterialLibraries)
+            {
+                text[i] = '\0';
+                for (std::size_t rest = i + 1; rest < end; ++rest)
+                    if (text[rest] != ' ')
+                        return true;
+                return false;
+            }
+            inName = false;
+        }
+        else
+        {
+            inName = true;
+        }
+    }
+    return false;
+}
+
+/**
+ * One pass over the OBJ text before tinyobjloader sees it (P4-02). It splits lines and statements
+ * exactly like tinyobjloader (lines end at '\n', '\r' or "\r\n"; the parser reads a line as a C string,
+ * so a NUL ends it; leading blanks are skipped) and
+ * - counts the triangles the polygons ('f') can give and the ear-clipping work, stopping as soon as
+ *   either is over its limit;
+ * - turns lines ('l'), points ('p'), tags ('t') and group names ('g') into comments: NoWave uses none
+ *   of them, and tinyobjloader would store them at many times their size (a tag line of 19 bytes
+ *   allocates ~320 KB). Without 'g' all faces land in one shape; the triangles, their order and
+ *   their materials stay the same ('g' does not reset the material);
+ * - cuts mtllib lines after kMaxMaterialLibraries names.
+ */
+ObjTextScan scanObjText(std::string& text, std::uintmax_t maxTriangles)
+{
+    ObjTextScan scan;
+    const std::size_t size = text.size();
+    std::size_t lineStart = 0;
+    while (lineStart < size)
+    {
+        std::size_t lineEnd = lineStart;
+        while (lineEnd < size && text[lineEnd] != '\n' && text[lineEnd] != '\r')
+            ++lineEnd;
+        std::size_t next = lineEnd;
+        if (next < size)
+            next += (text[next] == '\r' && next + 1 < size && text[next + 1] == '\n') ? 2 : 1;
+
+        std::size_t end = lineStart;
+        while (end < lineEnd && text[end] != '\0')
+            ++end;
+        std::size_t token = lineStart;
+        while (token < end && isBlank(text[token]))
+            ++token;
+
+        if (token + 1 < end && isBlank(text[token + 1]))
+        {
+            const char statement = text[token];
+            if (statement == 'f')
+            {
+                const auto corners = countCorners(text, token + 2, end);
+                scan.triangles += corners >= 3 ? corners - 2 : 1;
+                if (corners >= 5)
+                {
+                    // Saturates just above the limit; 2048^3 = 2^33 cannot overflow the sum.
+                    const std::uint64_t cube = corners > 2048 ? kMaxPolygonWork + 1 : corners * corners * corners;
+                    scan.polygonWork = std::min(scan.polygonWork + cube, kMaxPolygonWork + 1);
+                }
+                if (scan.triangles > maxTriangles || scan.polygonWork > kMaxPolygonWork)
+                    return scan;
+            }
+            else if (statement == 'l' || statement == 'p' || statement == 't' || statement == 'g')
+            {
+                text[token] = '#';
+            }
+        }
+        else if (end - token >= 7 && text.compare(token, 6, "mtllib") == 0 && isBlank(text[token + 6]))
+        {
+            if (cutMaterialLibraryNames(text, token + 7, end))
+                scan.materialLibrariesCut = true;
+        }
+        lineStart = next;
+    }
+    return scan;
+}
+
+/** Upper bound of the materials tinyobjloader's LoadMtl makes from MTL text: one per "newmtl" line
+    (leading blanks skipped, a blank after the keyword), at least one. */
+std::size_t countMaterials(const std::string& text) noexcept
+{
+    std::size_t materials = 0;
+    std::size_t lineStart = 0;
+    const std::size_t size = text.size();
+    while (lineStart < size)
+    {
+        std::size_t lineEnd = lineStart;
+        while (lineEnd < size && text[lineEnd] != '\n' && text[lineEnd] != '\r')
+            ++lineEnd;
+        std::size_t token = lineStart;
+        while (token < lineEnd && isBlank(text[token]))
+            ++token;
+        if (lineEnd - token >= 7 && text.compare(token, 6, "newmtl") == 0 && isBlank(text[token + 6]))
+            ++materials;
+        lineStart = lineEnd + 1;
+    }
+    return std::max<std::size_t>(materials, 1);
+}
 
 #if defined(_WIN32)
 /** The OBJ text of a name: UTF-8 when it is valid UTF-8 (Blender and most exporters write it),
@@ -85,12 +256,18 @@ std::filesystem::path materialLibraryPath(const std::filesystem::path& folder, c
  * line or keeps the default material, the room still loads. Texture names in the MTL (map_Kd, ...)
  * are only parsed as text by tinyobjloader and never opened; NoWave reads the material names only.
  * A later feature that opens a texture has to send its path through checkForeignFilePath as well.
+ *
+ * Limits (P4-Q5, P4-02): an MTL over maxMaterialFileBytes or one that would bring the materials of
+ * the OBJ over kMaxMaterials is not used (warning); at most kMaxMaterialLibraries different names are
+ * tried, a name tried before is not checked again (tinyobjloader retries a failed name on every
+ * mtllib line).
  */
 class PolicyMaterialReader final : public tinyobj::MaterialReader
 {
 public:
-    PolicyMaterialReader(std::filesystem::path objFolder, std::vector<std::string>& warningsOut)
-        : folder(std::move(objFolder)), warnings(warningsOut)
+    PolicyMaterialReader(std::filesystem::path objFolder, const SceneLoadLimits& loadLimits,
+                         std::vector<std::string>& warningsOut)
+        : folder(std::move(objFolder)), limits(loadLimits), warnings(warningsOut)
     {
     }
 
@@ -106,6 +283,18 @@ public:
         else if (matId.size() > kMaxMaterialLibraryName)
             problem = PathProblem::TooLong;
 
+        if (problem == PathProblem::None)
+        {
+            if (tried.count(matId) > 0)
+                return false; // refused before, the warning is there already
+            if (tried.size() >= kMaxMaterialLibraries)
+            {
+                addWarning(tooManyLibrariesWarning());
+                return false;
+            }
+            tried.insert(matId);
+        }
+
         PathCheck checked;
         if (problem == PathProblem::None)
         {
@@ -118,14 +307,37 @@ public:
             return false;
         }
 
-        std::ifstream stream(checked.path, std::ios::binary);
-        if (!stream)
+        std::string text;
+        switch (detail::readFileLimited(checked.path, limits.maxMaterialFileBytes, text))
         {
-            addWarning("The material library of the OBJ file cannot be opened.");
+            case detail::FileRead::Ok:
+                break;
+            case detail::FileRead::TooLarge:
+                addWarning("The material library of the OBJ file is not used: it is larger than "
+                           + detail::describeBytes(limits.maxMaterialFileBytes) + ".");
+                return false;
+            case detail::FileRead::Missing:
+            case detail::FileRead::CannotOpen:
+                addWarning("The material library of the OBJ file cannot be opened.");
+                return false;
+        }
+        if (countMaterials(text) > kMaxMaterials - std::min(materials->size(), kMaxMaterials))
+        {
+            addWarning("The material library of the OBJ file is not used: the OBJ file would have more than "
+                       + detail::describeCount(kMaxMaterials) + " materials.");
             return false;
         }
+
+        detail::MemoryStreamBuffer buffer(text);
+        std::istream stream(&buffer);
         tinyobj::LoadMtl(matMap, materials, &stream, warn, err);
         return true;
+    }
+
+    static std::string tooManyLibrariesWarning()
+    {
+        return "The OBJ file names more than " + detail::describeCount(kMaxMaterialLibraries)
+               + " material libraries; the others are not used.";
     }
 
 private:
@@ -137,28 +349,33 @@ private:
     }
 
     const std::filesystem::path folder;
+    const SceneLoadLimits limits;
     std::vector<std::string>& warnings;
+    std::set<std::string> tried; // at most kMaxMaterialLibraries names of at most kMaxMaterialLibraryName bytes
 };
 } // namespace
 
-SceneLoadResult ObjSceneLoader::loadFromFile(const std::filesystem::path& filePath)
+SceneLoadResult ObjSceneLoader::loadFromText(std::string text, const std::filesystem::path& filePath,
+                                             const SceneLoadLimits& limits)
 {
     SceneLoadResult result;
 
-    std::error_code status;
-    if (!std::filesystem::exists(filePath, status))
+    // P4-Q5/P4-02: count before parsing, so tinyobjloader never builds a room over the limits.
+    const auto scan = scanObjText(text, limits.maxTriangles);
+    if (scan.triangles > limits.maxTriangles)
     {
-        result.errorMessage = "File not found: " + utf8FromPath(filePath);
+        result.errorMessage = "The room file has more than " + detail::describeCount(limits.maxTriangles)
+                              + " triangles.";
         return result;
     }
-
-    // The OBJ is opened by its path as it is (MSVC: wide API), never through the ANSI code page.
-    std::ifstream stream(filePath, std::ios::binary);
-    if (!stream)
+    if (scan.polygonWork > kMaxPolygonWork)
     {
-        result.errorMessage = "Cannot open OBJ file: " + utf8FromPath(filePath);
+        result.errorMessage = "The polygons of the room file have too many corners (more than 1,024 in one "
+                              "polygon, or many large polygons).";
         return result;
     }
+    if (scan.materialLibrariesCut)
+        result.warnings.push_back(PolicyMaterialReader::tooManyLibrariesWarning());
 
     // Material libraries are looked up next to the OBJ. absolute() only completes a relative path
     // of the caller (CLI, library); a foreign path has passed PathPolicy and is absolute already.
@@ -166,17 +383,34 @@ SceneLoadResult ObjSceneLoader::loadFromFile(const std::filesystem::path& filePa
     auto absolutePath = std::filesystem::absolute(filePath, absoluteError);
     if (absoluteError)
         absolutePath = filePath;
-    PolicyMaterialReader materialReader(absolutePath.lexically_normal().parent_path(), result.warnings);
+    PolicyMaterialReader materialReader(absolutePath.lexically_normal().parent_path(), limits, result.warnings);
 
     tinyobj::attrib_t attrib;
     std::vector<tinyobj::shape_t> shapes;
     std::vector<tinyobj::material_t> objMaterials;
-    std::string warning;
     std::string error;
-    if (!tinyobj::LoadObj(&attrib, &shapes, &objMaterials, &warning, &error, &stream, &materialReader,
-                          /*triangulate*/ true, /*default_vcols_fallback*/ true))
     {
-        result.errorMessage = error.empty() ? "Failed to parse OBJ file." : error;
+        detail::MemoryStreamBuffer buffer(text);
+        std::istream stream(&buffer);
+        // No warning text (nullptr): NoWave does not use it, and tinyobjloader appends ~40 bytes per
+        // unknown usemtl or failed mtllib line to it, several times the size of a hostile file.
+        if (!tinyobj::LoadObj(&attrib, &shapes, &objMaterials, nullptr, &error, &stream, &materialReader,
+                              /*triangulate*/ true, /*default_vcols_fallback*/ true))
+        {
+            result.errorMessage = error.empty() ? "Failed to parse OBJ file." : error;
+            return result;
+        }
+    }
+    std::string().swap(text); // parsed; the room is built from attrib and shapes
+
+    // Defense in depth: ear clipping never gives more triangles than the count above.
+    std::uintmax_t parsedTriangles = 0;
+    for (const auto& shape : shapes)
+        parsedTriangles += shape.mesh.num_face_vertices.size();
+    if (parsedTriangles > limits.maxTriangles)
+    {
+        result.errorMessage = "The room file has more than " + detail::describeCount(limits.maxTriangles)
+                              + " triangles.";
         return result;
     }
 

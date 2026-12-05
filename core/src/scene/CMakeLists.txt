@@ -18,6 +18,7 @@ add_library(nowave_scene STATIC
     PathPolicy.cpp
     RoomMesh.cpp
     SceneFileLoader.cpp
+    SceneLoadSupport.h
 )
 set_target_properties(nowave_scene PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
