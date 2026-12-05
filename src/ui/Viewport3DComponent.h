@@ -1,27 +1,68 @@
 ﻿#pragma once
 
+#include "PluginProcessor.h"
 #include "parameters/ParameterLayout.h"
 #include "ui/LevelLegendComponent.h"
 #include "ui/SoundView.h"
 #include "ui/TextureLibrary.h"
+#include "ui/ViewportToolbar.h"
 #include "viewport/ViewportTypes.h"
 
+#include <nowave/generator/SceneBuilder.h>
+#include <nowave/generator/SceneDocument.h>
 #include <nowave/scene/RoomMesh.h>
 #include <nowave/sim/EmitterLayout.h>
 #include <nowave/sim/RaySegment.h>
 
 #include <atomic>
 #include <array>
+#include <cstdint>
 #include <functional>
+#include <glm/mat4x4.hpp>
+#include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_opengl/juce_opengl.h>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace nowave
 {
+/**
+ * The 3D view of the editor (phase-4 plan 3.1-3.4): the room with its colour maps, the furniture and
+ * source/receiver models, ray paths and the sound cloud; camera navigation and the furniture edit
+ * mode (P4-07).
+ *
+ * Data flow (P4-07): a 20 Hz poller on the message thread reads the RoomViewProvider and the
+ * SetupProvider. A RoomView with another generation than the one shown is taken over (room
+ * triangles without the pieces that have a model, the furniture models, the furniture switch, the
+ * hints through onRoomViewChanged), so a room the processor changes alone (a state of the host,
+ * plan 2.2) reaches the view within 50 ms plus one frame. A changed setup rebuilds the source and
+ * receiver models. The render thread only uploads and draws copies.
+ *
+ * Drawing: the room is opaque. Seen from outside, the walls whose front side faces away from the
+ * room's inside are culled (doll's house view; the facing comes from viewport::roomFacing, a room
+ * without a clear facing is drawn without culling); seen from inside every wall shows. The room
+ * wireframe lies on the surfaces (polygon offset, GL_LEQUAL). Glass (alpha < 1) is drawn after
+ * everything opaque without writing depth. Furniture: one vertex buffer per model, drawn once per
+ * piece with its matrix. Sources and receivers: viewport::emitterDrawData (only stands and legs follow
+ * the height of the point), plus a thin line along the emitter direction.
+ *
+ * Edit mode (toolbar "Edit", only rooms with RoomView::editable): a click on a piece selects it
+ * (outlined), dragging moves a local preview along the floor (viewport::dragOnFloor, clamped into
+ * the room box), releasing hands RoomEdit::Move to onRoomEdit; R turns the selection by 15
+ * degrees, Del or Backspace removes it, Esc deselects. A click on empty space deselects and
+ * navigates the camera as outside edit mode. The toolbar's furniture switch and Reset hand
+ * SetFurnishing and Reset to onRoomEdit. A failed edit drops the preview (the editor shows the
+ * message).
+ *
+ * Threads: everything public is message thread only, except getCameraPose, getRoomShading and
+ * getTextureStats (any thread). The OpenGLRenderer overrides run on the GL thread.
+ */
 class Viewport3DComponent final : public juce::Component,
                                   public juce::OpenGLRenderer,
                                   private juce::Timer
@@ -29,22 +70,50 @@ class Viewport3DComponent final : public juce::Component,
 public:
     using RayPathProvider =
         std::function<std::shared_ptr<const std::vector<RaySegment>>()>;
-
-    /** The sources and receivers to draw (NoWaveAudioProcessor::emitterSnapshot); message thread. */
-    using EmitterProvider = std::function<EmitterLayout()>;
+    /** The room as the processor holds it (NoWaveAudioProcessor::getRoomView). */
+    using RoomViewProvider = std::function<RoomView()>;
+    /** The sources and receivers (NoWaveAudioProcessor::currentSetup as a MultiSourceSetup). */
+    using SetupProvider = std::function<MultiSourceSetup()>;
 
     Viewport3DComponent(const ParameterPointers& paramPointers,
                         RayPathProvider rayPathProvider,
-                        EmitterProvider emitterProvider,
+                        RoomViewProvider roomViewProvider,
+                        SetupProvider setupProvider,
                         std::function<void()> onChangeRoomRequested);
     ~Viewport3DComponent() override;
 
-    /** Message thread. The room to draw; a valid mesh also moves the camera to its centre. */
+    /** Applies a furniture edit (the editor: NoWaveAudioProcessor::editRoom). Without it, edits are dropped. */
+    std::function<juce::Result(const RoomEdit&)> onRoomEdit;
+    /** Called after a RoomView with a new generation was taken over (the editor's hint line). */
+    std::function<void(const RoomView&)> onRoomViewChanged;
+
+    /**
+     * Polls both providers now, as the 20 Hz poller does: takes over a RoomView of another generation
+     * and rebuilds the emitter models after a change of the setup or of the floor height.
+     */
+    void refresh();
+
+    /**
+     * A room mesh without furniture that does not come from the RoomViewProvider (tests): drawn
+     * whole, not editable; a valid mesh moves the camera to its centre. The next RoomView with a new
+     * generation replaces it.
+     */
     void setRoomMesh(std::shared_ptr<const RoomMesh> mesh);
+
+    /** Generation and triangle count of the room the view took over last (0, 0 before the first). */
+    std::uint64_t getShownRoomGeneration() const noexcept { return shownGeneration; }
+    std::size_t getShownTriangleCount() const noexcept;
+
+    /** Edit mode (the toolbar's "Edit" does the same); only possible in an editable, furnished room. */
+    void setEditMode(bool editing);
+    bool isEditMode() const noexcept { return toolbar.isEditMode(); }
+    /** Id of the selected piece of furniture, empty if none. */
+    std::string getSelectedFurniture() const { return selectedId; }
+    ViewportToolbar& getToolbar() noexcept { return toolbar; }
 
     /**
      * Message thread. Camera of the next frames (fovDeg is clamped to 1..170). It stays until the
-     * user moves the camera or the next setRoomMesh() centres it again.
+     * user moves the camera or another room (other bounds) centres it again.
      */
     void setCameraPose(const viewport::CameraPose& pose);
     /** Any thread: the current camera (the user's navigation included). */
@@ -100,6 +169,7 @@ public:
     void mouseDown(const juce::MouseEvent& event) override;
     void mouseUp(const juce::MouseEvent& event) override;
     void mouseDrag(const juce::MouseEvent& event) override;
+    bool keyPressed(const juce::KeyPress& key) override;
     void timerCallback() override;
 
     void newOpenGLContextCreated() override;
@@ -107,6 +177,36 @@ public:
     void openGLContextClosing() override;
 
 private:
+    /** Furniture models to draw (message thread builds, render thread reads a snapshot). */
+    struct FurnitureScene
+    {
+        struct Piece
+        {
+            std::string model; // ModelCatalog key
+            glm::mat4 transform { 1.0f };
+        };
+        std::vector<Piece> pieces;
+        std::optional<glm::mat4> selection; // hull of the selected piece (outline)
+    };
+    /** Source and receiver models plus direction lines (message thread builds). */
+    struct EmitterScene
+    {
+        std::vector<viewport::DrawVertex> models; // world space, group colours applied
+        struct Line
+        {
+            glm::vec3 from, to, colour;
+        };
+        std::vector<Line> lines;
+        std::shared_ptr<const EmitterLayout> layout; // receivers of the sound cloud
+    };
+    /** A model in GPU memory (render thread). */
+    struct ModelBuffer
+    {
+        GLuint vao = 0;
+        GLuint vbo = 0;
+        GLsizei count = 0;
+    };
+
     /** Render thread: the scene into the bound framebuffer (viewport width x height pixels). */
     void drawScene(int width, int height);
     /** Render thread: serves the capture requests (all of them invalid if `canDraw` is false). */
@@ -115,33 +215,64 @@ private:
     /** Render thread: compiles and links the room shaders (textured, else flat; checked). */
     void createRoomShader();
     void uploadPendingMeshIfNeeded();
+    void uploadEmittersIfNeeded();
     void uploadRayPathsIfNeeded();
-    /** Polls the emitter provider on the message thread; the render thread reads the copy. */
-    void refreshEmitters();
-    std::shared_ptr<const EmitterLayout> currentEmitters() const;
-    void createMarkerGeometry();
-    void createDirectionGeometry();
+    const ModelBuffer* modelBuffer(const std::string& key);
     void createRayGeometry();
+    void createOutlineGeometry();
     void destroyBuffers();
+
+    // Message thread.
+    void takeOverRoomView(RoomView view);
+    void showMesh(std::shared_ptr<const RoomMesh> mesh,
+                  std::shared_ptr<const std::vector<FurnitureInstance>> furniture, bool centreCamera);
+    void rebuildFurnitureScene();
+    void rebuildEmitters(const MultiSourceSetup& setup);
+    std::shared_ptr<const EmitterScene> currentEmitters() const;
+    std::shared_ptr<const FurnitureScene> currentFurniture() const;
+    viewport::Ray rayAt(juce::Point<float> position) const;
+    const FurnitureInstance* selectedPiece() const;
+    void submitEdit(const RoomEdit& edit);
+    void clearSelection();
+    void updateHint();
 
     const ParameterPointers& params;
     RayPathProvider rayPathProvider;
-    EmitterProvider emitterProvider;
+    RoomViewProvider roomViewProvider;
+    SetupProvider setupProvider;
 
-    struct EmitterPoller final : private juce::Timer
+    struct Poller final : private juce::Timer
     {
-        explicit EmitterPoller(Viewport3DComponent& o) : owner(o) { startTimerHz(20); }
-        ~EmitterPoller() override { stopTimer(); }
-        void timerCallback() override { owner.refreshEmitters(); }
+        explicit Poller(Viewport3DComponent& o) : owner(o) { startTimerHz(20); }
+        ~Poller() override { stopTimer(); }
+        void timerCallback() override { owner.refresh(); }
         Viewport3DComponent& owner;
     };
-    mutable std::mutex emitterMutex;
-    std::shared_ptr<const EmitterLayout> emitters;
-    std::unique_ptr<EmitterPoller> emitterPoller;
+    std::unique_ptr<Poller> poller;
+
+    // Message thread: what the view shows.
+    bool hasShownView = false;
+    std::uint64_t shownGeneration = 0;
+    std::shared_ptr<const RoomMesh> shownMesh;
+    std::shared_ptr<const std::vector<FurnitureInstance>> shownFurniture;
+    std::vector<float> shownSetupKey;
+    float shownFloorY = 0.0f;
+    MultiSourceSetup lastSetup;
+    bool haveSetup = false;
+    std::string selectedId;
+    bool draggingPiece = false;
+    bool previewActive = false;
+    FurnitureTransform previewTransform;
+    glm::vec2 grabOffset { 0.0f };
+
+    mutable std::mutex sceneMutex; // furniture and emitter snapshots
+    std::shared_ptr<const FurnitureScene> furnitureScene;
+    std::shared_ptr<const EmitterScene> emitterScene;
+    bool emittersDirty = false;
 
     juce::OpenGLContext openGLContext;
-    std::unique_ptr<juce::OpenGLShaderProgram> shader;     // markers, rays, cloud, room wireframe
-    std::unique_ptr<juce::OpenGLShaderProgram> roomShader; // room surfaces (viewport::DrawVertex)
+    std::unique_ptr<juce::OpenGLShaderProgram> shader;     // rays, cloud, wireframe, lines, outline
+    std::unique_ptr<juce::OpenGLShaderProgram> roomShader; // room surfaces and models (viewport::DrawVertex)
     std::atomic<RoomShading> roomShading { RoomShading::None };
     std::atomic<bool> failRoomShaderForTesting { false };
     TextureLibrary textureLibrary;
@@ -166,19 +297,26 @@ private:
     GLint uPointScaleLoc { -1 };
     GLint roomMvpLoc { -1 };
     GLint roomModelLoc { -1 };
+    GLint roomNormalLoc { -1 };
     GLint roomAlphaLoc { -1 };
     GLint roomTexturesLoc { -1 };
 
+    // Render thread.
     GLuint roomVao { 0 };
     GLuint roomVbo { 0 };
     GLsizei roomVertexCount { 0 };
-
-    GLuint markerVao { 0 };
-    GLuint markerVbo { 0 };
-    GLsizei markerVertexCount { 0 };
-    GLuint directionVao { 0 };
-    GLuint directionVbo { 0 };
-    GLsizei directionVertexCount { 0 };
+    GLsizei roomOpaqueCount { 0 }; // [0, opaque) opaque, [opaque, count) translucent (glass)
+    int roomCulling { 0 };         // 0 none, 1 cull back faces (CCW front), 2 cull back faces (CW front)
+    std::map<std::string, ModelBuffer> modelBuffers;
+    GLuint emitterVao { 0 };
+    GLuint emitterVbo { 0 };
+    GLsizei emitterVertexCount { 0 };
+    GLuint lineVao { 0 };
+    GLuint lineVbo { 0 };
+    std::vector<glm::vec3> lineColours;
+    GLuint outlineVao { 0 };
+    GLuint outlineVbo { 0 };
+    GLsizei outlineVertexCount { 0 };
     GLuint rayPathVao { 0 };
     GLuint rayPathVbo { 0 };
     GLsizei rayPathVertexCount { 0 };
@@ -202,6 +340,7 @@ private:
 
     std::mutex meshMutex;
     std::shared_ptr<const RoomMesh> pendingMesh;
+    std::shared_ptr<const std::vector<FurnitureInstance>> pendingFurniture;
     bool meshDirty { false };
 
     std::atomic<float> cameraX { 0.0f };
@@ -216,6 +355,7 @@ private:
     juce::Label roomNameLabel;
     juce::Label cameraHintLabel;
     LevelLegendComponent levelLegend;
+    ViewportToolbar toolbar;
     juce::TextButton changeRoomButton { "Change Room" };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Viewport3DComponent)

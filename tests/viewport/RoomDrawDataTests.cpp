@@ -1,5 +1,6 @@
 // Tests of src/viewport/RoomDrawData.h (P4-04): room mesh -> viewport triangles with the look of
-// every material (phase-4 plan 3.2).
+// every material (phase-4 plan 3.2); since P4-07 the facing of a room (which side its triangles
+// turn their front to), from which the viewport chooses the faces to cull.
 
 #include "viewport/RoomDrawData.h"
 
@@ -8,11 +9,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -20,6 +23,7 @@ namespace
 using nowave::FurnitureInstance;
 using nowave::RoomMesh;
 using nowave::viewport::DrawBatch;
+using nowave::viewport::RoomFacing;
 using nowave::viewport::TextureAssignment;
 
 nowave::AcousticMaterial libraryMaterial(const char* id)
@@ -47,6 +51,44 @@ RoomMesh quads(int n)
         const auto material = static_cast<std::uint32_t>(q % 2);
         mesh.triangles.push_back({ base, base + 1, base + 2, material });
         mesh.triangles.push_back({ base, base + 2, base + 3, material });
+    }
+    mesh.recomputeBounds();
+    return mesh;
+}
+
+/**
+ * Unit cube 0..1, two triangles per face. Faces in the order -x, +x, -y, +y, -z, +z; a face in
+ * `inward` turns its front (counter-clockwise side) into the cube, the others out of it.
+ */
+RoomMesh cube(std::array<bool, 6> inward)
+{
+    // Corners of every face, counter-clockwise seen from outside the cube.
+    constexpr std::array<std::array<glm::vec3, 4>, 6> kFaces { {
+        { { { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 1 }, { 0, 1, 0 } } },
+        { { { 1, 0, 0 }, { 1, 1, 0 }, { 1, 1, 1 }, { 1, 0, 1 } } },
+        { { { 0, 0, 0 }, { 1, 0, 0 }, { 1, 0, 1 }, { 0, 0, 1 } } },
+        { { { 0, 1, 0 }, { 0, 1, 1 }, { 1, 1, 1 }, { 1, 1, 0 } } },
+        { { { 0, 0, 0 }, { 0, 1, 0 }, { 1, 1, 0 }, { 1, 0, 0 } } },
+        { { { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 }, { 0, 1, 1 } } },
+    } };
+    RoomMesh mesh;
+    mesh.name = "cube";
+    mesh.materials = { libraryMaterial("plaster") };
+    for (std::size_t f = 0; f < kFaces.size(); ++f)
+    {
+        const auto base = static_cast<std::uint32_t>(mesh.vertices.size());
+        for (const glm::vec3& corner : kFaces[f])
+            mesh.vertices.push_back({ corner, glm::vec3(0.0f, 1.0f, 0.0f) });
+        if (inward[f])
+        {
+            mesh.triangles.push_back({ base, base + 2, base + 1, 0 });
+            mesh.triangles.push_back({ base, base + 3, base + 2, 0 });
+        }
+        else
+        {
+            mesh.triangles.push_back({ base, base + 1, base + 2, 0 });
+            mesh.triangles.push_back({ base, base + 2, base + 3, 0 });
+        }
     }
     mesh.recomputeBounds();
     return mesh;
@@ -179,5 +221,36 @@ TEST_CASE("Room draw data: every preset draws all its triangles with colour maps
             CAPTURE(file);
             CHECK(std::filesystem::is_regular_file(textureDir / file));
         }
+    }
+}
+
+TEST_CASE("Room facing: inward and outward rooms, the majority decides, undecidable meshes are unknown", "[viewport]")
+{
+    using nowave::viewport::roomFacing;
+    CHECK(roomFacing(cube({ true, true, true, true, true, true })) == RoomFacing::Inward);
+    CHECK(roomFacing(cube({ false, false, false, false, false, false })) == RoomFacing::Outward);
+    // One face the other way (a door, an imported part): the other five decide.
+    CHECK(roomFacing(cube({ false, true, true, true, true, true })) == RoomFacing::Inward);
+    CHECK(roomFacing(cube({ true, false, false, false, false, false })) == RoomFacing::Outward);
+    // Half and half: no side to cull.
+    CHECK(roomFacing(cube({ true, false, true, false, true, false })) == RoomFacing::Unknown);
+    // A flat mesh (every triangle in the plane of the centre) and an empty mesh.
+    CHECK(roomFacing(quads(3)) == RoomFacing::Unknown);
+    CHECK(roomFacing(RoomMesh {}) == RoomFacing::Unknown);
+}
+
+TEST_CASE("Room facing: every preset faces inward, turned around outward", "[viewport]")
+{
+    using nowave::viewport::roomFacing;
+    for (const auto& info : nowave::RoomPresets::getAll())
+    {
+        CAPTURE(info.key);
+        const std::shared_ptr<RoomMesh> mesh = nowave::RoomPresets::createMesh(info.id);
+        REQUIRE(mesh != nullptr);
+        CHECK(roomFacing(*mesh) == RoomFacing::Inward); // furniture included
+        RoomMesh flipped = *mesh;
+        for (auto& triangle : flipped.triangles)
+            std::swap(triangle.i1, triangle.i2);
+        CHECK(roomFacing(flipped) == RoomFacing::Outward);
     }
 }

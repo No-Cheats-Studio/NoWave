@@ -15,10 +15,13 @@
 //    frame (mouth, membrane centre, capsule, ear centre) and ModelMesh::footprintM the width and
 //    depth in metres. emitterPlacements() stretches y so that the foot reaches the floor and the
 //    anchor sits on the acoustic point (a body or stand is as long as the point is high).
-//    The shapes are designed for a point 1.5 m above the floor (ModelMesh::referenceSizeM); another
-//    height only stretches y (a PA top whose point is 2.5 m high is drawn 1.7 times as tall).
+//    The shapes are designed for a point 1.5 m above the floor (ModelMesh::referenceSizeM). The
+//    placement transform alone stretches the whole shape in y for another height; the viewport draws
+//    fitEmitterModel() (EmitterModels.h, P4-07) instead, where only the stand, pole or legs
+//    (ModelMesh::stretchBand) change length and the head, box or capsule keep their size.
 //  - Tint: vertex tint is the colour of the part. A part with tint (1, 1, 1, 1) takes the colour
-//    of the source group (Placement::colourGroup) in the renderer (decision of P4-07). Only the
+//    of its Placement::colourGroup: the source group 0..3, or the receiver colour for
+//    kReceiverColourGroup (P4-07: emitterDrawData() in EmitterModels.h replaces it). Only the
 //    emitter models have such parts; furniture parts always have a fixed colour.
 //  - Front: furniture front = -z, back = +z (against a wall); the emitter models face -z.
 //
@@ -57,6 +60,13 @@ struct ModelMesh
      * default pose (point 1.5 m above the floor). The placeholder box has (1, 1, 1).
      */
     glm::vec3 referenceSizeM { 1.0f, 1.0f, 1.0f };
+    /**
+     * Emitter models (P4-07): the hull y range [from, to] of the part that changes length when the
+     * acoustic point is higher or lower than in referenceSizeM (stand pole, legs); below and above
+     * it the shape keeps its size. Both below anchor.y. Empty (from >= to) for furniture and the
+     * placeholder box: then the whole shape stretches.
+     */
+    glm::vec2 stretchBand { 0.0f, 0.0f };
 };
 
 enum class EmitterModel

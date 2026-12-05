@@ -1,6 +1,8 @@
 // The GL adapter of the viewport (P4-01; P4-04 and P4-07 add to this file): the camera API of
 // Viewport3DComponent and the contract of requestCapture() when no frame is rendered, without a
-// window. GL drawing is tested by the hidden tests [.gl] here and [.screenshot]
+// window; since P4-07 the room view polled from the processor (a state reaches the view, plan
+// 2.2), the edit mode (click, drag, R, Del through the viewport's mouse and key handlers, the
+// toolbar) and the toolbar of a room file. GL drawing is tested by the hidden tests [.gl] here and [.screenshot]
 // (PluginScreenshotTest.cpp), run on purpose with the GPU rule of the plan (command 8.5):
 //   nowave_tests_plugin "[.gl]" --reporter compact
 // The [.gl] tests show the editor in a window far outside the screen (concept K1, like the
@@ -14,6 +16,9 @@
 #include "ui/Palette.h"
 #include "ui/TextureData.h"
 #include "ui/TextureLibrary.h"
+#include "ui/ViewportToolbar.h"
+#include "viewport/Camera.h"
+#include "viewport/ModelCatalog.h"
 #include "viewport/RoomDrawData.h"
 #include "viewport/TextureAssignment.h"
 
@@ -21,6 +26,9 @@
 #include <nowave/material/MaterialLibrary.h>
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <glm/geometric.hpp>
+#include <glm/trigonometric.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -35,6 +43,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -138,7 +147,7 @@ std::shared_ptr<nowave::RoomMesh> wallMesh(const char* materialId)
 const nowave::viewport::CameraPose kWallCamera { glm::vec3(0.0f, 1.5f, kWallZ + 4.0f), 0.0f, 0.0f, 65.0f };
 
 #if NOWAVE_PLUGIN_TEST_CAN_PUMP
-/** Editor with the wall room in a window outside the screen; capture() of the wall camera. */
+/** Editor with a room in a window outside the screen; captureWall() with the wall camera. */
 struct GlScene
 {
     NoWaveAudioProcessor processor;
@@ -151,11 +160,18 @@ struct GlScene
     }
 
     GlScene(std::shared_ptr<nowave::RoomMesh> room, const std::function<void(nowave::Viewport3DComponent&)>& beforeShowing)
+        : GlScene([&room](NoWaveAudioProcessor& p) { p.setRoomMesh(std::move(room), "file", "gl-wall"); }, beforeShowing)
+    {
+    }
+
+    /** `setUpRoom` gives the processor its room (e.g. loadRoomPreset for a room with furniture). */
+    GlScene(const std::function<void(NoWaveAudioProcessor&)>& setUpRoom,
+            const std::function<void(nowave::Viewport3DComponent&)>& beforeShowing)
     {
         processor.setDevice(nowave::DeviceId::cpu());
         nowave::plugintest::setParameter(processor, nowave::ParamIDs::soundView, static_cast<float>(nowave::SoundViewMode::Off));
         nowave::plugintest::setParameter(processor, nowave::ParamIDs::showRayPaths, 0.0f);
-        processor.setRoomMesh(std::move(room), "file", "gl-wall");
+        setUpRoom(processor);
         editor = std::make_unique<NoWaveAudioProcessorEditor>(processor);
         editor->setSize(1280, 800);
         if (beforeShowing)
@@ -176,10 +192,12 @@ struct GlScene
     /** The first frame (K1); false if the context renders nothing within 5 s. */
     bool rendersFrames() { return captureScene(editor->getViewport3D(), 8, 8, 5000ms).has_value(); }
 
-    juce::Image captureWall()
+    juce::Image captureWall() { return captureFrom(kWallCamera); }
+
+    juce::Image captureFrom(const nowave::viewport::CameraPose& pose)
     {
         auto& viewport = editor->getViewport3D();
-        viewport.setCameraPose(kWallCamera);
+        viewport.setCameraPose(pose);
         const auto image = captureScene(viewport, kCaptureWidth, kCaptureHeight, 10000ms);
         REQUIRE(image.has_value());
         REQUIRE(image->isValid());
@@ -215,16 +233,26 @@ struct CapturingLogger final : juce::Logger
 };
 #endif
 
-/** The wall as the flat room shader draws it: style colour x light (0.65 opaque) over the background. */
-juce::Colour expectedFlatWall(nowave::SurfaceTexture style)
+/** Light of the room shaders: 0.35 + 0.65 |n . l| with l = normalize(0.4, 0.9, 0.3). */
+float shadeFor(glm::vec3 normal)
 {
-    const glm::vec4 tint = nowave::viewport::TextureAssignment::styleColour(style);
-    // Light of the room shaders for the wall normal (0, 0, 1).
-    const float shade = 0.35f + 0.65f * 0.3f / std::sqrt(0.4f * 0.4f + 0.9f * 0.9f + 0.3f * 0.3f);
+    return 0.35f + 0.65f * std::abs(glm::dot(glm::normalize(normal), glm::normalize(glm::vec3(0.4f, 0.9f, 0.3f))));
+}
+
+/** A flat surface of `tint` with `normal`, opaque since P4-07 (tint alpha over the background). */
+juce::Colour expectedFlat(const glm::vec4& tint, glm::vec3 normal)
+{
+    const float shade = shadeFor(normal);
     const juce::Colour lit(static_cast<juce::uint8>(std::lround(255.0f * tint.r * shade)),
                            static_cast<juce::uint8>(std::lround(255.0f * tint.g * shade)),
                            static_cast<juce::uint8>(std::lround(255.0f * tint.b * shade)));
-    return blend(lit, 0.65f * tint.a, juce::Colour(nowave::palette::argb::background));
+    return blend(lit, tint.a, juce::Colour(nowave::palette::argb::background));
+}
+
+/** The wall as the flat room shader draws it: style colour x light, opaque (P4-07; until then alpha 0.65). */
+juce::Colour expectedFlatWall(nowave::SurfaceTexture style)
+{
+    return expectedFlat(nowave::viewport::TextureAssignment::styleColour(style), glm::vec3(0.0f, 0.0f, 1.0f));
 }
 
 /** resources/textures of this checkout (the folder juce_add_binary_data embeds). */
@@ -567,5 +595,397 @@ TEST_CASE("Viewport GL: texture upload of every preset on the GL thread and clas
             CHECK(interval <= 16.0);
         }
     }
+#endif
+}
+
+// ---------------------------------------------------------------------------------------------
+// P4-07: room view, edit mode, toolbar (no window needed) and the models, culling and frame time ([.gl]).
+
+namespace
+{
+using nowave::RoomEdit;
+using nowave::RoomPresetId;
+
+/** A mouse event on `component` at `position` (component pixels), as JUCE delivers it. */
+juce::MouseEvent mouseAt(juce::Component& component, juce::Point<float> position, juce::ModifierKeys mods, bool dragged)
+{
+    const auto now = juce::Time::getCurrentTime();
+    return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), position, mods,
+                            juce::MouseInputSource::defaultPressure, juce::MouseInputSource::defaultOrientation,
+                            juce::MouseInputSource::defaultRotation, juce::MouseInputSource::defaultTiltX,
+                            juce::MouseInputSource::defaultTiltY, &component, &component, now, position, now, 1, dragged);
+}
+
+const nowave::FurnitureInstance* pieceById(const nowave::RoomView& view, const std::string& id)
+{
+    if (view.furniture == nullptr)
+        return nullptr;
+    for (const auto& piece : *view.furniture)
+        if (piece.id == id)
+            return &piece;
+    return nullptr;
+}
+
+/** The first piece of the room that is drawn as a model (every catalogue item has one). */
+const nowave::FurnitureInstance* firstModelPiece(const nowave::RoomView& view, std::string_view item = {})
+{
+    if (view.furniture == nullptr)
+        return nullptr;
+    for (const auto& piece : *view.furniture)
+        if (nowave::viewport::furnitureModel(piece.item) != nullptr && piece.height > 0.0f && (item.empty() || piece.item == item))
+            return &piece;
+    return nullptr;
+}
+
+/** Camera above the centre of `piece`, `aboveTopM` over its top, looking (almost) straight down. */
+nowave::viewport::CameraPose cameraAbove(const nowave::FurnitureInstance& piece, float aboveTopM)
+{
+    return { piece.transform.position + glm::vec3(0.0f, piece.height + aboveTopM, 0.0f), 0.0f, -89.0f, 65.0f };
+}
+} // namespace
+
+TEST_CASE("Viewport room view: a state with another room reaches the view within 200 ms (plan 2.2)", "[plugin][viewport]")
+{
+#if ! NOWAVE_PLUGIN_TEST_CAN_PUMP
+    SKIP("no message pump for tests on this system");
+#else
+    // The state of another room (a concert hall preset with its furniture).
+    NoWaveAudioProcessor source;
+    source.setDevice(nowave::DeviceId::cpu());
+    REQUIRE(source.loadRoomPreset(RoomPresetId::ConcertHall).wasOk());
+    juce::MemoryBlock state;
+    source.getStateInformation(state);
+
+    NoWaveAudioProcessor processor;
+    processor.setDevice(nowave::DeviceId::cpu());
+
+    SECTION("a room is shown: the other room replaces it (the host loads a state, the editor stays open)")
+    {
+        REQUIRE(processor.loadRoomPreset(RoomPresetId::Studio).wasOk());
+        NoWaveAudioProcessorEditor editor(processor);
+        auto& viewport = editor.getViewport3D();
+        const auto before = processor.getRoomView();
+        REQUIRE(before.mesh != nullptr);
+        CHECK(viewport.getShownRoomGeneration() == before.generation);
+        CHECK(viewport.getShownTriangleCount() == before.mesh->triangles.size());
+
+        processor.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        const auto after = processor.getRoomView();
+        REQUIRE(after.mesh != nullptr);
+        REQUIRE(after.generation != before.generation);
+        REQUIRE(after.mesh->triangles.size() != before.mesh->triangles.size());
+
+        const auto start = std::chrono::steady_clock::now();
+        const bool reached = nowave::plugintest::pumpMessagesUntil(
+            [&] { return viewport.getShownRoomGeneration() == after.generation; }, 200ms);
+        const double milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        INFO("the view took over the new generation after " << milliseconds << " ms");
+        CHECK(reached);
+        CHECK(viewport.getShownTriangleCount() == after.mesh->triangles.size());
+    }
+    SECTION("no room yet (start screen): the room of the state replaces the start screen")
+    {
+        NoWaveAudioProcessorEditor editor(processor);
+        auto& viewport = editor.getViewport3D();
+        CHECK_FALSE(viewport.isVisible());
+        processor.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        const auto after = processor.getRoomView();
+        REQUIRE(after.mesh != nullptr);
+        CHECK(nowave::plugintest::pumpMessagesUntil([&] { return viewport.getShownRoomGeneration() == after.generation; }, 200ms));
+        CHECK(viewport.getShownTriangleCount() == after.mesh->triangles.size());
+        CHECK(viewport.isVisible());
+    }
+#endif
+}
+
+TEST_CASE("Viewport edit mode: click and drag move a piece (clamped into the room), R turns it, Del removes it",
+          "[plugin][viewport]")
+{
+    NoWaveAudioProcessor processor;
+    processor.setDevice(nowave::DeviceId::cpu());
+    REQUIRE(processor.loadRoomPreset(RoomPresetId::Studio).wasOk());
+    NoWaveAudioProcessorEditor editor(processor);
+    editor.setSize(1280, 800);
+    auto& viewport = editor.getViewport3D();
+    REQUIRE(viewport.isVisible());
+    REQUIRE(viewport.getWidth() > 100);
+    REQUIRE(viewport.getHeight() > 100);
+
+    const auto view = processor.getRoomView();
+    REQUIRE(view.editable);
+    REQUIRE(view.mesh != nullptr);
+    const nowave::FurnitureInstance* found = firstModelPiece(view);
+    REQUIRE(found != nullptr);
+    const nowave::FurnitureInstance piece = *found;
+    const nowave::BoundingBox room = view.mesh->bounds;
+
+    // Toolbar of an editable room: everything enabled; "Edit" turns the edit mode on.
+    auto& toolbar = viewport.getToolbar();
+    CHECK(toolbar.getFurnitureSwitch().isEnabled());
+    CHECK(toolbar.getFurnitureSwitch().getToggleState());
+    CHECK(toolbar.getResetButton().isEnabled());
+    REQUIRE(toolbar.getEditButton().isEnabled());
+    toolbar.getEditButton().setToggleState(true, juce::sendNotificationSync);
+    REQUIRE(viewport.isEditMode());
+
+    // Click the piece from above (its centre is the centre of the view) and drag far to the right.
+    viewport.setCameraPose(cameraAbove(piece, 2.0f));
+    const juce::Point<float> centre(0.5f * static_cast<float>(viewport.getWidth()), 0.5f * static_cast<float>(viewport.getHeight()));
+    const juce::Point<float> farRight = centre + juce::Point<float>(20.0f * static_cast<float>(viewport.getWidth()), 0.0f);
+    const juce::ModifierKeys left(juce::ModifierKeys::leftButtonModifier);
+    viewport.mouseDown(mouseAt(viewport, centre, left, false));
+    REQUIRE(viewport.getSelectedFurniture() == piece.id);
+    viewport.mouseDrag(mouseAt(viewport, farRight, left, true));
+    CHECK(processor.getRoomView().generation == view.generation); // only a preview while dragging
+    viewport.mouseUp(mouseAt(viewport, farRight, juce::ModifierKeys(), true));
+
+    // RoomEdit::Move reached the processor, clamped at the +x wall of the room box.
+    const auto moved = processor.getRoomView();
+    CHECK(moved.generation != view.generation);
+    const nowave::FurnitureInstance* afterMove = pieceById(moved, piece.id);
+    REQUIRE(afterMove != nullptr);
+    const float yaw = glm::radians(piece.transform.yawDegrees);
+    const float reachX = std::abs(std::cos(yaw)) * piece.footprintHalfSize.x + std::abs(std::sin(yaw)) * piece.footprintHalfSize.y;
+    INFO("moved from x " << piece.transform.position.x << " to " << afterMove->transform.position.x << ", room max x "
+                         << room.max.x << ", reach " << reachX);
+    CHECK(std::abs(afterMove->transform.position.x - (room.max.x - reachX)) < 0.01f);
+    CHECK(afterMove->transform.position.z >= room.min.z - 0.001f);
+    CHECK(afterMove->transform.position.z <= room.max.z + 0.001f);
+    CHECK(std::abs(afterMove->transform.position.y - piece.transform.position.y) < 0.001f);
+    CHECK(viewport.getShownRoomGeneration() == moved.generation); // the view took the moved room at once
+    CHECK(viewport.getSelectedFurniture() == piece.id);
+
+    // R turns the selection by 15 degrees.
+    REQUIRE(viewport.keyPressed(juce::KeyPress('r')));
+    const nowave::FurnitureInstance* turned = pieceById(processor.getRoomView(), piece.id);
+    REQUIRE(turned != nullptr);
+    const float expectedYaw = std::fmod(afterMove->transform.yawDegrees + 15.0f, 360.0f);
+    CHECK(std::abs(turned->transform.yawDegrees - expectedYaw) < 0.01f);
+
+    // Del removes it.
+    REQUIRE(viewport.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)));
+    CHECK(pieceById(processor.getRoomView(), piece.id) == nullptr);
+    CHECK(viewport.getSelectedFurniture().empty());
+    CHECK_FALSE(viewport.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey))); // nothing selected
+
+    // Reset brings it back where the generator placed it.
+    REQUIRE(toolbar.getResetButton().onClick != nullptr);
+    toolbar.getResetButton().onClick();
+    const nowave::FurnitureInstance* back = pieceById(processor.getRoomView(), piece.id);
+    REQUIRE(back != nullptr);
+    CHECK(glm::distance(back->transform.position, piece.transform.position) < 0.001f);
+
+    SECTION("a click on empty space deselects and a click without drag sends nothing")
+    {
+        const auto generation = processor.getRoomView().generation;
+        viewport.setCameraPose(cameraAbove(piece, 2.0f));
+        viewport.mouseDown(mouseAt(viewport, centre, left, false));
+        viewport.mouseUp(mouseAt(viewport, centre, juce::ModifierKeys(), false));
+        CHECK(viewport.getSelectedFurniture() == piece.id);
+        CHECK(processor.getRoomView().generation == generation);
+        viewport.setCameraPose({ room.center(), 0.0f, 89.0f, 65.0f }); // looking at the ceiling
+        viewport.mouseDown(mouseAt(viewport, centre, left, false));
+        viewport.mouseUp(mouseAt(viewport, centre, juce::ModifierKeys(), false));
+        CHECK(viewport.getSelectedFurniture().empty());
+    }
+}
+
+TEST_CASE("Viewport toolbar: the switch sends SetFurnishing(false), a room file disables the toolbar", "[plugin][viewport]")
+{
+    NoWaveAudioProcessor processor;
+    processor.setDevice(nowave::DeviceId::cpu());
+    REQUIRE(processor.loadRoomPreset(RoomPresetId::LivingRoom).wasOk());
+    NoWaveAudioProcessorEditor editor(processor);
+    auto& viewport = editor.getViewport3D();
+    auto& toolbar = viewport.getToolbar();
+    REQUIRE(toolbar.getFurnitureSwitch().getToggleState());
+    viewport.setEditMode(true);
+    REQUIRE(viewport.isEditMode());
+
+    toolbar.getFurnitureSwitch().setToggleState(false, juce::sendNotificationSync);
+    auto view = processor.getRoomView();
+    CHECK(view.editable);
+    CHECK_FALSE(view.furnishingEnabled);
+    CHECK(viewport.getShownRoomGeneration() == view.generation);
+    CHECK_FALSE(toolbar.getFurnitureSwitch().getToggleState());
+    CHECK_FALSE(viewport.isEditMode());                // nothing to edit
+    CHECK_FALSE(toolbar.getEditButton().isEnabled());
+
+    toolbar.getFurnitureSwitch().setToggleState(true, juce::sendNotificationSync);
+    view = processor.getRoomView();
+    CHECK(view.furnishingEnabled);
+    CHECK(toolbar.getEditButton().isEnabled());
+
+    SECTION("a room file: every control disabled, the tooltip says why, no edit mode")
+    {
+        auto mesh = std::make_shared<nowave::RoomMesh>(*processor.getRoomMesh());
+        processor.setRoomMesh(std::move(mesh), "file", "p407-room.obj");
+        viewport.refresh(); // the poller does the same within 50 ms
+        CHECK_FALSE(processor.getRoomView().editable);
+        CHECK_FALSE(toolbar.getFurnitureSwitch().isEnabled());
+        CHECK_FALSE(toolbar.getEditButton().isEnabled());
+        CHECK_FALSE(toolbar.getResetButton().isEnabled());
+        CHECK(toolbar.getFurnitureSwitch().getTooltip() == nowave::ViewportToolbar::kNotEditableTooltip);
+        CHECK(toolbar.getEditButton().getTooltip() == nowave::ViewportToolbar::kNotEditableTooltip);
+        viewport.setEditMode(true);
+        CHECK_FALSE(viewport.isEditMode());
+    }
+}
+
+#if NOWAVE_PLUGIN_TEST_CAN_PUMP
+namespace
+{
+/** Mean colour of the (2r+1)^2 pixels around `centre`. */
+AreaStats statsAround(const juce::Image& image, juce::Point<int> centre, int r)
+{
+    return statsOf(image, juce::Rectangle<int>(centre.x - r, centre.y - r, 2 * r + 1, 2 * r + 1));
+}
+
+/** Pixel of world point `p` in a kCaptureWidth x kCaptureHeight capture with `pose`. */
+juce::Point<int> pixelOf(const nowave::viewport::CameraPose& pose, glm::vec3 p)
+{
+    const glm::vec4 clip = nowave::viewport::viewProjection(pose, static_cast<float>(kCaptureWidth) / kCaptureHeight)
+                           * glm::vec4(p, 1.0f);
+    const float x = (clip.x / clip.w * 0.5f + 0.5f) * kCaptureWidth;
+    const float y = (0.5f - clip.y / clip.w * 0.5f) * kCaptureHeight;
+    return { static_cast<int>(std::lround(x)), static_cast<int>(std::lround(y)) };
+}
+
+// A closed 6 x 3 x 6 m box (front faces inwards, like the generator's rooms) far from the default
+// sources and receivers: the wall towards +z is brick (textured), the other faces linoleum (flat).
+constexpr float kBoxZ = -100.0f;
+
+void addQuad(nowave::RoomMesh& mesh, glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 d, glm::vec3 inward, std::uint32_t material)
+{
+    const auto base = static_cast<std::uint32_t>(mesh.vertices.size());
+    for (const glm::vec3& corner : { a, b, c, d })
+        mesh.vertices.push_back({ corner, inward });
+    const bool counterClockwise = glm::dot(glm::cross(b - a, c - a), inward) > 0.0f; // seen from inside
+    if (counterClockwise)
+        mesh.triangles.insert(mesh.triangles.end(), { { base, base + 1, base + 2, material }, { base, base + 2, base + 3, material } });
+    else
+        mesh.triangles.insert(mesh.triangles.end(), { { base, base + 2, base + 1, material }, { base, base + 3, base + 2, material } });
+}
+
+std::shared_ptr<nowave::RoomMesh> boxRoom()
+{
+    auto mesh = std::make_shared<nowave::RoomMesh>();
+    mesh->name = "gl box";
+    for (const char* id : { "brick_rough", "linoleum" })
+    {
+        const auto* definition = nowave::MaterialLibrary::builtIn().find(id);
+        REQUIRE(definition != nullptr);
+        mesh->materials.push_back(definition->toAcoustic());
+    }
+    const float x0 = -3.0f, x1 = 3.0f, y0 = 0.0f, y1 = 3.0f, z0 = kBoxZ - 3.0f, z1 = kBoxZ + 3.0f;
+    addQuad(*mesh, { x0, y1, z1 }, { x0, y0, z1 }, { x1, y0, z1 }, { x1, y1, z1 }, { 0, 0, -1 }, 0); // near wall (+z), brick
+    addQuad(*mesh, { x0, y1, z0 }, { x0, y0, z0 }, { x1, y0, z0 }, { x1, y1, z0 }, { 0, 0, 1 }, 1);  // far wall, diagonal top left - bottom right
+    addQuad(*mesh, { x0, y0, z0 }, { x1, y0, z0 }, { x1, y0, z1 }, { x0, y0, z1 }, { 0, 1, 0 }, 1);  // floor
+    addQuad(*mesh, { x0, y1, z0 }, { x1, y1, z0 }, { x1, y1, z1 }, { x0, y1, z1 }, { 0, -1, 0 }, 1); // ceiling
+    addQuad(*mesh, { x0, y0, z0 }, { x0, y1, z0 }, { x0, y1, z1 }, { x0, y0, z1 }, { 1, 0, 0 }, 1);  // left
+    addQuad(*mesh, { x1, y0, z0 }, { x1, y1, z0 }, { x1, y1, z1 }, { x1, y0, z1 }, { -1, 0, 0 }, 1); // right
+    mesh->recomputeBounds();
+    return mesh;
+}
+} // namespace
+#endif
+
+TEST_CASE("Viewport GL: the room is opaque and from outside the walls facing the camera are culled (doll's house)", "[.gl]")
+{
+#if ! NOWAVE_PLUGIN_TEST_CAN_PUMP
+    SKIP("no message pump for tests on this system");
+#else
+    const auto room = boxRoom();
+    REQUIRE(nowave::viewport::roomFacing(*room) == nowave::viewport::RoomFacing::Inward);
+    GlScene scene(room, {});
+    if (!scene.rendersFrames())
+        SKIP("no OpenGL frame within 5 s in a window outside the screen (plan 3.6 K1)");
+
+    // From outside, 5 m in front of the brick wall: it is culled, the far wall (linoleum, flat) shows.
+    const nowave::viewport::CameraPose outside { glm::vec3(0.0f, 1.5f, kBoxZ + 8.0f), 0.0f, 0.0f, 65.0f };
+    const juce::Image fromOutside = scene.captureFrom(outside);
+    const glm::vec4 linoleum = nowave::viewport::TextureAssignment().look(room->materials[1]).tint;
+    const juce::Colour expectedFarWall = expectedFlat(linoleum, glm::vec3(0.0f, 0.0f, 1.0f));
+    // A point of the far wall away from its diagonal and edges (the wireframe).
+    const juce::Point<int> farPoint = pixelOf(outside, glm::vec3(1.5f, 2.25f, kBoxZ - 3.0f));
+    const AreaStats farWall = statsAround(fromOutside, farPoint, 3);
+    INFO("far wall at " << farPoint.x << ", " << farPoint.y << ": mean " << farWall.mean.toDisplayString(false) << ", expected "
+                        << expectedFarWall.toDisplayString(false) << ", luma deviation " << farWall.lumaDeviation);
+    CHECK(farWall.lumaDeviation < 2.0);
+    CHECK(isNear(farWall.mean, expectedFarWall, 4));
+
+    // From inside, looking at the brick wall: its front shows (the textured brick).
+    const nowave::viewport::CameraPose inside { glm::vec3(0.0f, 1.5f, kBoxZ - 1.0f), 180.0f, 0.0f, 65.0f };
+    const juce::Image fromInside = scene.captureFrom(inside);
+    // Away from the wall's diagonal (top left - bottom right, through x -1.5 at this height).
+    const juce::Point<int> nearPoint = pixelOf(inside, glm::vec3(1.5f, 2.25f, kBoxZ + 3.0f));
+    const AreaStats nearWall = statsAround(fromInside, nearPoint, 6);
+    INFO("brick wall from inside at " << nearPoint.x << ", " << nearPoint.y << ": mean " << nearWall.mean.toDisplayString(false)
+                                      << ", luma deviation " << nearWall.lumaDeviation);
+    CHECK(nearWall.lumaDeviation > 4.0);
+    CHECK_FALSE(isNear(nearWall.mean, juce::Colour(nowave::palette::argb::background), 6));
+#endif
+}
+
+TEST_CASE("Viewport GL: a piece of furniture is its model, not room texture, and the classroom draws in 16 ms", "[.gl]")
+{
+#if ! NOWAVE_PLUGIN_TEST_CAN_PUMP
+    SKIP("no message pump for tests on this system");
+#else
+    GlScene scene([](NoWaveAudioProcessor& p) { REQUIRE(p.loadRoomPreset(RoomPresetId::Classroom).wasOk()); }, {});
+    if (!scene.rendersFrames())
+        SKIP("no OpenGL frame within 5 s in a window outside the screen (plan 3.6 K1)");
+    auto& viewport = scene.editor->getViewport3D();
+
+    // The teacher's desk from above: the centre of the image is the middle of its top.
+    const nowave::RoomView view = scene.processor.getRoomView();
+    const nowave::FurnitureInstance* found = firstModelPiece(view, "teacher_desk");
+    REQUIRE(found != nullptr);
+    const nowave::FurnitureInstance desk = *found;
+    const nowave::viewport::CameraPose above = cameraAbove(desk, 1.2f);
+    const juce::Point<int> centre(kCaptureWidth / 2, kCaptureHeight / 2);
+    const AreaStats withFurniture = statsAround(scene.captureFrom(above), centre, 4);
+
+    // The top of the model: the tint of its highest upward face, lit from above, flat (no map).
+    const nowave::viewport::ModelMesh* model = nowave::viewport::furnitureModel("teacher_desk");
+    REQUIRE(model != nullptr);
+    glm::vec4 topTint(0.0f);
+    float topY = -1.0f;
+    for (const auto& vertex : model->vertices)
+        if (vertex.normal.y > 0.99f && vertex.position.y > topY)
+        {
+            topY = vertex.position.y;
+            topTint = vertex.tint;
+        }
+    const juce::Colour expectedTop = expectedFlat(topTint, glm::vec3(0.0f, 1.0f, 0.0f));
+    INFO("desk top: mean " << withFurniture.mean.toDisplayString(false) << ", expected " << expectedTop.toDisplayString(false)
+                           << ", luma deviation " << withFurniture.lumaDeviation);
+    CHECK(isNear(withFurniture.mean, expectedTop, 4));
+    CHECK(withFurniture.lumaDeviation < 2.0);
+
+    // Without furniture the same pixels show the floor.
+    RoomEdit off;
+    off.kind = RoomEdit::Kind::SetFurnishing;
+    off.enabled = false;
+    REQUIRE(scene.processor.editRoom(off).wasOk());
+    viewport.refresh();
+    const AreaStats withoutFurniture = statsAround(scene.captureFrom(above), centre, 4);
+    INFO("without furniture: mean " << withoutFurniture.mean.toDisplayString(false));
+    CHECK_FALSE(isNear(withoutFurniture.mean, withFurniture.mean, 6));
+
+    // Frame time of the furnished classroom from the overview camera (plan P4-07: <= 16 ms, mean of
+    // 60 frames; each capture is served in the next frame, so the interval is an upper bound).
+    off.enabled = true;
+    REQUIRE(scene.processor.editRoom(off).wasOk());
+    viewport.refresh();
+    viewport.setCameraPose(nowave::viewport::overviewCamera(view.mesh->bounds));
+    REQUIRE(captureScene(viewport, 8, 8, 5000ms).has_value()); // the furnished room is uploaded
+    constexpr int frames = 60;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < frames; ++i)
+        REQUIRE(captureScene(viewport, 8, 8, 5000ms).has_value());
+    const double interval = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / frames;
+    WARN("classroom with models: " << interval << " ms per frame (capture interval, upper bound of the frame time)");
+    CHECK(interval <= 16.0);
 #endif
 }

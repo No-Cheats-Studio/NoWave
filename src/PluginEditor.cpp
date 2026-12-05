@@ -12,6 +12,8 @@
 namespace
 {
 constexpr int kToolbarHeight = 32;
+constexpr int kHintLineHeight = 22;
+constexpr int kMaxHintCharacters = 300; // longer hints are cut here; the tooltip has them whole
 
 /** First error of a diagnostics list, English, without file system paths. */
 juce::String firstSceneError(const std::vector<nowave::Diagnostic>& diagnostics)
@@ -33,7 +35,16 @@ NoWaveAudioProcessorEditor::NoWaveAudioProcessorEditor(NoWaveAudioProcessor& pro
       viewport3D(
           processor.getParameterPointers(),
           [this]() { return audioProcessor.getRayPathsSnapshot(); },
-          [this]() { return audioProcessor.emitterSnapshot(); },
+          [this]() { return audioProcessor.getRoomView(); },
+          [this]()
+          {
+              // The setup the engine gets (P4-07): main input, receiver and the enabled sidechains.
+              const auto setup = audioProcessor.currentSetup();
+              nowave::MultiSourceSetup sources;
+              sources.groups = setup.groups;
+              sources.receiverAndMain = setup.main;
+              return sources;
+          },
           [this]() { showStartScreen(); }),
       bottomControlBar(processor.getAPVTS(), [this] { resized(); },
                        nowave::juce_adapter::makeDeviceMenu(nowave::Engine::listDevices()),
@@ -61,13 +72,21 @@ NoWaveAudioProcessorEditor::NoWaveAudioProcessorEditor(NoWaveAudioProcessor& pro
     sceneStatusLabel.setFont(juce::FontOptions(12.5f));
     sceneStatusLabel.setMinimumHorizontalScale(1.0f);
     addAndMakeVisible(sceneStatusLabel);
+    roomHintLabel.setFont(juce::FontOptions(12.0f));
+    roomHintLabel.setMinimumHorizontalScale(1.0f); // too long: ellipsis, not squeezed
+    roomHintLabel.setColour(juce::Label::textColourId, nowave::palette::warning);
+    roomHintLabel.setColour(juce::Label::backgroundColourId, nowave::palette::panel);
+    addChildComponent(roomHintLabel);
+
+    viewport3D.onRoomEdit = [this](const nowave::RoomEdit& edit) { return applyRoomEdit(edit); };
+    viewport3D.onRoomViewChanged = [this](const nowave::RoomView& view) { roomViewChanged(view); };
 
     setResizable(true, true);
     setResizeLimits(880, 560, 1920, 1200);
     setSize(1080, 680);
 
-    if (const auto existingMesh = audioProcessor.getRoomMesh())
-        showRoomView(existingMesh);
+    // The room the processor already has (also one restored from a state) shows at once.
+    viewport3D.refresh();
 }
 
 void NoWaveAudioProcessorEditor::paint(juce::Graphics& g)
@@ -82,6 +101,8 @@ void NoWaveAudioProcessorEditor::resized()
     openSceneButton.setBounds(toolbar.removeFromLeft(130));
     sceneStatusLabel.setBounds(toolbar.reduced(8, 0));
     startScreen.setBounds(area);
+    if (roomHintLabel.isVisible())
+        roomHintLabel.setBounds(area.removeFromTop(kHintLineHeight).reduced(6, 0));
 
     const int bottomBarHeight = bottomControlBar.getPreferredHeight();
     bottomControlBar.setBounds(area.removeFromBottom(bottomBarHeight));
@@ -111,8 +132,8 @@ void NoWaveAudioProcessorEditor::openSceneFile(const juce::File& file)
         return;
     }
     setSceneStatus("Scene loaded: " + file.getFileName(), false);
-    if (const auto mesh = audioProcessor.getRoomMesh())
-        showRoomView(mesh);
+    viewport3D.refresh();
+    showRoomView();
 }
 
 void NoWaveAudioProcessorEditor::chooseSceneFile()
@@ -153,7 +174,8 @@ void NoWaveAudioProcessorEditor::loadRoomFromFile(const juce::File& file)
 
     audioProcessor.setRoomMesh(result.mesh, "file", file.getFullPathName(), result.warnings);
     startScreen.setStatusMessage("", false);
-    showRoomView(result.mesh);
+    viewport3D.refresh();
+    showRoomView();
 }
 
 void NoWaveAudioProcessorEditor::loadRoomPreset(nowave::RoomPresetId presetId)
@@ -165,18 +187,57 @@ void NoWaveAudioProcessorEditor::loadRoomPreset(nowave::RoomPresetId presetId)
         return;
     }
     startScreen.setStatusMessage("", false);
-    showRoomView(audioProcessor.getRoomMesh());
+    viewport3D.refresh();
+    showRoomView();
 }
 
-void NoWaveAudioProcessorEditor::showRoomView(std::shared_ptr<const nowave::RoomMesh> mesh)
+void NoWaveAudioProcessorEditor::showRoomView()
 {
     isRoomLoaded = true;
-    viewport3D.setRoomMesh(std::move(mesh));
     startScreen.setVisible(false);
     viewport3D.setVisible(true);
     bottomControlBar.setVisible(true);
     sourcesPanel.setVisible(true);
+    showRoomHints(audioProcessor.getRoomView().hints);
+}
+
+void NoWaveAudioProcessorEditor::roomViewChanged(const nowave::RoomView& view)
+{
+    // A room the processor got without the editor (a state of the host, plan 2.2) replaces the
+    // start screen; "Change Room" alone keeps the start screen (the generation stays).
+    if (view.mesh != nullptr && !isRoomLoaded)
+    {
+        showRoomView();
+        return;
+    }
+    showRoomHints(view.hints);
+}
+
+void NoWaveAudioProcessorEditor::showRoomHints(const std::vector<juce::String>& hints)
+{
+    juce::String text;
+    juce::StringArray all;
+    for (const auto& hint : hints)
+        if (hint.isNotEmpty())
+            all.add(hint);
+    if (!all.isEmpty())
+    {
+        text = all[0].length() > kMaxHintCharacters ? all[0].substring(0, kMaxHintCharacters - 3) + "..." : all[0];
+        if (all.size() > 1)
+            text << "  (+" << (all.size() - 1) << " more)";
+    }
+    roomHintLabel.setText(text, juce::dontSendNotification);
+    roomHintLabel.setTooltip(all.joinIntoString("\n"));
+    roomHintLabel.setVisible(isRoomLoaded && text.isNotEmpty());
     resized();
+}
+
+juce::Result NoWaveAudioProcessorEditor::applyRoomEdit(const nowave::RoomEdit& edit)
+{
+    const juce::Result result = audioProcessor.editRoom(edit);
+    if (result.failed())
+        setSceneStatus(result.getErrorMessage(), true);
+    return result;
 }
 
 void NoWaveAudioProcessorEditor::showStartScreen()
@@ -185,6 +246,7 @@ void NoWaveAudioProcessorEditor::showStartScreen()
     viewport3D.setVisible(false);
     bottomControlBar.setVisible(false);
     sourcesPanel.setVisible(false);
+    roomHintLabel.setVisible(false);
     startScreen.setVisible(true);
     resized();
 }

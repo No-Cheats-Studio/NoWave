@@ -210,10 +210,11 @@ void StartScreenComponent::openFileBrowser()
         juce::File::getSpecialLocation(juce::File::userDesktopDirectory),
         "*.obj;*.fbx");
 
-    constexpr int flags = juce::FileBrowserComponent::openMode
-                        | juce::FileBrowserComponent::canSelectFiles;
+    // Not `flags`: that name hides juce::Component::flags (C4458, P3-17-E4).
+    constexpr int chooserFlags = juce::FileBrowserComponent::openMode
+                               | juce::FileBrowserComponent::canSelectFiles;
 
-    fileChooser->launchAsync(flags, [this](const juce::FileChooser& chooser)
+    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& chooser)
     {
         const auto file = chooser.getResult();
         if (file.existsAsFile() && fileCallback)

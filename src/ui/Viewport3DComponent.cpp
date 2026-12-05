@@ -1,6 +1,9 @@
-﻿#include "ui/Viewport3DComponent.h"
+#include "ui/Viewport3DComponent.h"
 #include "ui/Palette.h"
 #include "viewport/Camera.h"
+#include "viewport/EmitterModels.h"
+#include "viewport/ModelCatalog.h"
+#include "viewport/Picking.h"
 #include "viewport/RoomDrawData.h"
 #include "viewport/TextureAssignment.h"
 
@@ -11,9 +14,13 @@
 #include <cmath>
 #include <cstddef>
 #include <glm/geometric.hpp>
+#include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
+#include <glm/mat3x3.hpp>
 #include <glm/mat4x4.hpp>
+#include <glm/vector_relational.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -116,11 +123,13 @@ void main()
 }
 )";
 
-// Room shader (phase-4 plan 3.4): the surfaces of viewport::buildRoomDrawData. Vertex layout:
-// viewport::DrawVertex (position, normal, layer, tileSizeM, tint). A layer >= 0 multiplies the
-// tint with the colour map of that layer of the texture array, projected onto the surface in world
-// metres (the planar projection of the former procedural shader) and repeated every tileSizeM;
-// a layer < 0 draws the tint flat. Same light as the markers; gamma space as before (no sRGB).
+// Room shader (phase-4 plan 3.4): the surfaces of viewport::buildRoomDrawData and, since P4-07, the
+// furniture and emitter models (same vertex layout). Vertex layout: viewport::DrawVertex (position,
+// normal, layer, tileSizeM, tint). A layer >= 0 multiplies the tint with the colour map of that
+// layer of the texture array, projected onto the surface in world metres (the planar projection
+// of the former procedural shader) and repeated every tileSizeM; a layer < 0 draws the tint flat.
+// Same light as before; gamma space as before (no sRGB). uNormalMatrix is the inverse transpose
+// of mat3(uModel) (a model matrix scales unevenly).
 constexpr const char* kRoomVertexShader = R"(
 #version 330 core
 layout (location = 0) in vec3 aPosition;
@@ -131,6 +140,7 @@ layout (location = 4) in vec4 aTint;
 
 uniform mat4 uMvp;
 uniform mat4 uModel;
+uniform mat3 uNormalMatrix;
 
 out vec3 vNormal;
 out vec3 vWorldPos;
@@ -141,7 +151,7 @@ flat out float vLayer;
 void main()
 {
     vWorldPos = (uModel * vec4(aPosition, 1.0)).xyz;
-    vNormal = mat3(uModel) * aNormal;
+    vNormal = uNormalMatrix * aNormal;
     vTint = aTint;
     vTileSize = aTileSize;
     vLayer = aLayer;
@@ -232,15 +242,126 @@ std::unique_ptr<juce::OpenGLShaderProgram> buildProgram(juce::OpenGLContext& con
                              + program->getLastError().trim());
     return nullptr;
 }
+
+constexpr float kDirectionLineM = 0.8f;   // length of the direction line of a source or receiver
+constexpr float kRotateStepDeg = 15.0f;   // R in edit mode (plan 3.3)
+constexpr float kOutlineGrowth = 1.03f;   // the selection outline lies just outside the hull
+constexpr float kSameBoundsM = 0.001f;    // rooms with bounds this close count as the same room
+constexpr float kMovedM = 0.0001f;        // a drag shorter than this is a click (no edit)
+static_assert(kMaxSourceGroups == 4, "palette::argb::sourceGroups holds one colour per source group");
+
+/** Points the attributes 0..4 of the bound VAO at viewport::DrawVertex (kRoomVertexShader). */
+void setDrawVertexAttributes()
+{
+    using namespace juce::gl;
+    using viewport::DrawVertex;
+    // The overlay shader reads location 0 (position) of the same buffers (wireframe).
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                          reinterpret_cast<const void*>(offsetof(DrawVertex, position)));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                          reinterpret_cast<const void*>(offsetof(DrawVertex, normal)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                          reinterpret_cast<const void*>(offsetof(DrawVertex, layer)));
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                          reinterpret_cast<const void*>(offsetof(DrawVertex, tileSizeM)));
+    glEnableVertexAttribArray(4);
+    glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
+                          reinterpret_cast<const void*>(offsetof(DrawVertex, tint)));
+}
+
+/** Points the attributes 0..2 of the bound VAO at GLVertex (overlay shader). */
+void setGlVertexAttributes()
+{
+    using namespace juce::gl;
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GLVertex), nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(GLVertex),
+                          reinterpret_cast<const void*>(3 * sizeof(float)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(GLVertex),
+                          reinterpret_cast<const void*>(6 * sizeof(float)));
+}
+
+/** The parts of a setup that place models and lines; equal keys draw the same. */
+std::vector<float> setupKey(const MultiSourceSetup& setup)
+{
+    std::vector<float> key;
+    const auto add = [&key](const EmitterPose& pose)
+    {
+        key.insert(key.end(), { pose.position.x, pose.position.y, pose.position.z, pose.yawDegrees, pose.pitchDegrees });
+    };
+    const EmitterTypeSetup& main = setup.receiverAndMain;
+    key.push_back(static_cast<float>(main.outputType));
+    key.push_back(static_cast<float>(main.inputType));
+    add(main.source);
+    add(main.receiver);
+    for (const EmitterPose& pose : main.paSources)
+        add(pose);
+    for (const EmitterPose& pose : main.paReceivers)
+        add(pose);
+    for (std::size_t g = 1; g < setup.groups.size(); ++g)
+    {
+        const SourceGroupSetup& group = setup.groups[g];
+        key.push_back(group.enabled ? 1.0f : 0.0f);
+        key.push_back(static_cast<float>(group.type));
+        add(group.pose);
+        for (const EmitterPose& pose : group.paPoses)
+            add(pose);
+    }
+    return key;
+}
+
+/** Hull of a piece in world space (the frame of viewport::furniturePlacements, at least 5 cm). */
+glm::mat4 hullTransform(const FurnitureInstance& piece)
+{
+    constexpr float kMinimumM = 0.05f;
+    return glm::translate(glm::mat4(1.0f), piece.transform.position)
+           * glm::rotate(glm::mat4(1.0f), glm::radians(piece.transform.yawDegrees), { 0.0f, 1.0f, 0.0f })
+           * glm::scale(glm::mat4(1.0f), { std::max(2.0f * piece.footprintHalfSize.x, kMinimumM),
+                                           std::max(piece.height, kMinimumM),
+                                           std::max(2.0f * piece.footprintHalfSize.y, kMinimumM) });
+}
+
+/** True if the viewport draws the piece as a model (then its triangles leave the room batch). */
+bool hasModel(const FurnitureInstance& piece)
+{
+    return !viewport::furniturePlacements(std::span<const FurnitureInstance>(&piece, 1)).empty();
+}
+
+bool sameBounds(const BoundingBox& a, const BoundingBox& b)
+{
+    return glm::all(glm::lessThanEqual(glm::abs(a.min - b.min), glm::vec3(kSameBoundsM)))
+           && glm::all(glm::lessThanEqual(glm::abs(a.max - b.max), glm::vec3(kSameBoundsM)));
+}
+
+/** grabOffset of viewport::dragOnFloor: from the piece centre to where the ray meets its floor plane. */
+glm::vec2 grabOffsetOf(const viewport::Ray& ray, const FurnitureInstance& piece)
+{
+    const glm::vec3 centre = piece.transform.position;
+    if (std::abs(ray.direction.y) < 1.0e-6f)
+        return glm::vec2(0.0f);
+    const float t = (centre.y - ray.origin.y) / ray.direction.y;
+    if (!(t >= 0.0f) || !std::isfinite(t))
+        return glm::vec2(0.0f);
+    const glm::vec3 hit = ray.origin + t * ray.direction;
+    return { hit.x - centre.x, hit.z - centre.z };
+}
 } // namespace
 
 Viewport3DComponent::Viewport3DComponent(const ParameterPointers& paramPointers,
                                          RayPathProvider pathProvider,
-                                         EmitterProvider pointProvider,
+                                         RoomViewProvider viewProvider,
+                                         SetupProvider emitterSetupProvider,
                                          std::function<void()> onChangeRoomRequested)
     : params(paramPointers),
       rayPathProvider(std::move(pathProvider)),
-      emitterProvider(std::move(pointProvider)),
+      roomViewProvider(std::move(viewProvider)),
+      setupProvider(std::move(emitterSetupProvider)),
       levelLegend(paramPointers.soundView)
 {
     addChildComponent(levelLegend);
@@ -250,14 +371,33 @@ Viewport3DComponent::Viewport3DComponent(const ParameterPointers& paramPointers,
     roomNameLabel.setColour(juce::Label::backgroundColourId, palette::overlay);
     addAndMakeVisible(roomNameLabel);
 
-    cameraHintLabel.setText("Hold LMB: WASD move, drag look, Space up, Ctrl down",
-                            juce::dontSendNotification);
     cameraHintLabel.setFont(juce::FontOptions(11.5f));
     cameraHintLabel.setColour(juce::Label::textColourId, palette::textLabel);
     cameraHintLabel.setColour(juce::Label::backgroundColourId, palette::overlay);
     cameraHintLabel.setJustificationType(juce::Justification::centred);
     cameraHintLabel.setInterceptsMouseClicks(false, false);
     addAndMakeVisible(cameraHintLabel);
+    updateHint();
+
+    toolbar.onFurnishingChanged = [this](bool enabled)
+    {
+        RoomEdit edit;
+        edit.kind = RoomEdit::Kind::SetFurnishing;
+        edit.enabled = enabled;
+        submitEdit(edit);
+    };
+    toolbar.onReset = [this]
+    {
+        RoomEdit edit;
+        edit.kind = RoomEdit::Kind::Reset;
+        submitEdit(edit);
+    };
+    toolbar.onEditModeChanged = [this](bool)
+    {
+        clearSelection();
+        updateHint();
+    };
+    addAndMakeVisible(toolbar);
 
     changeRoomButton.setColour(juce::TextButton::buttonColourId, palette::viewportButton);
     changeRoomButton.setColour(juce::TextButton::textColourOffId, palette::text);
@@ -271,42 +411,224 @@ Viewport3DComponent::Viewport3DComponent(const ParameterPointers& paramPointers,
     openGLContext.setContinuousRepainting(true);
     openGLContext.attachTo(*this);
 
-    refreshEmitters();
-    emitterPoller = std::make_unique<EmitterPoller>(*this);
+    // The owner sets the callbacks first and then calls refresh(); until then the poller does.
+    poller = std::make_unique<Poller>(*this);
 }
 
 Viewport3DComponent::~Viewport3DComponent()
 {
+    poller.reset();
     openGLContext.detach();
+}
+
+void Viewport3DComponent::refresh()
+{
+    if (roomViewProvider)
+    {
+        RoomView view = roomViewProvider();
+        if (!hasShownView || view.generation != shownGeneration)
+            takeOverRoomView(std::move(view));
+    }
+    if (setupProvider)
+    {
+        const MultiSourceSetup setup = setupProvider();
+        std::vector<float> key = setupKey(setup);
+        if (!haveSetup || key != shownSetupKey)
+        {
+            shownSetupKey = std::move(key);
+            lastSetup = setup;
+            haveSetup = true;
+            rebuildEmitters(setup);
+        }
+    }
+}
+
+void Viewport3DComponent::takeOverRoomView(RoomView view)
+{
+    hasShownView = true;
+    shownGeneration = view.generation;
+    // The camera moves to the room centre only for another room (other bounds): an edit, a state
+    // with the same room or the furniture switch keep it where the user put it.
+    const bool otherRoom = view.mesh != nullptr && view.mesh->isValid()
+                           && (shownMesh == nullptr || !shownMesh->isValid() || !sameBounds(shownMesh->bounds, view.mesh->bounds));
+    draggingPiece = false;
+    previewActive = false;
+    toolbar.setRoom(view.editable, view.furnishingEnabled);
+    showMesh(view.mesh, view.editable ? view.furniture : nullptr, otherRoom);
+    if (selectedPiece() == nullptr)
+        selectedId.clear();
+    rebuildFurnitureScene();
+    if (onRoomViewChanged)
+        onRoomViewChanged(view);
 }
 
 void Viewport3DComponent::setRoomMesh(std::shared_ptr<const RoomMesh> mesh)
 {
     // The camera starts in the room centre. Done here on the message thread (until P4-01 at the
     // upload on the render thread), so a setCameraPose() after setRoomMesh() is never overwritten.
-    if (mesh != nullptr && mesh->isValid())
+    const bool valid = mesh != nullptr && mesh->isValid();
+    toolbar.setRoom(false, false);
+    selectedId.clear();
+    draggingPiece = false;
+    previewActive = false;
+    showMesh(std::move(mesh), nullptr, valid);
+    rebuildFurnitureScene();
+}
+
+void Viewport3DComponent::showMesh(std::shared_ptr<const RoomMesh> mesh,
+                                   std::shared_ptr<const std::vector<FurnitureInstance>> furniture, bool centreCamera)
+{
+    if (centreCamera && mesh != nullptr)
     {
         const glm::vec3 center = mesh->bounds.center();
         cameraX.store(center.x);
         cameraY.store(center.y);
         cameraZ.store(center.z);
     }
-
+    shownMesh = mesh;
+    shownFurniture = furniture;
     {
         const std::lock_guard<std::mutex> lock(meshMutex);
         pendingMesh = std::move(mesh);
+        pendingFurniture = std::move(furniture);
         meshDirty = true;
     }
+    roomNameLabel.setText(shownMesh != nullptr ? "Room: " + juce::String(shownMesh->name) : juce::String("No Room Loaded"),
+                          juce::dontSendNotification);
 
-    if (pendingMesh != nullptr)
+    // The emitter models stand on the floor of the room.
+    const float floorY = shownMesh != nullptr && shownMesh->isValid() ? shownMesh->bounds.min.y : 0.0f;
+    if (floorY != shownFloorY)
     {
-        roomNameLabel.setText("Room: " + juce::String(pendingMesh->name),
-                              juce::dontSendNotification);
+        shownFloorY = floorY;
+        if (haveSetup)
+            rebuildEmitters(lastSetup);
     }
-    else
+}
+
+std::size_t Viewport3DComponent::getShownTriangleCount() const noexcept
+{
+    return shownMesh != nullptr ? shownMesh->triangles.size() : 0;
+}
+
+void Viewport3DComponent::rebuildFurnitureScene()
+{
+    auto scene = std::make_shared<FurnitureScene>();
+    if (shownFurniture != nullptr)
     {
-        roomNameLabel.setText("No Room Loaded", juce::dontSendNotification);
+        for (const FurnitureInstance& piece : *shownFurniture)
+        {
+            const bool selected = !selectedId.empty() && piece.id == selectedId;
+            FurnitureInstance shown = piece;
+            if (selected && previewActive)
+                shown.transform = previewTransform; // drag preview, until the edit comes back
+            for (viewport::Placement& placement : viewport::furniturePlacements(std::span<const FurnitureInstance>(&shown, 1)))
+                scene->pieces.push_back({ std::move(placement.model), placement.transform });
+            if (selected)
+                scene->selection = hullTransform(shown);
+        }
     }
+    const std::lock_guard<std::mutex> lock(sceneMutex);
+    furnitureScene = std::move(scene);
+}
+
+void Viewport3DComponent::rebuildEmitters(const MultiSourceSetup& setup)
+{
+    auto scene = std::make_shared<EmitterScene>();
+    viewport::EmitterColours colours;
+    for (std::size_t g = 0; g < colours.sourceGroups.size(); ++g)
+        colours.sourceGroups[g] = glm::vec4(palette::rgb(palette::argb::sourceGroups[g]), 1.0f);
+    colours.receiver = glm::vec4(palette::rgb(palette::argb::receiver), 1.0f);
+    scene->models = viewport::emitterDrawData(setup, shownFloorY, colours).vertices;
+
+    // Direction lines from the engine's emitters (a speaker box or the ears have two).
+    auto layout = std::make_shared<EmitterLayout>(makeSlottedEmitterLayout(setup));
+    const auto addLine = [&scene](const Emitter& emitter, uint32_t colour)
+    {
+        const float length = glm::length(emitter.direction);
+        if (!(length > 0.0f))
+            return;
+        scene->lines.push_back({ emitter.position, emitter.position + emitter.direction * (kDirectionLineM / length),
+                                 palette::rgb(colour) });
+    };
+    for (std::size_t i = 0; i < layout->sources.size(); ++i)
+    {
+        const bool active = layout->slots.empty() || (i < layout->slots.size() && layout->slots[i].active);
+        if (!active)
+            continue;
+        const int group = layout->slots.empty() ? 0 : std::min<int>(layout->slots[i].group, kMaxSourceGroups - 1);
+        addLine(layout->sources[i], palette::argb::sourceGroups[group]);
+    }
+    for (const Emitter& receiver : layout->receivers)
+        addLine(receiver, palette::argb::receiver);
+    scene->layout = std::move(layout);
+
+    const std::lock_guard<std::mutex> lock(sceneMutex);
+    emitterScene = std::move(scene);
+    emittersDirty = true;
+}
+
+std::shared_ptr<const Viewport3DComponent::EmitterScene> Viewport3DComponent::currentEmitters() const
+{
+    const std::lock_guard<std::mutex> lock(sceneMutex);
+    return emitterScene;
+}
+
+std::shared_ptr<const Viewport3DComponent::FurnitureScene> Viewport3DComponent::currentFurniture() const
+{
+    const std::lock_guard<std::mutex> lock(sceneMutex);
+    return furnitureScene;
+}
+
+const FurnitureInstance* Viewport3DComponent::selectedPiece() const
+{
+    if (selectedId.empty() || shownFurniture == nullptr)
+        return nullptr;
+    const auto it = std::find_if(shownFurniture->begin(), shownFurniture->end(),
+                                 [this](const FurnitureInstance& piece) { return piece.id == selectedId; });
+    return it != shownFurniture->end() ? &*it : nullptr;
+}
+
+void Viewport3DComponent::setEditMode(bool editing)
+{
+    toolbar.setEditMode(editing);
+}
+
+void Viewport3DComponent::clearSelection()
+{
+    selectedId.clear();
+    draggingPiece = false;
+    previewActive = false;
+    rebuildFurnitureScene();
+}
+
+void Viewport3DComponent::submitEdit(const RoomEdit& edit)
+{
+    const juce::Result result = onRoomEdit ? onRoomEdit(edit) : juce::Result::fail("The furniture cannot be changed here.");
+    if (result.failed())
+    {
+        previewActive = false;
+        draggingPiece = false;
+    }
+    // Take the processor's room again even if the generation did not change (an edit without effect,
+    // a failure): the preview ends and the toolbar shows the processor's furniture switch.
+    hasShownView = false;
+    refresh();
+}
+
+void Viewport3DComponent::updateHint()
+{
+    cameraHintLabel.setText(isEditMode() ? "Edit: click a piece, drag to move, R turns 15 degrees, Del removes, Esc deselects"
+                                         : "Hold LMB: WASD move, drag look, Space up, Ctrl down",
+                            juce::dontSendNotification);
+}
+
+viewport::Ray Viewport3DComponent::rayAt(juce::Point<float> position) const
+{
+    const float width = static_cast<float>(std::max(1, getWidth()));
+    const float height = static_cast<float>(std::max(1, getHeight()));
+    const glm::vec2 ndc(2.0f * position.x / width - 1.0f, 1.0f - 2.0f * position.y / height);
+    return viewport::rayThrough(getCameraPose(), width / height, ndc);
 }
 
 void Viewport3DComponent::setCameraPose(const viewport::CameraPose& pose)
@@ -370,8 +692,10 @@ void Viewport3DComponent::resized()
     auto topBar = getLocalBounds().reduced(12).removeFromTop(28);
     changeRoomButton.setBounds(topBar.removeFromRight(120));
     topBar.removeFromRight(8);
-    roomNameLabel.setBounds(topBar.removeFromLeft(280));
-    cameraHintLabel.setBounds(getLocalBounds().reduced(12).removeFromBottom(24).removeFromLeft(400));
+    roomNameLabel.setBounds(topBar.removeFromLeft(juce::jmin(280, juce::jmax(120, topBar.getWidth() - ViewportToolbar::kPreferredWidth - 8))));
+    topBar.removeFromLeft(8);
+    toolbar.setBounds(topBar.removeFromLeft(ViewportToolbar::kPreferredWidth));
+    cameraHintLabel.setBounds(getLocalBounds().reduced(12).removeFromBottom(24).removeFromLeft(520));
     levelLegend.setBounds(getLocalBounds().reduced(12).removeFromRight(92).withTrimmedTop(40)
                               .withHeight(juce::jmin(220, getHeight() - 100)));
 }
@@ -379,12 +703,29 @@ void Viewport3DComponent::resized()
 void Viewport3DComponent::mouseDown(const juce::MouseEvent& event)
 {
     lastDragPos = event.getPosition();
-    if (event.mods.isLeftButtonDown())
-    {
-        cameraNavigationHeld = true;
+    if (!event.mods.isLeftButtonDown())
+        return;
+    if (isShowing()) // R and Del reach the viewport (JUCE asserts a focus grab off screen)
         grabKeyboardFocus();
-        startTimerHz(60);
+
+    if (isEditMode() && shownFurniture != nullptr)
+    {
+        const viewport::Ray ray = rayAt(event.position);
+        if (const auto hit = viewport::pickFurniture(ray, *shownFurniture))
+        {
+            const FurnitureInstance& piece = (*shownFurniture)[*hit];
+            selectedId = piece.id;
+            draggingPiece = true;
+            previewActive = false;
+            previewTransform = piece.transform;
+            grabOffset = grabOffsetOf(ray, piece);
+            rebuildFurnitureScene();
+            return; // no camera navigation while a piece is held
+        }
+        clearSelection();
     }
+    cameraNavigationHeld = true;
+    startTimerHz(60);
 }
 
 void Viewport3DComponent::mouseUp(const juce::MouseEvent& event)
@@ -392,11 +733,41 @@ void Viewport3DComponent::mouseUp(const juce::MouseEvent& event)
     juce::ignoreUnused(event);
     cameraNavigationHeld = false;
     stopTimer();
+    if (!draggingPiece)
+        return;
+
+    draggingPiece = false;
+    const FurnitureInstance* piece = selectedPiece();
+    if (piece != nullptr && previewActive
+        && glm::distance(previewTransform.position, piece->transform.position) > kMovedM)
+    {
+        RoomEdit edit;
+        edit.kind = RoomEdit::Kind::Move;
+        edit.id = piece->id;
+        edit.transform = previewTransform;
+        submitEdit(edit); // the preview stays until the moved room is back
+        return;
+    }
+    previewActive = false;
+    rebuildFurnitureScene();
 }
 
 void Viewport3DComponent::mouseDrag(const juce::MouseEvent& event)
 {
     if (!event.mods.isLeftButtonDown())
+        return;
+
+    if (draggingPiece)
+    {
+        const FurnitureInstance* piece = selectedPiece();
+        if (piece == nullptr || shownMesh == nullptr)
+            return;
+        previewTransform = viewport::dragOnFloor(rayAt(event.position), *piece, grabOffset, shownMesh->bounds);
+        previewActive = true;
+        rebuildFurnitureScene();
+        return;
+    }
+    if (!cameraNavigationHeld)
         return;
 
     const auto pos = event.getPosition();
@@ -408,6 +779,45 @@ void Viewport3DComponent::mouseDrag(const juce::MouseEvent& event)
     yawDeg.store(yawDeg.load() + dx * sensitivity);
     const float nextPitch = std::clamp(pitchDeg.load() - dy * sensitivity, -89.0f, 89.0f);
     pitchDeg.store(nextPitch);
+}
+
+bool Viewport3DComponent::keyPressed(const juce::KeyPress& key)
+{
+    if (!isEditMode())
+        return false;
+    if (key.isKeyCode(juce::KeyPress::escapeKey))
+    {
+        if (selectedId.empty())
+            return false;
+        clearSelection();
+        return true;
+    }
+    const FurnitureInstance* piece = selectedPiece();
+    if (piece == nullptr || draggingPiece)
+        return false;
+
+    const auto mods = key.getModifiers();
+    const bool plain = !mods.isCtrlDown() && !mods.isAltDown() && !mods.isCommandDown();
+    if (plain && juce::CharacterFunctions::toLowerCase(static_cast<juce::juce_wchar>(key.getKeyCode())) == 'r')
+    {
+        RoomEdit edit;
+        edit.kind = RoomEdit::Kind::Move;
+        edit.id = piece->id;
+        edit.transform = piece->transform;
+        edit.transform.yawDegrees = std::fmod(piece->transform.yawDegrees + kRotateStepDeg, 360.0f);
+        submitEdit(edit);
+        return true;
+    }
+    if (key.isKeyCode(juce::KeyPress::deleteKey) || key.isKeyCode(juce::KeyPress::backspaceKey))
+    {
+        RoomEdit edit;
+        edit.kind = RoomEdit::Kind::Remove;
+        edit.id = piece->id;
+        selectedId.clear();
+        submitEdit(edit);
+        return true;
+    }
+    return false;
 }
 
 void Viewport3DComponent::timerCallback()
@@ -477,13 +887,16 @@ void Viewport3DComponent::newOpenGLContextCreated()
     }
     createRoomShader();
 
-    createMarkerGeometry();
-    createDirectionGeometry();
     createRayGeometry();
+    createOutlineGeometry();
 
-    // A new context (also after a re-attach) uploads the current room and its textures again.
-    const std::lock_guard<std::mutex> lock(meshMutex);
-    meshDirty = true;
+    // A new context (also after a re-attach) uploads the room, its textures and the models again.
+    {
+        const std::lock_guard<std::mutex> lock(meshMutex);
+        meshDirty = true;
+    }
+    const std::lock_guard<std::mutex> lock(sceneMutex);
+    emittersDirty = true;
 }
 
 void Viewport3DComponent::createRoomShader()
@@ -505,6 +918,7 @@ void Viewport3DComponent::createRoomShader()
         const GLuint program = roomShader->getProgramID();
         roomMvpLoc = glGetUniformLocation(program, "uMvp");
         roomModelLoc = glGetUniformLocation(program, "uModel");
+        roomNormalLoc = glGetUniformLocation(program, "uNormalMatrix");
         roomAlphaLoc = glGetUniformLocation(program, "uAlpha");
         roomTexturesLoc = glGetUniformLocation(program, "uTextures"); // -1 in the flat shader
         roomShader->use();
@@ -521,118 +935,6 @@ void Viewport3DComponent::openGLContextClosing()
     shader.reset();
     roomShader.reset();
     roomShading.store(RoomShading::None);
-}
-
-void Viewport3DComponent::createMarkerGeometry()
-{
-    using namespace juce::gl;
-
-    // Octahedron marker (8 triangles, radius 0.25m)
-    constexpr float r = 0.25f;
-    const glm::vec3 top(0.0f, r, 0.0f);
-    const glm::vec3 bot(0.0f, -r, 0.0f);
-    const glm::vec3 px(r, 0.0f, 0.0f);
-    const glm::vec3 nx(-r, 0.0f, 0.0f);
-    const glm::vec3 pz(0.0f, 0.0f, r);
-    const glm::vec3 nz(0.0f, 0.0f, -r);
-
-    std::vector<GLVertex> verts;
-    auto pushTri = [&](const glm::vec3& a, const glm::vec3& b, const glm::vec3& c)
-    {
-        const glm::vec3 n = glm::normalize(glm::cross(b - a, c - a));
-        verts.push_back({ a.x, a.y, a.z, n.x, n.y, n.z });
-        verts.push_back({ b.x, b.y, b.z, n.x, n.y, n.z });
-        verts.push_back({ c.x, c.y, c.z, n.x, n.y, n.z });
-    };
-
-    pushTri(top, pz, px);
-    pushTri(top, px, nz);
-    pushTri(top, nz, nx);
-    pushTri(top, nx, pz);
-
-    pushTri(bot, px, pz);
-    pushTri(bot, nz, px);
-    pushTri(bot, nx, nz);
-    pushTri(bot, pz, nx);
-
-    markerVertexCount = static_cast<GLsizei>(verts.size());
-
-    glGenVertexArrays(1, &markerVao);
-    glGenBuffers(1, &markerVbo);
-    glBindVertexArray(markerVao);
-    glBindBuffer(GL_ARRAY_BUFFER, markerVbo);
-    glBufferData(GL_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(verts.size() * sizeof(GLVertex)),
-                 verts.data(),
-                 GL_STATIC_DRAW);
-
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GLVertex), nullptr);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(GLVertex),
-                          reinterpret_cast<const void*>(3 * sizeof(float)));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(GLVertex),
-                          reinterpret_cast<const void*>(6 * sizeof(float)));
-    glBindVertexArray(0);
-}
-
-void Viewport3DComponent::createDirectionGeometry()
-{
-    using namespace juce::gl;
-
-    std::vector<GLVertex> verts;
-    auto pushTri = [&](const glm::vec3& a, const glm::vec3& b, const glm::vec3& c)
-    {
-        const glm::vec3 normal = glm::normalize(glm::cross(b - a, c - a));
-        verts.push_back({ a.x, a.y, a.z, normal.x, normal.y, normal.z });
-        verts.push_back({ b.x, b.y, b.z, normal.x, normal.y, normal.z });
-        verts.push_back({ c.x, c.y, c.z, normal.x, normal.y, normal.z });
-    };
-
-    constexpr int segments = 12;
-    constexpr float shaftRadius = 0.035f;
-    constexpr float shaftStart = -0.12f;
-    constexpr float shaftEnd = -0.62f;
-    constexpr float headRadius = 0.14f;
-    constexpr float tipZ = -1.05f;
-    for (int i = 0; i < segments; ++i)
-    {
-        const float a0 = juce::MathConstants<float>::twoPi *
-                         static_cast<float>(i) / static_cast<float>(segments);
-        const float a1 = juce::MathConstants<float>::twoPi *
-                         static_cast<float>(i + 1) / static_cast<float>(segments);
-        const glm::vec3 upper0(shaftRadius * std::cos(a0), shaftRadius * std::sin(a0), shaftStart);
-        const glm::vec3 upper1(shaftRadius * std::cos(a1), shaftRadius * std::sin(a1), shaftStart);
-        const glm::vec3 lower0(shaftRadius * std::cos(a0), shaftRadius * std::sin(a0), shaftEnd);
-        const glm::vec3 lower1(shaftRadius * std::cos(a1), shaftRadius * std::sin(a1), shaftEnd);
-        const glm::vec3 base0(headRadius * std::cos(a0), headRadius * std::sin(a0), shaftEnd);
-        const glm::vec3 base1(headRadius * std::cos(a1), headRadius * std::sin(a1), shaftEnd);
-        const glm::vec3 tip(0.0f, 0.0f, tipZ);
-
-        pushTri(upper0, lower0, upper1);
-        pushTri(upper1, lower0, lower1);
-        pushTri(base0, tip, base1);
-    }
-
-    directionVertexCount = static_cast<GLsizei>(verts.size());
-    glGenVertexArrays(1, &directionVao);
-    glGenBuffers(1, &directionVbo);
-    glBindVertexArray(directionVao);
-    glBindBuffer(GL_ARRAY_BUFFER, directionVbo);
-    glBufferData(GL_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(verts.size() * sizeof(GLVertex)),
-                 verts.data(),
-                 GL_STATIC_DRAW);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GLVertex), nullptr);
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(GLVertex),
-                          reinterpret_cast<const void*>(3 * sizeof(float)));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(GLVertex),
-                          reinterpret_cast<const void*>(6 * sizeof(float)));
-    glBindVertexArray(0);
 }
 
 void Viewport3DComponent::createRayGeometry()
@@ -655,16 +957,48 @@ void Viewport3DComponent::createRayGeometry()
     glBindVertexArray(0);
 }
 
+void Viewport3DComponent::createOutlineGeometry()
+{
+    using namespace juce::gl;
+
+    // The 12 edges of the model hull (x and z -0.5..0.5, y 0..1) as lines: the selection outline.
+    std::vector<GLVertex> vertices;
+    const auto corner = [](int i)
+    {
+        return glm::vec3((i & 1) != 0 ? 0.5f : -0.5f, (i & 2) != 0 ? 1.0f : 0.0f, (i & 4) != 0 ? 0.5f : -0.5f);
+    };
+    for (int a = 0; a < 8; ++a)
+        for (const int bit : { 1, 2, 4 })
+            if ((a & bit) == 0)
+            {
+                const glm::vec3 from = corner(a), to = corner(a | bit);
+                vertices.push_back({ from.x, from.y, from.z, 0.0f, 1.0f, 0.0f });
+                vertices.push_back({ to.x, to.y, to.z, 0.0f, 1.0f, 0.0f });
+            }
+    outlineVertexCount = static_cast<GLsizei>(vertices.size());
+
+    glGenVertexArrays(1, &outlineVao);
+    glGenBuffers(1, &outlineVbo);
+    glBindVertexArray(outlineVao);
+    glBindBuffer(GL_ARRAY_BUFFER, outlineVbo);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(GLVertex)), vertices.data(),
+                 GL_STATIC_DRAW);
+    setGlVertexAttributes();
+    glBindVertexArray(0);
+}
+
 void Viewport3DComponent::uploadPendingMeshIfNeeded()
 {
     using namespace juce::gl;
 
     std::shared_ptr<const RoomMesh> meshCopy;
+    std::shared_ptr<const std::vector<FurnitureInstance>> furnitureCopy;
     {
         const std::lock_guard<std::mutex> lock(meshMutex);
         if (!meshDirty)
             return;
         meshCopy = pendingMesh;
+        furnitureCopy = pendingFurniture;
         meshDirty = false;
     }
 
@@ -679,6 +1013,8 @@ void Viewport3DComponent::uploadPendingMeshIfNeeded()
         roomVao = 0;
     }
     roomVertexCount = 0;
+    roomOpaqueCount = 0;
+    roomCulling = 0;
 
     if (meshCopy == nullptr || !meshCopy->isValid())
     {
@@ -688,6 +1024,20 @@ void Viewport3DComponent::uploadPendingMeshIfNeeded()
 
     roomBoundsMin = meshCopy->bounds.min;
     roomBoundsMax = meshCopy->bounds.max;
+    switch (viewport::roomFacing(*meshCopy))
+    {
+        case viewport::RoomFacing::Inward: roomCulling = 1; break;
+        case viewport::RoomFacing::Outward: roomCulling = 2; break;
+        case viewport::RoomFacing::Unknown: roomCulling = 0; break;
+    }
+
+    // Pieces drawn as models leave the room batch (plan P4-07 step 2); the others keep their
+    // stand-in triangles.
+    std::vector<FurnitureInstance> hidden;
+    if (furnitureCopy != nullptr)
+        for (const FurnitureInstance& piece : *furnitureCopy)
+            if (hasModel(piece))
+                hidden.push_back(piece);
 
     // Room surfaces with their colour maps (phase-4 plan 3.4). A map that is not embedded
     // (nowave-cli) or fails to decode or upload gets no layer: the room is built again without it,
@@ -695,7 +1045,7 @@ void Viewport3DComponent::uploadPendingMeshIfNeeded()
     using viewport::TextureAssignment;
     const bool textured = roomShading.load() == RoomShading::Textured;
     std::vector<std::string> failed;
-    const auto build = [&meshCopy, &failed](bool withMaps)
+    const auto build = [&meshCopy, &hidden, &failed](bool withMaps)
     {
         TextureAssignment textures(MaterialLibrary::builtIn(),
                                    [withMaps, &failed](std::string_view file)
@@ -703,7 +1053,7 @@ void Viewport3DComponent::uploadPendingMeshIfNeeded()
                                        return withMaps && TextureLibrary::isEmbedded(file)
                                               && std::find(failed.begin(), failed.end(), file) == failed.end();
                                    });
-        return viewport::buildRoomDrawData(*meshCopy, {}, textures);
+        return viewport::buildRoomDrawData(*meshCopy, hidden, textures);
     };
 
     bool layersChanged = false;
@@ -742,50 +1092,105 @@ void Viewport3DComponent::uploadPendingMeshIfNeeded()
 
     if (batch.vertices.empty())
         return;
-    roomVertexCount = static_cast<GLsizei>(batch.vertices.size());
 
+    // Opaque triangles first, glass (tint alpha < 1) at the end: drawn last, without depth writes.
     using viewport::DrawVertex;
+    std::vector<DrawVertex> vertices;
+    vertices.reserve(batch.vertices.size());
+    for (const bool opaquePass : { true, false })
+        for (std::size_t v = 0; v + 2 < batch.vertices.size(); v += 3)
+            if ((batch.vertices[v].tint.a >= 1.0f) == opaquePass)
+            {
+                vertices.insert(vertices.end(), batch.vertices.begin() + static_cast<std::ptrdiff_t>(v),
+                                batch.vertices.begin() + static_cast<std::ptrdiff_t>(v + 3));
+                if (opaquePass)
+                    roomOpaqueCount += 3;
+            }
+    roomVertexCount = static_cast<GLsizei>(vertices.size());
+
     glGenVertexArrays(1, &roomVao);
     glGenBuffers(1, &roomVbo);
     glBindVertexArray(roomVao);
     glBindBuffer(GL_ARRAY_BUFFER, roomVbo);
     glBufferData(GL_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(batch.vertices.size() * sizeof(DrawVertex)),
-                 batch.vertices.data(),
+                 static_cast<GLsizeiptr>(vertices.size() * sizeof(DrawVertex)),
+                 vertices.data(),
                  GL_STATIC_DRAW);
-
-    // Locations of kRoomVertexShader; the overlay shader reads 0 (position) for the wireframe.
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
-                          reinterpret_cast<const void*>(offsetof(DrawVertex, position)));
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
-                          reinterpret_cast<const void*>(offsetof(DrawVertex, normal)));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
-                          reinterpret_cast<const void*>(offsetof(DrawVertex, layer)));
-    glEnableVertexAttribArray(3);
-    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
-                          reinterpret_cast<const void*>(offsetof(DrawVertex, tileSizeM)));
-    glEnableVertexAttribArray(4);
-    glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(DrawVertex),
-                          reinterpret_cast<const void*>(offsetof(DrawVertex, tint)));
+    setDrawVertexAttributes();
     glBindVertexArray(0);
 }
 
-void Viewport3DComponent::refreshEmitters()
+void Viewport3DComponent::uploadEmittersIfNeeded()
 {
-    if (!emitterProvider)
-        return;
-    auto layout = std::make_shared<const EmitterLayout>(emitterProvider());
-    const std::lock_guard<std::mutex> lock(emitterMutex);
-    emitters = std::move(layout);
+    using namespace juce::gl;
+
+    std::shared_ptr<const EmitterScene> scene;
+    {
+        const std::lock_guard<std::mutex> lock(sceneMutex);
+        if (!emittersDirty)
+            return;
+        emittersDirty = false;
+        scene = emitterScene;
+    }
+
+    if (emitterVao == 0)
+    {
+        glGenVertexArrays(1, &emitterVao);
+        glGenBuffers(1, &emitterVbo);
+        glBindVertexArray(emitterVao);
+        glBindBuffer(GL_ARRAY_BUFFER, emitterVbo);
+        setDrawVertexAttributes();
+        glGenVertexArrays(1, &lineVao);
+        glGenBuffers(1, &lineVbo);
+        glBindVertexArray(lineVao);
+        glBindBuffer(GL_ARRAY_BUFFER, lineVbo);
+        setGlVertexAttributes();
+        glBindVertexArray(0);
+    }
+
+    std::vector<GLVertex> lines;
+    lineColours.clear();
+    if (scene != nullptr)
+        for (const EmitterScene::Line& line : scene->lines)
+        {
+            lines.push_back({ line.from.x, line.from.y, line.from.z, 0.0f, 1.0f, 0.0f });
+            lines.push_back({ line.to.x, line.to.y, line.to.z, 0.0f, 1.0f, 0.0f });
+            lineColours.push_back(line.colour);
+        }
+    emitterVertexCount = scene != nullptr ? static_cast<GLsizei>(scene->models.size()) : 0;
+
+    glBindBuffer(GL_ARRAY_BUFFER, emitterVbo);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(emitterVertexCount) * static_cast<GLsizeiptr>(sizeof(viewport::DrawVertex)),
+                 emitterVertexCount > 0 ? scene->models.data() : nullptr, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, lineVbo);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(lines.size() * sizeof(GLVertex)),
+                 lines.empty() ? nullptr : lines.data(), GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
-std::shared_ptr<const EmitterLayout> Viewport3DComponent::currentEmitters() const
+const Viewport3DComponent::ModelBuffer* Viewport3DComponent::modelBuffer(const std::string& key)
 {
-    const std::lock_guard<std::mutex> lock(emitterMutex);
-    return emitters;
+    using namespace juce::gl;
+
+    if (const auto it = modelBuffers.find(key); it != modelBuffers.end())
+        return it->second.count > 0 ? &it->second : nullptr;
+
+    // One vertex buffer per model, made at its first use and kept for the context (the catalogue
+    // is immutable). An unknown key is remembered as empty.
+    ModelBuffer& buffer = modelBuffers[key];
+    const viewport::ModelMesh* model = viewport::modelForKey(key);
+    if (model == nullptr || model->vertices.empty())
+        return nullptr;
+    glGenVertexArrays(1, &buffer.vao);
+    glGenBuffers(1, &buffer.vbo);
+    glBindVertexArray(buffer.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, buffer.vbo);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(model->vertices.size() * sizeof(viewport::DrawVertex)),
+                 model->vertices.data(), GL_STATIC_DRAW);
+    setDrawVertexAttributes();
+    glBindVertexArray(0);
+    buffer.count = static_cast<GLsizei>(model->vertices.size());
+    return &buffer;
 }
 
 void Viewport3DComponent::uploadRayPathsIfNeeded()
@@ -805,10 +1210,10 @@ void Viewport3DComponent::uploadRayPathsIfNeeded()
         choice(params.soundViewBand, static_cast<int>(SoundViewBand::Broadband)));
     const auto arrival = static_cast<ArrivalFilter>(
         choice(params.soundViewArrival, static_cast<int>(ArrivalFilter::All)));
-    const auto emitterLayout = currentEmitters();
+    const auto emitters = currentEmitters();
     std::vector<glm::vec3> receivers;
-    if (emitterLayout != nullptr)
-        for (const Emitter& receiver : emitterLayout->receivers)
+    if (emitters != nullptr && emitters->layout != nullptr)
+        for (const Emitter& receiver : emitters->layout->receivers)
             receivers.push_back(receiver.position);
 
     const auto newSnapshot = rayPathProvider ? rayPathProvider() : nullptr;
@@ -1059,50 +1464,34 @@ void Viewport3DComponent::uploadRayPathsIfNeeded()
                  GL_DYNAMIC_DRAW);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
+
 void Viewport3DComponent::destroyBuffers()
 {
     using namespace juce::gl;
 
-    if (roomVbo != 0)
+    const auto release = [](GLuint& vao, GLuint& vbo)
     {
-        glDeleteBuffers(1, &roomVbo);
-        roomVbo = 0;
-    }
-    if (roomVao != 0)
-    {
-        glDeleteVertexArrays(1, &roomVao);
-        roomVao = 0;
-    }
-    if (markerVbo != 0)
-    {
-        glDeleteBuffers(1, &markerVbo);
-        markerVbo = 0;
-    }
-    if (markerVao != 0)
-    {
-        glDeleteVertexArrays(1, &markerVao);
-        markerVao = 0;
-    }
-    if (directionVbo != 0)
-    {
-        glDeleteBuffers(1, &directionVbo);
-        directionVbo = 0;
-    }
-    if (directionVao != 0)
-    {
-        glDeleteVertexArrays(1, &directionVao);
-        directionVao = 0;
-    }
-    if (rayPathVbo != 0)
-    {
-        glDeleteBuffers(1, &rayPathVbo);
-        rayPathVbo = 0;
-    }
-    if (rayPathVao != 0)
-    {
-        glDeleteVertexArrays(1, &rayPathVao);
-        rayPathVao = 0;
-    }
+        if (vbo != 0)
+            glDeleteBuffers(1, &vbo);
+        if (vao != 0)
+            glDeleteVertexArrays(1, &vao);
+        vao = 0;
+        vbo = 0;
+    };
+    release(roomVao, roomVbo);
+    roomVertexCount = roomOpaqueCount = 0;
+    release(emitterVao, emitterVbo);
+    emitterVertexCount = 0;
+    release(lineVao, lineVbo);
+    lineColours.clear();
+    release(outlineVao, outlineVbo);
+    outlineVertexCount = 0;
+    release(rayPathVao, rayPathVbo);
+    rayPathVertexCount = 0;
+    rayPathSnapshot.reset();
+    for (auto& [key, buffer] : modelBuffers)
+        release(buffer.vao, buffer.vbo);
+    modelBuffers.clear();
 }
 
 void Viewport3DComponent::renderOpenGL()
@@ -1114,6 +1503,7 @@ void Viewport3DComponent::renderOpenGL()
     }
 
     uploadPendingMeshIfNeeded();
+    uploadEmittersIfNeeded();
     renderPendingCaptures(true);
 
     const float scale = static_cast<float>(openGLContext.getRenderingScale());
@@ -1193,6 +1583,7 @@ void Viewport3DComponent::drawScene(int width, int height)
     glClearColor(clear.r, clear.g, clear.b, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL); // lines drawn after the surfaces they lie on pass (P4-04-E1)
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
@@ -1201,43 +1592,138 @@ void Viewport3DComponent::drawScene(int width, int height)
     const glm::mat4 vp = viewport::viewProjection(pose, aspect);
     const float tanHalfFov = std::tan(glm::radians(pose.fovDeg * 0.5f));
     const glm::mat4 identity(1.0f);
+    const bool haveRoom = roomVao != 0 && roomVertexCount > 0;
+    const auto furniture = currentFurniture();
 
-    if (roomVao != 0 && roomVertexCount > 0)
+    // Doll's house (P4-04-E1): the room's back faces are culled, so from outside the walls between
+    // the camera and the room vanish and from inside every wall shows its front.
+    const auto cullRoom = [this](bool on)
     {
-        glBindVertexArray(roomVao);
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-        if (roomShader != nullptr)
+        if (!on || roomCulling == 0)
         {
-            // Solid shaded room interior with its colour maps (or flat colours).
-            roomShader->use();
-            glUniformMatrix4fv(roomMvpLoc, 1, GL_FALSE, glm::value_ptr(vp));
-            glUniformMatrix4fv(roomModelLoc, 1, GL_FALSE, glm::value_ptr(identity));
-            glUniform1f(roomAlphaLoc, 0.65f);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D_ARRAY, textureLibrary.textureId());
-            glDrawArrays(GL_TRIANGLES, 0, roomVertexCount);
-            glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+            glDisable(GL_CULL_FACE);
+            return;
         }
-        if (shader != nullptr)
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        glFrontFace(roomCulling == 1 ? GL_CCW : GL_CW);
+    };
+
+    if (roomShader != nullptr)
+    {
+        roomShader->use();
+        const auto setModel = [this, &vp](const glm::mat4& model)
         {
-            // Subtle wireframe overlay for spatial depth
-            shader->use();
+            const glm::mat4 mvp = vp * model;
+            const glm::mat3 normalMatrix = glm::inverseTranspose(glm::mat3(model));
+            glUniformMatrix4fv(roomMvpLoc, 1, GL_FALSE, glm::value_ptr(mvp));
+            glUniformMatrix4fv(roomModelLoc, 1, GL_FALSE, glm::value_ptr(model));
+            glUniformMatrix3fv(roomNormalLoc, 1, GL_FALSE, glm::value_ptr(normalMatrix));
+        };
+        glUniform1f(roomAlphaLoc, 1.0f); // opaque (P4-04-E1); glass keeps its tint alpha
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, textureLibrary.textureId());
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        // Surfaces a little further back than their lines (wireframe, outline) at the same depth.
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.0f, 1.0f);
+
+        if (haveRoom && roomOpaqueCount > 0)
+        {
+            cullRoom(true);
+            setModel(identity);
+            glBindVertexArray(roomVao);
+            glDrawArrays(GL_TRIANGLES, 0, roomOpaqueCount);
+        }
+        cullRoom(false);
+
+        // Furniture: one buffer per model, one draw per piece with its matrix.
+        if (furniture != nullptr)
+            for (const FurnitureScene::Piece& piece : furniture->pieces)
+                if (const ModelBuffer* buffer = modelBuffer(piece.model))
+                {
+                    setModel(piece.transform);
+                    glBindVertexArray(buffer->vao);
+                    glDrawArrays(GL_TRIANGLES, 0, buffer->count);
+                }
+
+        // Sources and receivers (already in world space).
+        if (emitterVao != 0 && emitterVertexCount > 0)
+        {
+            setModel(identity);
+            glBindVertexArray(emitterVao);
+            glDrawArrays(GL_TRIANGLES, 0, emitterVertexCount);
+        }
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glBindVertexArray(0);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    }
+
+    if (shader != nullptr)
+    {
+        shader->use();
+        glUniform1i(uRayModeLoc, 0);
+        glUniform1i(uUseLightingLoc, 0);
+        if (haveRoom)
+        {
+            // Subtle wireframe on the surfaces (culled like them).
             glUniformMatrix4fv(uMvpLoc, 1, GL_FALSE, glm::value_ptr(vp));
             glUniformMatrix4fv(uModelLoc, 1, GL_FALSE, glm::value_ptr(identity));
-            glUniform1i(uRayModeLoc, 0);
             const glm::vec3 wire = palette::rgb(palette::argb::roomWireframe);
             glUniform3f(uColorLoc, wire.r, wire.g, wire.b);
             glUniform1f(uAlphaLoc, 0.45f);
-            glUniform1i(uUseLightingLoc, 0);
+            cullRoom(true);
+            glBindVertexArray(roomVao);
             glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
             glDrawArrays(GL_TRIANGLES, 0, roomVertexCount);
             glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            cullRoom(false);
+        }
+        if (furniture != nullptr && furniture->selection.has_value() && outlineVao != 0)
+        {
+            // Selection: the hull of the piece, slightly larger, in the selection colour.
+            const glm::mat4 model = *furniture->selection * glm::translate(glm::mat4(1.0f), { 0.0f, 0.5f, 0.0f })
+                                    * glm::scale(glm::mat4(1.0f), glm::vec3(kOutlineGrowth))
+                                    * glm::translate(glm::mat4(1.0f), { 0.0f, -0.5f, 0.0f });
+            const glm::mat4 mvp = vp * model;
+            glUniformMatrix4fv(uMvpLoc, 1, GL_FALSE, glm::value_ptr(mvp));
+            glUniformMatrix4fv(uModelLoc, 1, GL_FALSE, glm::value_ptr(model));
+            const glm::vec3 colour = palette::rgb(palette::argb::selection);
+            glUniform3f(uColorLoc, colour.r, colour.g, colour.b);
+            glUniform1f(uAlphaLoc, 1.0f);
+            GLfloat widths[2] { 1.0f, 1.0f };
+            glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, widths);
+            glLineWidth(std::clamp(2.0f, widths[0], widths[1]));
+            glBindVertexArray(outlineVao);
+            glDrawArrays(GL_LINES, 0, outlineVertexCount);
+            glLineWidth(1.0f);
         }
         glBindVertexArray(0);
     }
 
+    // Glass after everything opaque, blended, without depth writes (no sorting among the panes).
+    if (roomShader != nullptr && haveRoom && roomVertexCount > roomOpaqueCount)
+    {
+        roomShader->use();
+        const glm::mat3 normalMatrix(1.0f);
+        glUniformMatrix4fv(roomMvpLoc, 1, GL_FALSE, glm::value_ptr(vp));
+        glUniformMatrix4fv(roomModelLoc, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniformMatrix3fv(roomNormalLoc, 1, GL_FALSE, glm::value_ptr(normalMatrix));
+        glUniform1f(roomAlphaLoc, 1.0f);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, textureLibrary.textureId());
+        cullRoom(true);
+        glDepthMask(GL_FALSE);
+        glBindVertexArray(roomVao);
+        glDrawArrays(GL_TRIANGLES, roomOpaqueCount, roomVertexCount - roomOpaqueCount);
+        glDepthMask(GL_TRUE);
+        cullRoom(false);
+        glBindVertexArray(0);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    }
+
     if (shader == nullptr)
-        return; // markers, rays and cloud need the overlay shader
+        return; // rays, cloud and direction lines need the overlay shader
     shader->use();
 
     const bool showRays = params.showRayPaths != nullptr &&
@@ -1313,104 +1799,24 @@ void Viewport3DComponent::drawScene(int width, int height)
             glBindVertexArray(0);
         }
     }
-    if (markerVao != 0 && markerVertexCount > 0)
+    // Direction of every source and receiver: a thin line in its colour.
+    if (lineVao != 0 && !lineColours.empty())
     {
+        glUniformMatrix4fv(uMvpLoc, 1, GL_FALSE, glm::value_ptr(vp));
+        glUniformMatrix4fv(uModelLoc, 1, GL_FALSE, glm::value_ptr(identity));
         glUniform1i(uRayModeLoc, 0);
-        glUniform1i(uUseLightingLoc, 1);
+        glUniform1i(uUseLightingLoc, 0);
         glUniform1f(uAlphaLoc, 1.0f);
-
-        const auto drawObject = [&](const glm::vec3& position,
-                                    float yaw,
-                                    float pitch,
-                                    const glm::vec3& markerColor,
-                                    const glm::vec3& directionColor,
-                                    float markerScale)
+        GLfloat widths[2] { 1.0f, 1.0f };
+        glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, widths);
+        glLineWidth(std::clamp(1.5f, widths[0], widths[1]));
+        glBindVertexArray(lineVao);
+        for (std::size_t i = 0; i < lineColours.size(); ++i)
         {
-            const glm::mat4 translation = glm::translate(glm::mat4(1.0f), position);
-            const glm::mat4 rotation =
-                glm::rotate(glm::mat4(1.0f), glm::radians(-yaw), glm::vec3(0.0f, 1.0f, 0.0f)) *
-                glm::rotate(glm::mat4(1.0f), glm::radians(pitch), glm::vec3(1.0f, 0.0f, 0.0f));
-            const glm::mat4 arrowModel = translation * rotation;
-            const glm::mat4 markerModel = arrowModel *
-                glm::scale(glm::mat4(1.0f), glm::vec3(markerScale));
-
-            glBindVertexArray(markerVao);
-            const glm::mat4 markerMvp = vp * markerModel;
-            glUniformMatrix4fv(uMvpLoc, 1, GL_FALSE, glm::value_ptr(markerMvp));
-            glUniformMatrix4fv(uModelLoc, 1, GL_FALSE, glm::value_ptr(markerModel));
-            glUniform3f(uColorLoc, markerColor.r, markerColor.g, markerColor.b);
-            glDrawArrays(GL_TRIANGLES, 0, markerVertexCount);
-
-            if (directionVao != 0 && directionVertexCount > 0)
-            {
-                glBindVertexArray(directionVao);
-                const glm::mat4 arrowMvp = vp * arrowModel;
-                glUniformMatrix4fv(uMvpLoc, 1, GL_FALSE, glm::value_ptr(arrowMvp));
-                glUniformMatrix4fv(uModelLoc, 1, GL_FALSE, glm::value_ptr(arrowModel));
-                glUniform3f(uColorLoc, directionColor.r, directionColor.g, directionColor.b);
-                glDrawArrays(GL_TRIANGLES, 0, directionVertexCount);
-            }
-        };
-
-        // Sources and receivers exactly as the engine gets them (P3-12): the layout of the
-        // processor; inactive source slots are not drawn.
-        if (const auto layout = currentEmitters())
-        {
-            // Marker and direction colours of the source groups: main input, sidechains 1..3.
-            static constexpr uint32_t kGroupMarker[kMaxSourceGroups][2] {
-                { palette::argb::source, palette::argb::sourceAlt },
-                { palette::argb::accentSky, palette::argb::accentSky },
-                { palette::argb::accentViolet, palette::argb::accentViolet },
-                { palette::argb::error, palette::argb::error } };
-            static constexpr uint32_t kGroupDirection[kMaxSourceGroups] {
-                palette::argb::sourceDirection, palette::argb::receiverDirectionAlt,
-                palette::argb::receiverDirectionAlt, palette::argb::sourceDirection };
-
-            const auto drawEmitter = [&](const Emitter& emitter, const glm::vec3& markerColor,
-                                         const glm::vec3& directionColor, float markerScale)
-            {
-                const glm::vec3 d = emitter.direction;
-                const float length = glm::length(d);
-                const float yaw = glm::degrees(std::atan2(d.x, -d.z));
-                const float pitch = length > 0.0f
-                                        ? glm::degrees(std::asin(std::clamp(d.y / length, -1.0f, 1.0f)))
-                                        : 0.0f;
-                drawObject(emitter.position, yaw, pitch, markerColor, directionColor, markerScale);
-            };
-
-            const auto slotActive = [&](size_t i)
-            { return layout->slots.empty() || (i < layout->slots.size() && layout->slots[i].active); };
-            const auto slotGroup = [&](size_t i) -> int
-            {
-                return layout->slots.empty() ? 0
-                                             : std::min<int>(layout->slots[i].group, kMaxSourceGroups - 1);
-            };
-
-            for (size_t i = 0; i < layout->sources.size(); ++i)
-            {
-                if (!slotActive(i))
-                    continue;
-                const int group = slotGroup(i);
-                int sameGroup = 0;
-                for (size_t j = 0; j < layout->sources.size(); ++j)
-                    sameGroup += slotActive(j) && slotGroup(j) == group ? 1 : 0;
-                const auto marker = palette::rgb(kGroupMarker[group][i % 2]);
-                const auto direction = palette::rgb(i % 2 == 0 || group > 0 ? kGroupDirection[group]
-                                                                            : palette::argb::source);
-                drawEmitter(layout->sources[i], marker, direction, sameGroup == 1 ? 1.0f : 0.55f);
-            }
-
-            for (size_t i = 0; i < layout->receivers.size(); ++i)
-            {
-                const bool first = i == 0;
-                drawEmitter(layout->receivers[i],
-                            palette::rgb(first ? palette::argb::receiver : palette::argb::receiverAlt),
-                            palette::rgb(first ? palette::argb::receiverDirection
-                                               : palette::argb::receiverDirectionAlt),
-                            layout->receivers.size() == 1 ? 1.0f : 0.55f);
-            }
+            glUniform3f(uColorLoc, lineColours[i].r, lineColours[i].g, lineColours[i].b);
+            glDrawArrays(GL_LINES, static_cast<GLint>(2 * i), 2);
         }
-
+        glLineWidth(1.0f);
         glBindVertexArray(0);
     }
 }

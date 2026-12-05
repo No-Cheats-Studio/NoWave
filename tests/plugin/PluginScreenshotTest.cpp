@@ -10,6 +10,8 @@
 // within 5 s the test skips with the reason (abort criterion K1 -> K2 of the plan).
 // Rough pixel checks only (no golden images, plan section 5): not a uniform image, the centre is
 // not background.
+// Since P4-07 the presets and the studio shots carry their furniture, drawn as models with the
+// source and receiver models, and the set has a model sheet in a room (models-in-room).
 
 #include "MessagePump.h"
 #include "PluginEditor.h"
@@ -18,7 +20,10 @@
 #include "ui/Palette.h"
 #include "viewport/Camera.h"
 
+#include <nowave/generator/FurnitureCatalog.h>
 #include <nowave/generator/RoomPresets.h>
+#include <nowave/generator/SceneBuilder.h>
+#include <nowave/generator/SceneEdit.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -248,15 +253,15 @@ std::vector<Shot> imageSet(const juce::File& fixtureFolder)
     using namespace nowave;
     std::vector<Shot> shots;
 
-    // Presets: overview and listener view each (12).
+    // Presets: overview and listener view each (12). Loaded as the editor does (P4-05b), so the
+    // furniture is known and drawn as models (P4-07).
     for (const auto& info : RoomPresets::getAll())
         for (const View view : { View::Overview, View::Listener })
         {
             const auto id = info.id;
             shots.push_back({ juce::String("preset-") + info.key + "-" + viewName(view),
                               juce::String("Preset ") + info.displayName + ", " + viewName(view),
-                              [id](NoWaveAudioProcessor& processor)
-                              { processor.setRoomMesh(RoomPresets::createMesh(id), "preset", RoomPresets::toKey(id)); },
+                              [id](NoWaveAudioProcessor& processor) { REQUIRE(processor.loadRoomPreset(id).wasOk()); },
                               view });
         }
 
@@ -266,6 +271,7 @@ std::vector<Shot> imageSet(const juce::File& fixtureFolder)
         return [output, input, sidechains](NoWaveAudioProcessor& processor)
         {
             plugintest::setUpStudio(processor);
+            REQUIRE(processor.loadRoomPreset(RoomPresetId::Studio).wasOk()); // with its furniture
             setParameter(processor, ParamIDs::outputType, static_cast<float>(output));
             setParameter(processor, ParamIDs::inputType, static_cast<float>(input));
             if (sidechains)
@@ -287,9 +293,41 @@ std::vector<Shot> imageSet(const juce::File& fixtureFolder)
                       [](NoWaveAudioProcessor& processor)
                       {
                           plugintest::setUpStudio(processor);
+                          REQUIRE(processor.loadRoomPreset(RoomPresetId::Studio).wasOk());
                           setParameter(processor, ParamIDs::showRayPaths, 1.0f);
                       },
                       View::Overview, true });
+
+    // Model sheet in a room (P4-06b-9, P4-07): every catalogue item once, as added pieces in a grid
+    // on the floor of the concert hall without its own furnishing.
+    shots.push_back({ "models-in-room", "Model sheet: every furniture model in the room (added pieces)",
+                      [](NoWaveAudioProcessor& processor)
+                      {
+                          auto preset = RoomPresets::sceneDocument(RoomPresetId::ConcertHall);
+                          REQUIRE(preset.ok());
+                          SceneDocument document = *preset.value;
+                          document.name = "Model sheet";
+                          document.furnishing.style = "none";
+                          const auto shell = buildScene(document);
+                          REQUIRE(shell.ok());
+                          const BoundingBox bounds = shell.value->mesh->bounds;
+                          const auto items = furnitureItemKeys();
+                          constexpr int kColumns = 6;
+                          const int rows = (static_cast<int>(items.size()) + kColumns - 1) / kColumns;
+                          const float cellX = (bounds.size().x - 2.0f) / kColumns;
+                          const float cellZ = (bounds.size().z - 2.0f) / static_cast<float>(rows);
+                          for (std::size_t i = 0; i < items.size(); ++i)
+                          {
+                              const auto column = static_cast<float>(static_cast<int>(i) % kColumns);
+                              const auto row = static_cast<float>(static_cast<int>(i) / kColumns);
+                              FurnitureTransform transform;
+                              transform.position = glm::vec3(bounds.min.x + 1.0f + (column + 0.5f) * cellX, std::max(bounds.min.y, 0.0f),
+                                                             bounds.min.z + 1.0f + (row + 0.5f) * cellZ);
+                              REQUIRE(addFurniture(document, items[i], transform).ok());
+                          }
+                          REQUIRE(processor.setRoomScene(document).wasOk());
+                      },
+                      View::Overview });
 
     // An imported OBJ room (1): fallback colours of materials without a library match.
     shots.push_back({ "file-obj", "Imported OBJ room (fallback colours)",
@@ -453,6 +491,6 @@ TEST_CASE("Screenshots of the viewport with the fixed cameras", "[.screenshot]")
 
     const auto indexFile = outDir.getChildFile("index.md");
     REQUIRE(indexFile.replaceWithText(index, false, false, "\n"));
-    CHECK(number >= 18);
+    CHECK(number >= 19);
 #endif
 }

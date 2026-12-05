@@ -576,16 +576,21 @@ struct EmitterSpec
     std::string_view key;
     glm::vec3 sizeM;    // hull: width x, reference height y (point at 1.5 m), depth z
     glm::vec3 anchorM;  // acoustic point in metres in the frame of the hull
+    glm::vec2 bandM;    // y range in metres that changes length for another point height (P4-07)
     void (*build)(HullBuilder&);
 };
 
+// Stretch bands (P4-06b-E3, P4-07): only parts that a real stand would extend. Person: the legs
+// below the hands; speaker box: the pole between base and cabinet; PA top, microphone, dummy head
+// and microphone pair: the pole between the tripod (with collar or clutch) and the holder. Shoes,
+// tripods, heads, boxes and capsules lie outside the band and keep their size.
 constexpr std::array<EmitterSpec, kEmitterModelCount> kEmitterSpecs { {
-    { "emitter:person", { 0.50f, 1.62f, 0.30f }, { 0.0f, 1.482f, -0.09f }, person },
-    { "emitter:speaker-box", { 0.40f, 1.72f, 0.35f }, { 0.0f, 1.50f, -0.175f }, speakerBox },
-    { "emitter:pa-top-on-stand", { 0.45f, 1.875f, 0.40f }, { 0.0f, 1.50f, -0.20f }, paTopOnStand },
-    { "emitter:mic-on-stand", { 0.40f, 1.53f, 0.40f }, { 0.0f, 1.50f, -0.17f }, micOnStand },
-    { "emitter:dummy-head", { 0.36f, 1.615f, 0.36f }, { 0.0f, 1.50f, 0.0f }, dummyHead },
-    { "emitter:mic-pair", { 0.30f, 1.525f, 0.30f }, { 0.0f, 1.50f, -0.0613f }, micPair },
+    { "emitter:person", { 0.50f, 1.62f, 0.30f }, { 0.0f, 1.482f, -0.09f }, { 0.07f, 0.72f }, person },
+    { "emitter:speaker-box", { 0.40f, 1.72f, 0.35f }, { 0.0f, 1.50f, -0.175f }, { 0.025f, 1.28f }, speakerBox },
+    { "emitter:pa-top-on-stand", { 0.45f, 1.875f, 0.40f }, { 0.0f, 1.50f, -0.20f }, { 0.84f, 1.325f }, paTopOnStand },
+    { "emitter:mic-on-stand", { 0.40f, 1.53f, 0.40f }, { 0.0f, 1.50f, -0.17f }, { 0.58f, 1.44f }, micOnStand },
+    { "emitter:dummy-head", { 0.36f, 1.615f, 0.36f }, { 0.0f, 1.50f, 0.0f }, { 0.52f, 1.30f }, dummyHead },
+    { "emitter:mic-pair", { 0.30f, 1.525f, 0.30f }, { 0.0f, 1.50f, -0.0613f }, { 0.52f, 1.45f }, micPair },
 } };
 
 const EmitterSpec& specOf(EmitterModel model) noexcept
@@ -630,6 +635,7 @@ struct Catalogue
             emitters[i].anchor = builder.toHull(spec.anchorM);
             emitters[i].footprintM = { spec.sizeM.x, spec.sizeM.z };
             emitters[i].referenceSizeM = spec.sizeM;
+            emitters[i].stretchBand = spec.bandM / spec.sizeM.y;
         }
     }
 };

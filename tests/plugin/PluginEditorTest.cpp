@@ -4,12 +4,14 @@
 
 #include "PluginEditor.h"
 #include "PluginProcessor.h"
+#include "MessagePump.h"
 #include "PluginTestSupport.h"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <chrono>
 #include <memory>
 #include <string>
 
@@ -216,5 +218,61 @@ TEST_CASE("Rooms and scenes load from a folder with umlauts in its name", "[plug
         REQUIRE(json.replaceWithText(kSceneJson));
         editor.openSceneFile(json);
         CHECK(editor.getSceneStatus().startsWith("Scene loaded"));
+    }
+}
+
+TEST_CASE("Editor hint line: the MTL warning of an OBJ room, without its path, all hints in the tooltip (F13a)",
+          "[plugin][editor]")
+{
+    using namespace std::chrono_literals;
+    const auto folder = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("nowave_p407_hint");
+    REQUIRE(folder.createDirectory().wasOk());
+    struct Cleanup { juce::File f; ~Cleanup() { f.deleteRecursively(); } } cleanup { folder };
+    const auto obj = folder.getChildFile("room.obj");
+    REQUIRE(obj.replaceWithText(juce::String("mtllib ../outside.mtl\n") + kBoxObj));
+    const auto loaded = NoWaveAudioProcessorEditor::loadRoomFile(obj);
+    REQUIRE(loaded.success);
+    REQUIRE(loaded.warnings.size() == 1);
+    const juce::String warning = juce::String::fromUTF8(loaded.warnings[0].c_str());
+
+    const auto checkHint = [&](NoWaveAudioProcessorEditor& editor)
+    {
+        INFO("hint line: " << editor.getRoomHint());
+        CHECK(editor.isRoomHintVisible());
+        CHECK(editor.getRoomHint() == warning);
+        CHECK(editor.getRoomHint().startsWith("The material library of the OBJ file is not used"));
+        CHECK_FALSE(editor.getRoomHint().containsIgnoreCase(folder.getFullPathName()));
+        CHECK_FALSE(editor.getRoomHint().contains("outside.mtl"));
+        CHECK(editor.getRoomHintTooltip() == warning);
+    };
+
+    NoWaveAudioProcessor processor;
+    processor.setDevice(nowave::DeviceId::cpu());
+
+    SECTION("a room file the processor has when the editor opens")
+    {
+        processor.setRoomMesh(loaded.mesh, "file", obj.getFullPathName(), loaded.warnings);
+        NoWaveAudioProcessorEditor editor(processor);
+        checkHint(editor);
+    }
+#if NOWAVE_PLUGIN_TEST_CAN_PUMP
+    SECTION("a room file the processor gets while the editor is open (the viewport's poller)")
+    {
+        nowave::plugintest::setUpStudio(processor);
+        NoWaveAudioProcessorEditor editor(processor);
+        CHECK_FALSE(editor.isRoomHintVisible()); // a preset without hints
+        CHECK(editor.getRoomHint().isEmpty());
+        processor.setRoomMesh(loaded.mesh, "file", obj.getFullPathName(), loaded.warnings);
+        CHECK(nowave::plugintest::pumpMessagesUntil([&editor] { return editor.isRoomHintVisible(); }, 500ms));
+        checkHint(editor);
+    }
+#endif
+    SECTION("several hints: the first one and their number, the tooltip lists all")
+    {
+        std::vector<std::string> warnings { loaded.warnings[0], "A second note." };
+        processor.setRoomMesh(loaded.mesh, "file", obj.getFullPathName(), warnings);
+        NoWaveAudioProcessorEditor editor(processor);
+        CHECK(editor.getRoomHint() == warning + "  (+1 more)");
+        CHECK(editor.getRoomHintTooltip() == warning + "\nA second note.");
     }
 }

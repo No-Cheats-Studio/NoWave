@@ -42,6 +42,13 @@ constexpr uint32_t error = 0xfff87171;
 constexpr uint32_t roomWireframe = 0xff7c9ad6;
 constexpr uint32_t rayPath = receiver;
 
+// 3D models (P4-07): the parts of tint (1, 1, 1, 1) of a source model and its direction line take
+// the colour of its source group (main input, sidechains 1..3; the marker colours since P3-12),
+// receiver models and their lines take `receiver`. kMaxSourceGroups (EmitterLayout.h) is 4.
+constexpr uint32_t sourceGroups[4] { source, accentSky, accentViolet, error };
+constexpr uint32_t selection = 0xfffacc15; // the selected piece of furniture in edit mode
+constexpr uint32_t warning = 0xfffbbf24;   // the hint line of the editor (F13a)
+
 // Sound level colour scale, quietest to loudest (shared by the 3D cloud and its legend).
 constexpr uint32_t levelRamp[5] { 0xff3b2a8f, 0xff1e88e5, 0xff22c55e, 0xfffacc15, 0xffef4444 };
 } // namespace argb
@@ -76,6 +83,8 @@ inline const juce::Colour accentSky { argb::accentSky };
 inline const juce::Colour receiverDirectionAlt { argb::receiverDirectionAlt };
 inline const juce::Colour accentViolet { argb::accentViolet };
 inline const juce::Colour error { argb::error };
+inline const juce::Colour selection { argb::selection };
+inline const juce::Colour warning { argb::warning };
 
 // Linear 0..1 RGB for OpenGL uniforms.
 constexpr glm::vec3 rgb(uint32_t colour) noexcept
