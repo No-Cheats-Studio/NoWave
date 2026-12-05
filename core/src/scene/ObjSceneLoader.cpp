@@ -123,10 +123,12 @@ bool cutMaterialLibraryNames(std::string& text, std::size_t from, std::size_t en
  * so a NUL ends it; leading blanks are skipped) and
  * - counts the triangles the polygons ('f') can give and the ear-clipping work, stopping as soon as
  *   either is over its limit;
- * - turns lines ('l'), points ('p'), tags ('t') and group names ('g') into comments: NoWave uses none
- *   of them, and tinyobjloader would store them at many times their size (a tag line of 19 bytes
- *   allocates ~320 KB). Without 'g' all faces land in one shape; the triangles, their order and
- *   their materials stay the same ('g' does not reset the material);
+ * - turns lines ('l'), points ('p'), tags ('t'), group names ('g') and skin weights ('vw', a
+ *   tinyobjloader extension) into comments: NoWave uses none of them, and tinyobjloader would store
+ *   them at many times their size (a tag line of 19 bytes allocates ~320 KB; each 9-byte line
+ *   "vw 0 0 0" a weight record with its own heap block, R5-N2: a 63 MiB file peaked at 514 MiB).
+ *   Without 'g' all faces land in one shape; the triangles, their order and their materials stay
+ *   the same ('g' does not reset the material);
  * - cuts mtllib lines after kMaxMaterialLibraries names.
  */
 ObjTextScan scanObjText(std::string& text, std::uintmax_t maxTriangles)
@@ -170,6 +172,10 @@ ObjTextScan scanObjText(std::string& text, std::uintmax_t maxTriangles)
             {
                 text[token] = '#';
             }
+        }
+        else if (token + 2 < end && text[token] == 'v' && text[token + 1] == 'w' && isBlank(text[token + 2]))
+        {
+            text[token] = '#'; // 'vw' as tinyobjloader reads it: a blank after the keyword
         }
         else if (end - token >= 7 && text.compare(token, 6, "mtllib") == 0 && isBlank(text[token + 6]))
         {

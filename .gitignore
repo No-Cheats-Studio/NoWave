@@ -28,6 +28,10 @@ CLAUDE.md
 *.so
 *.dylib
 
+# Python bytecode (tools/textures scripts imported via importlib)
+__pycache__/
+*.pyc
+
 # CUDA
 *.ptx
 *.cubin

@@ -5,7 +5,7 @@
 // limits reach every limit with small files, and each limit is checked at the value (loads) and one
 // below it (refused). Messages are English and never contain the path.
 //
-// The fixed guards against tinyobjloader's blow-ups (lines, points, tags and group names skipped,
+// The fixed guards against tinyobjloader's blow-ups (lines, points, tags, group names and skin weights skipped,
 // polygon corners, material libraries and materials capped) are checked by their effect: the
 // refusal, the warning, or the peak memory of the process (each test case runs as its own process
 // under ctest, so the peak starts near zero).
@@ -510,13 +510,31 @@ TEST_CASE("Room limits: a group statement with millions of names is not stored",
     checkLoadsWithin(obj, 128 * kMiB);
 }
 
-TEST_CASE("Room limits: groups, lines, points and tags leave the triangles and their materials as they were",
+TEST_CASE("Room limits: skin weight lines ('vw') of an OBJ are not stored (R5-N2: 8 times the file size)",
+          "[scene][limits]")
+{
+    Scratch scratch;
+    SECTION("4,000,000 lines 'vw 0 0 0' (36 MB) stay below 128 MiB of peak memory")
+    {
+        // tinyobjloader keeps one weight record with its own heap block per line (~70 bytes for 9).
+        const auto obj = writeRepeated(scratch.path("rooms/weights.obj"), test::kBoxObj, "vw 0 0 0\n", 4'000'000, "");
+        checkLoadsWithin(obj, 128 * kMiB);
+    }
+    SECTION("a skin weight line is not read at all: one with a negative joint (refused by tinyobjloader) loads")
+    {
+        const auto result = SceneFileLoader::loadFromFile(
+            scratch.write("rooms/weight.obj", std::string(test::kBoxObj) + "vw 0 -1 0.5\n \tvw 1 0 1\n"));
+        checkLoaded(result, 12);
+    }
+}
+
+TEST_CASE("Room limits: groups, lines, points, tags and skin weights leave the triangles and their materials as they were",
           "[scene][limits]")
 {
     Scratch scratch;
     scratch.write("rooms/two.mtl", "newmtl A\nKd 1 0 0\nnewmtl B\nKd 0 1 0\n");
     // Material B continues across the group line ('g' does not reset the material).
-    const std::string text = "mtllib two.mtl\nv 0 0 0\nv 1 0 0\nv 1 0 1\nv 0 0 1\n"
+    const std::string text = "mtllib two.mtl\nv 0 0 0\nv 1 0 0\nv 1 0 1\nv 0 0 1\nvw 0 0 1\n"
                              "g first\nusemtl A\nf 1 2 3\nl 1 2\np 3\nt crease 2/1/0 1 2 0.5\n"
                              "usemtl B\nf 1 3 4\ng second wall\nf 1 2 4\no object\nf 2 3 4\n";
     const auto result = SceneFileLoader::loadFromFile(scratch.write("rooms/grouped.obj", text));
@@ -612,6 +630,20 @@ TEST_CASE("Limits bench: an OBJ of 64 MiB with 1,000,000 triangles", "[.limits-b
     const auto peak = peakMemoryBytes();
     if (peak)
         CHECK(*peak <= 1536 * kMiB);
+}
+
+TEST_CASE("Limits bench: an OBJ of 63 MiB of skin weight lines (R5-N2)", "[.limits-bench]")
+{
+    // The review's probe: the box and then 'vw 0 0 0' lines up to 63 MiB (R5: 514 MiB peak, 8x).
+    Scratch scratch;
+    const std::string line = "vw 0 0 0\n";
+    const auto lines = static_cast<std::size_t>((63 * kMiB - std::string_view(test::kBoxObj).size()) / line.size());
+    const auto path = writeRepeated(scratch.path("bench/weights.obj"), test::kBoxObj, line, lines, "");
+    std::printf("LIMITS-BENCH obj file %ju bytes\n", static_cast<std::uintmax_t>(fs::file_size(path)));
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = SceneFileLoader::loadFromFile(path);
+    report("obj-63MiB-vw", result, std::chrono::steady_clock::now() - start);
+    checkLoaded(result, 12);
 }
 
 TEST_CASE("Limits bench: an FBX with 1,000,000 triangles", "[.limits-bench]")

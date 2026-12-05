@@ -755,12 +755,27 @@ TEST_CASE("Viewport edit mode: click and drag move a piece (clamped into the roo
     CHECK(viewport.getShownRoomGeneration() == moved.generation); // the view took the moved room at once
     CHECK(viewport.getSelectedFurniture() == piece.id);
 
-    // R turns the selection by 15 degrees.
+    // R turns the selection by 15 degrees. The piece stands at the +x wall, so the turned footprint
+    // (it reaches further along x unless it is round) is pushed back into the room box (R5-N5).
     REQUIRE(viewport.keyPressed(juce::KeyPress('r')));
     const nowave::FurnitureInstance* turned = pieceById(processor.getRoomView(), piece.id);
     REQUIRE(turned != nullptr);
     const float expectedYaw = std::fmod(afterMove->transform.yawDegrees + 15.0f, 360.0f);
     CHECK(std::abs(turned->transform.yawDegrees - expectedYaw) < 0.01f);
+    {
+        const float turnedYaw = glm::radians(turned->transform.yawDegrees);
+        const float c = std::abs(std::cos(turnedYaw)), s = std::abs(std::sin(turnedYaw));
+        const float turnedReachX = c * piece.footprintHalfSize.x + s * piece.footprintHalfSize.y;
+        const float turnedReachZ = s * piece.footprintHalfSize.x + c * piece.footprintHalfSize.y;
+        INFO("turned to " << turned->transform.yawDegrees << " degrees at x " << turned->transform.position.x
+                          << ", reach " << turnedReachX << " (before " << reachX << "), room max x " << room.max.x);
+        REQUIRE(turnedReachX > reachX + 0.01f); // the case of the review: turning alone would cross the wall
+        CHECK(turned->transform.position.x + turnedReachX <= room.max.x + 0.001f);
+        CHECK(std::abs(turned->transform.position.x - (room.max.x - turnedReachX)) < 0.01f); // still at the wall
+        CHECK(turned->transform.position.z - turnedReachZ >= room.min.z - 0.001f);
+        CHECK(turned->transform.position.z + turnedReachZ <= room.max.z + 0.001f);
+        CHECK(std::abs(turned->transform.position.y - piece.transform.position.y) < 0.001f);
+    }
 
     // Del removes it.
     REQUIRE(viewport.keyPressed(juce::KeyPress(juce::KeyPress::deleteKey)));

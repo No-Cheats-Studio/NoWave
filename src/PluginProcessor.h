@@ -19,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nowave
@@ -234,12 +235,13 @@ private:
     static juce::Result buildRoom(const nowave::SceneDocument& scene, PreparedRoom& room);
     /**
      * Another room (setRoomMesh, setRoomScene, loadRoomPreset, the first edit of a preset): saves
-     * the room settings of the old room, then either restores those of the new key or, with
-     * `keepRoomSettings`, stores the current values under the new key; applies the room, sets the
-     * room type and identifier and tells the host.
+     * the room settings of the old room, sets the room type and identifier and a scene room's
+     * `sceneJson` (nullptr keeps the stored JSON) in one step under stateTreeMutex, then either
+     * restores the settings of the new key or, with `keepRoomSettings`, stores the current values
+     * under it; applies the room and tells the host.
      */
     void switchRoom(PreparedRoom room, const juce::String& sourceType, const juce::String& identifier,
-                    bool keepRoomSettings);
+                    bool keepRoomSettings, std::shared_ptr<const std::string> sceneJson = nullptr);
 
     nowave::juce_adapter::BusChannels hostBusChannels() const;
     void storeSidechainChannels(const nowave::juce_adapter::BusChannels& buses) noexcept;
@@ -251,7 +253,12 @@ private:
     void prepareOfflineBlock();
 
     void restoreRoomFromState();
-    void saveCurrentRoomAudioSettings();
+    /** Room type and identifier of apvts.state, read under stateTreeMutex. */
+    std::pair<juce::String, juce::String> roomKeyOfState() const;
+    /** Stores the room parameters' current values under the room key `tree` names (apvts.state
+        under stateTreeMutex, or getStateInformation's copy). */
+    void storeRoomAudioSettings(juce::ValueTree& tree) const;
+    /** Message thread: the values stored for the key, read under stateTreeMutex, set after it. */
     void restoreRoomAudioSettings(const juce::String& sourceType,
                                   const juce::String& identifier);
 
@@ -262,6 +269,15 @@ private:
     void applyRoom(PreparedRoom room, const juce::String& problem);
 
     juce::AudioProcessorValueTreeState apvts;
+    // apvts.state (a ValueTree, not thread-safe) beyond the APVTS's own parameter values: room
+    // type and identifier, GPU device and room settings are written on the message thread and
+    // copied by getStateInformation on any host thread, which writes nothing (review R5-N6). Held
+    // only around reads and writes of the tree, never around a call to the host or the engine
+    // (except APVTS::replaceState, which notifies parameters under its own lock as well), never in
+    // the audio thread; taken before the APVTS's lock (copyState, replaceState). Recursive: a host
+    // may answer a parameter notification from replaceState with getStateInformation on the same
+    // thread.
+    mutable std::recursive_mutex stateTreeMutex;
     nowave::ParameterPointers params;
 
     // Owns the engine; destroyed after the parameter bridge and the reverb engine that use it.

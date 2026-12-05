@@ -498,6 +498,58 @@ TEST_CASE("Furniture: a room file, a plain mesh or no room cannot be edited and 
     }
 }
 
+TEST_CASE("Furniture: a preset or scene of a state that could not be built has no scene to change (R5-N4)",
+          "[plugin][furniture]")
+{
+    const std::vector<RoomEdit> edits { moveTo("chair-1", {}), removal("chair-1"), furnishing(false), resetAll() };
+    const auto checkNoScene = [&](NoWaveAudioProcessor& processor, RoomType type) {
+        const auto before = processor.getRoomView();
+        CHECK(before.mesh == nullptr);
+        CHECK_FALSE(before.editable);
+        for (const auto& edit : edits)
+        {
+            const auto result = processor.editRoom(edit);
+            INFO(result.getErrorMessage());
+            CHECK(result.failed());
+            CHECK(result.getErrorMessage() == "The room has no scene to change.");
+            CHECK_FALSE(result.getErrorMessage().contains("room file"));
+        }
+        CHECK(processor.getRoomView().generation == before.generation);
+        CHECK(savedRoom(processor).type == type); // the room of the state stays in the state
+    };
+
+    SECTION("an unknown preset")
+    {
+        NoWaveAudioProcessor source;
+        source.setRoomMesh(nullptr, "preset", "no_such_preset");
+        NoWaveAudioProcessor restored;
+        load(restored, stateOf(source));
+        CHECK(restored.getRoomProblem() == "The room preset of the state is unknown");
+        checkNoScene(restored, RoomType::Preset);
+    }
+    SECTION("a scene that does not build (a wall material that does not exist)")
+    {
+        auto document = RoomPresets::sceneDocument(RoomPresetId::Studio);
+        REQUIRE(document.ok());
+        NoWaveAudioProcessor source;
+        source.setDevice(nowave::DeviceId::cpu());
+        REQUIRE(source.setRoomScene(*document.value).wasOk());
+        const auto block = stateOf(source);
+        auto read = nowave::state::readState(block.getData(), block.getSize());
+        REQUIRE(read.ok);
+        REQUIRE(read.content.room.type == RoomType::Scene);
+        auto broken = *document.value;
+        REQUIRE_FALSE(broken.room.walls.empty());
+        broken.room.walls.front().materialId = "no_such_material";
+        read.content.room.sceneJson = nowave::writeSceneJson(broken);
+
+        NoWaveAudioProcessor restored;
+        load(restored, nowave::state::writeState(read.content));
+        CHECK(restored.getRoomProblem() == "The room scene of the state cannot be built");
+        checkNoScene(restored, RoomType::Scene);
+    }
+}
+
 TEST_CASE("Furniture: the first change of a preset keeps every parameter and sends none to the host",
           "[plugin][furniture]")
 {

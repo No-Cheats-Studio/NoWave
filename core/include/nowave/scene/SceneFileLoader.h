@@ -29,10 +29,10 @@ struct SceneLoadResult
  * and the one-argument loadFromFile uses them. A file over a limit is refused with an English
  * message without the path, e.g. "The room file is larger than 64 MiB.".
  *
- * Fixed guards on top of these (not configurable, P4-02): an OBJ's lines, points, tags and group
- * names are skipped without being stored (NoWave uses none of them); a polygon with fewer than 3
- * corners counts as one triangle; the polygons with 5 or more corners of an OBJ may sum to at most
- * 1024^3 in corners cubed (the OBJ parser splits them into triangles in up to cubic time, so one
+ * Fixed guards on top of these (not configurable, P4-02): an OBJ's lines, points, tags, group
+ * names and skin weights ('vw', R5-N2) are skipped without being stored (NoWave uses none of
+ * them); a polygon with fewer than 3 corners counts as one triangle; the polygons with 5 or more
+ * corners of an OBJ may sum to at most 1024^3 in corners cubed (the OBJ parser splits them into triangles in up to cubic time, so one
  * polygon may have up to 1024 corners); an OBJ tries at most 256 different material library names;
  * the material libraries of an OBJ may hold at most 16,384 materials together. A material library
  * over a limit only loses its materials: warning, default material, the room still loads.

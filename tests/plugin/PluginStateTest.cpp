@@ -19,15 +19,20 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace
@@ -867,8 +872,214 @@ TEST_CASE("Unknown room types, over-long identifiers and odd rooms load without 
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// getStateInformation on a host thread (review R5-N6): it copies apvts.state and writes nothing
+// into it; the message thread changes the tree under the same lock.
+// ---------------------------------------------------------------------------------------------
+
+namespace
+{
+/** "type|identifier" of each room settings entry of a tree, with how often it occurs. */
+std::map<juce::String, int> roomSettingsKeys(const juce::ValueTree& tree)
+{
+    std::map<juce::String, int> keys;
+    for (const auto& room : tree.getChildWithName("RoomAudioSettings"))
+        ++keys[room.getProperty("roomKey").toString()];
+    return keys;
+}
+
+std::optional<float> storedGain(const juce::ValueTree& tree, const juce::String& roomKey)
+{
+    for (const auto& room : tree.getChildWithName("RoomAudioSettings"))
+        if (room.getProperty("roomKey").toString() == roomKey && room.hasProperty(nowave::ParamIDs::gain))
+            return static_cast<float>(room.getProperty(nowave::ParamIDs::gain));
+    return std::nullopt;
+}
+} // namespace
+
+TEST_CASE("getStateInformation only copies the processor's tree; the blob carries the current room's settings (R5-N6)",
+          "[plugin][state]")
+{
+    using namespace nowave;
+    NoWaveAudioProcessor processor;
+    processor.setRoomMesh(RoomPresets::createMesh(RoomPresetId::Studio), "preset", "studio");
+    setParameter(processor, ParamIDs::gain, -7.5f);
+    // Another room stores the studio's settings in the tree; the living room's are not stored yet.
+    processor.setRoomMesh(RoomPresets::createMesh(RoomPresetId::LivingRoom), "preset", "living_room");
+    setParameter(processor, ParamIDs::gain, -3.0f);
+
+    // The processor's own part of the shared tree: its properties and the stored room settings.
+    const auto ownPart = [&processor] {
+        const auto& state = processor.getAPVTS().state;
+        juce::String text;
+        for (int i = 0; i < state.getNumProperties(); ++i)
+            text << state.getPropertyName(i).toString() << "=" << state.getProperty(state.getPropertyName(i)).toString()
+                 << "\n";
+        return text + state.getChildWithName("RoomAudioSettings").toXmlString();
+    };
+    const auto before = ownPart();
+    REQUIRE(before.contains("preset|studio"));
+    REQUIRE_FALSE(before.contains("preset|living_room"));
+
+    const auto blob = stateOf(processor);
+    CHECK(ownPart() == before); // a host thread wrote nothing into the tree
+
+    const auto result = read(blob);
+    REQUIRE(result.ok);
+    CHECK(result.content.room.identifier == "living_room");
+    const auto studio = storedGain(result.content.parameters, "preset|studio");
+    const auto living = storedGain(result.content.parameters, "preset|living_room");
+    REQUIRE(studio.has_value());
+    REQUIRE(living.has_value());
+    CHECK(*studio == Approx(-7.5f));
+    CHECK(*living == Approx(-3.0f));
+
+    // Loaded elsewhere: the living room with -3 dB, the studio with its -7.5 dB.
+    NoWaveAudioProcessor restored;
+    load(restored, blob);
+    CHECK(valueOf(restored, ParamIDs::gain) == Approx(-3.0f));
+    restored.setRoomMesh(RoomPresets::createMesh(RoomPresetId::Studio), "preset", "studio");
+    CHECK(valueOf(restored, ParamIDs::gain) == Approx(-7.5f));
+}
+
+TEST_CASE("getStateInformation on a host thread while the message thread switches and edits rooms (R5-N6 stress)",
+          "[plugin][state]")
+{
+    // No thread sanitizer with MSVC: many iterations and the invariants of every blob instead.
+    // Each blob is readable, names a room the message thread set as one pair (type and identifier
+    // from the same switch), holds settings for that room, and no room key twice.
+    using namespace nowave;
+    using namespace std::chrono_literals;
+    NoWaveAudioProcessor processor;
+    processor.setDevice(DeviceId::cpu());
+    REQUIRE(processor.loadRoomPreset(RoomPresetId::Studio).wasOk());
+    const auto view = processor.getRoomView();
+    REQUIRE(view.furniture != nullptr);
+    REQUIRE_FALSE(view.furniture->empty());
+    RoomEdit move;
+    move.kind = RoomEdit::Kind::Move;
+    move.id = view.furniture->front().id;
+    move.transform = view.furniture->front().transform;
+    const auto home = move.transform.position;
+    move.transform.position.x = home.x + 0.01f;
+    REQUIRE(processor.editRoom(move).wasOk()); // the studio becomes a scene: its key is learned here
+    const auto sceneKey = roomId(processor);
+    REQUIRE(roomType(processor) == "scene");
+
+    std::atomic<bool> stop { false };
+    std::atomic<int> saves { 0 };
+    std::mutex problemMutex;
+    std::vector<std::string> problems;
+    const auto report = [&](const juce::String& what) {
+        const std::lock_guard<std::mutex> lock(problemMutex);
+        if (problems.size() < 8)
+            problems.push_back(what.toStdString());
+    };
+
+    std::thread host([&] {
+        while (!stop.load(std::memory_order_acquire))
+        {
+            juce::MemoryBlock block;
+            processor.getStateInformation(block);
+            const auto result = readState(block.getData(), block.getSize());
+            saves.fetch_add(1, std::memory_order_relaxed);
+            if (!result.ok)
+            {
+                report("a blob is not readable");
+                continue;
+            }
+            const auto& room = result.content.room;
+            const juce::String key = juce::String(state::roomTypeKey(room.type)) + "|" + room.identifier;
+            const bool onePair = (room.type == RoomRef::Type::File && room.identifier.startsWith("room-"))
+                                 || (room.type == RoomRef::Type::Preset && room.identifier == "studio")
+                                 || (room.type == RoomRef::Type::Scene && room.identifier == sceneKey
+                                     && !room.sceneJson.empty());
+            if (!onePair)
+                report("torn room " + key);
+            const auto keys = roomSettingsKeys(result.content.parameters);
+            for (const auto& [stored, count] : keys)
+                if (count != 1)
+                    report("room settings " + stored + " " + juce::String(count) + " times");
+            if (keys.count(key) == 0)
+                report("no room settings for " + key);
+        }
+    });
+
+    // 100 file rooms in turn, each with a gain of its own, and every 100 switches the preset with
+    // two edits. The message thread notes the gain each file room had when it was left: that is
+    // what the tree must hold for it. A save that wrote into the tree in the middle of a switch (the
+    // next room's values restored, the old room still named) would store foreign values under it.
+    constexpr int kFileRooms = 100;
+    const auto mesh = RoomPresets::createMesh(RoomPresetId::LivingRoom);
+    std::map<juce::String, float> gainWhenLeft;
+    juce::String currentFileRoom;
+    const auto leaveRoom = [&] {
+        if (currentFileRoom.isNotEmpty())
+            gainWhenLeft[currentFileRoom] = valueOf(processor, ParamIDs::gain);
+        currentFileRoom = {};
+    };
+    const auto start = std::chrono::steady_clock::now();
+    int switches = 0;
+    // Up to 3000 switches or 8 s, and at least 200 saves (30 s at most).
+    const auto elapsed = [&] { return std::chrono::steady_clock::now() - start; };
+    while (((switches < 3000 && elapsed() < 8s) || saves.load() < 200) && elapsed() < 30s)
+    {
+        setParameter(processor, ParamIDs::gain, -static_cast<float>(switches % 37));
+        leaveRoom();
+        const auto id = "room-" + juce::String(switches % kFileRooms);
+        processor.setRoomMesh(mesh, "file", id);
+        currentFileRoom = "file|" + id;
+        if (switches % 100 == 0)
+        {
+            // The preset, its first edit (it becomes a scene, the settings move along), an edit of the scene.
+            leaveRoom();
+            if (processor.loadRoomPreset(RoomPresetId::Studio).failed())
+                report("the preset did not load");
+            move.transform.position.x = home.x - 0.01f;
+            if (processor.editRoom(move).failed())
+                report("the first edit failed");
+            move.transform.position.x = home.x + 0.01f;
+            if (processor.editRoom(move).failed())
+                report("the scene edit failed");
+        }
+        ++switches;
+    }
+    stop.store(true, std::memory_order_release);
+    host.join();
+
+    INFO(switches << " switches, " << saves.load() << " saves");
+    for (const auto& problem : problems)
+        UNSCOPED_INFO(problem);
+    CHECK(problems.empty());
+    CHECK(switches >= 300);
+    CHECK(saves.load() >= 100);
+
+    // The tree: every room key once, each file room with the gain it had when it was left.
+    const auto& tree = processor.getAPVTS().state;
+    for (const auto& [key, count] : roomSettingsKeys(tree))
+    {
+        INFO(key);
+        CHECK(count == 1);
+    }
+    REQUIRE(gainWhenLeft.size() == static_cast<std::size_t>(kFileRooms));
+    int foreign = 0;
+    juce::String firstForeign;
+    for (const auto& [key, gain] : gainWhenLeft)
+    {
+        const auto stored = storedGain(tree, key);
+        if (!stored.has_value() || std::abs(*stored - gain) > 1e-3f)
+        {
+            if (foreign++ == 0)
+                firstForeign = key + ": stored " + (stored ? juce::String(*stored) : juce::String("nothing")) + ", left with "
+                               + juce::String(gain);
+        }
+    }
+    INFO("first: " << firstForeign);
+    CHECK(foreign == 0);
+}
+
 // Writes tests/plugin/data/state-0.9.2.bin the way NoWave 0.9.2 wrote its state: the APVTS tree
-// (after saveCurrentRoomAudioSettings) with juce::AudioProcessor::copyXmlToBinary, without the
+// (with the room settings stored in it) with juce::AudioProcessor::copyXmlToBinary, without the
 // parameters added after 0.9.2 (sc*, P3-08). Hidden; run on purpose with the test name only.
 TEST_CASE("Write the 0.9.2 state fixture", "[.p311-fixture]")
 {
@@ -880,8 +1091,9 @@ TEST_CASE("Write the 0.9.2 state fixture", "[.p311-fixture]")
     setParameter(source, ParamIDs::srcX, 1.25f);
     setParameter(source, ParamIDs::outputType, 1.0f);
     source.setRoomMesh(RoomPresets::createMesh(RoomPresetId::LivingRoom), "preset", "living_room");
-    juce::MemoryBlock ignored;
-    source.getStateInformation(ignored); // stores the room settings in the tree, as 0.9.2 did
+    // The same room again stores the room settings in the tree, as 0.9.2's getStateInformation did
+    // (since R5-N6 getStateInformation only writes them into its copy).
+    source.setRoomMesh(RoomPresets::createMesh(RoomPresetId::LivingRoom), "preset", "living_room");
 
     auto tree = source.getAPVTS().copyState();
     auto isNew = [](const juce::String& id) { return id.startsWith("sc1_") || id.startsWith("sc2_") || id.startsWith("sc3_"); };

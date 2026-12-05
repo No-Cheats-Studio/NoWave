@@ -809,6 +809,9 @@ bool Viewport3DComponent::keyPressed(const juce::KeyPress& key)
         edit.id = piece->id;
         edit.transform = piece->transform;
         edit.transform.yawDegrees = std::fmod(piece->transform.yawDegrees + kRotateStepDeg, 360.0f);
+        // Turned in place, the footprint may reach through a wall: kept in the room box like a drag.
+        if (shownMesh != nullptr)
+            edit.transform = viewport::clampIntoRoom(*piece, edit.transform, shownMesh->bounds);
         submitEdit(edit);
         return true;
     }

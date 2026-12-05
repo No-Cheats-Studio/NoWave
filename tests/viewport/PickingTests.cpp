@@ -1,6 +1,6 @@
 // Tests of src/viewport/Picking.h (phase-4 plan 3.2/3.3, P4-06a): hit and miss, nearest wins, a
-// turned piece, a piece above the floor, rays from the real camera, dragging on the floor and the
-// clamp at the walls.
+// turned piece, a piece above the floor, rays from the real camera, dragging on the floor, the
+// clamp at the walls and turning at a wall (clampIntoRoom, R5-N5).
 
 #include "viewport/Camera.h"
 #include "viewport/Picking.h"
@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <glm/geometric.hpp>
+#include <glm/trigonometric.hpp>
 
 #include <cmath>
 #include <vector>
@@ -133,6 +134,47 @@ TEST_CASE("Dragging: clamped into the room minus the footprint of the turned pie
     const FurnitureTransform centred = dragOnFloor(down(2.0f, 1.0f), wide, { 0, 0 }, kRoom);
     CHECK(std::abs(centred.position.x) < 1e-5f);
     CHECK(std::abs(centred.position.z - 1.0f) < 1e-5f);
+}
+
+TEST_CASE("Turning: the turned footprint is kept in the room box, y and yaw stay (R5-N5)", "[viewport][picking]")
+{
+    // Half 1.0 x 0.1, turned by 90 degrees (long along z), flat at the +x wall of kRoom (x up to 3).
+    const FurnitureInstance p = piece({ 2.9f, 0.4f, 0.0f }, 90.0f, { 1.0f, 0.1f }, 1.0f);
+    const auto reachX = [&](float yawDegrees) {
+        const float yaw = glm::radians(yawDegrees);
+        return std::abs(std::cos(yaw)) * 1.0f + std::abs(std::sin(yaw)) * 0.1f;
+    };
+    FurnitureTransform turned = p.transform;
+    turned.yawDegrees = 45.0f; // reach 0.778 in x and z instead of 0.1 in x
+    const FurnitureTransform kept = clampIntoRoom(p, turned, kRoom);
+    CHECK(std::abs(kept.position.x - (3.0f - reachX(45.0f))) < 1e-4f); // not moved more than needed
+    CHECK(kept.position.z == 0.0f);
+    CHECK(kept.position.y == 0.4f);
+    CHECK(kept.yawDegrees == 45.0f);
+    // Turned by 90 degrees it reaches 1.0 along z: at z = 1.5 it is pushed back to 2 - 1.
+    FurnitureTransform across = p.transform;
+    across.position = { 0.0f, 0.0f, 1.5f };
+    across.yawDegrees = 90.0f;
+    const FurnitureTransform inZ = clampIntoRoom(p, across, kRoom);
+    CHECK(std::abs(inZ.position.z - 1.0f) < 1e-4f);
+    CHECK(std::abs(inZ.position.x) < 1e-6f);
+    // Inside the room nothing changes; a footprint wider than the room is centred on that axis.
+    FurnitureTransform middle = p.transform;
+    middle.position = { 0.5f, 0.0f, -0.5f };
+    middle.yawDegrees = 30.0f;
+    const FurnitureTransform same = clampIntoRoom(p, middle, kRoom);
+    CHECK(same.position == middle.position);
+    const FurnitureInstance wide = piece({ 0, 0, 0 }, 0.0f, { 4.0f, 0.5f }, 1.0f);
+    FurnitureTransform wideAt = wide.transform;
+    wideAt.position = { 2.0f, 0.0f, 1.0f };
+    const FurnitureTransform centred = clampIntoRoom(wide, wideAt, kRoom);
+    CHECK(std::abs(centred.position.x) < 1e-6f);
+    CHECK(std::abs(centred.position.z - 1.0f) < 1e-6f);
+    // A yaw that is not a number keeps the transform.
+    FurnitureTransform broken = p.transform;
+    broken.position = { 50.0f, 0.0f, 0.0f };
+    broken.yawDegrees = std::nanf("");
+    CHECK(clampIntoRoom(p, broken, kRoom).position.x == 50.0f);
 }
 
 TEST_CASE("Dragging: a ray that cannot reach the floor plane keeps the transform", "[viewport][picking]")

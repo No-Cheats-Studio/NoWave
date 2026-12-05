@@ -73,11 +73,16 @@ class FetchError(Exception):
 # ---------------------------------------------------------------------------------------------
 
 def check_url(url, hop):
-    """Only HTTPS to the allow-listed hosts; redirect hops (hop > 0) may also use REDIRECT_HOSTS."""
-    parts = urllib.parse.urlsplit(url)
+    """Only HTTPS to the allow-listed hosts; redirect hops (hop > 0) may also use REDIRECT_HOSTS.
+    An address urllib cannot read (bad port, broken IPv6 brackets) is refused like a foreign one."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise FetchError("the download address is not allowed") from None
     if parts.scheme != "https":
         raise FetchError("only https downloads are allowed")
-    if parts.username or parts.password or parts.port not in (None, 443):
+    if parts.username or parts.password or port not in (None, 443):
         raise FetchError("the download address is not allowed")
     host = (parts.hostname or "").lower()
     if host in ALLOWED_HOSTS:
@@ -93,6 +98,15 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def redirect_target(current, location):
+    """The address a redirect's Location header points to (relative to current); one urllib cannot
+    read is refused (FetchError), the result is checked by check_url on the next hop."""
+    try:
+        return urllib.parse.urljoin(current, location)
+    except ValueError:
+        raise FetchError("the download address is not allowed") from None
+
+
 def download(url, dest, limits=LIMITS):
     """Download url to dest (a new file) following at most 3 redirects, each checked by check_url."""
     opener = urllib.request.build_opener(_NoRedirect)
@@ -104,7 +118,7 @@ def download(url, dest, limits=LIMITS):
             response = opener.open(request, timeout=limits.timeout)
         except urllib.error.HTTPError as err:
             if err.code in (301, 302, 303, 307, 308) and err.headers.get("Location"):
-                current = urllib.parse.urljoin(current, err.headers["Location"])
+                current = redirect_target(current, err.headers["Location"])
                 continue
             raise FetchError("download failed (HTTP %d)" % err.code)
         except (urllib.error.URLError, OSError) as err:
@@ -452,8 +466,37 @@ def selftest(cache):
                             ("redirect host as start", "https://acg-download.struffelproductions.com/file/ambientCG-Web/download/a.zip", 0),
                             ("redirect host wrong path", "https://acg-download.struffelproductions.com/other/a.zip", 1),
                             ("redirect host dot-dot", "https://acg-download.struffelproductions.com/file/ambientCG-Web/download/../x.zip", 1),
-                            ("redirect to http", "http://acg-download.struffelproductions.com/file/ambientCG-Web/download/a.zip", 1)):
+                            ("redirect to http", "http://acg-download.struffelproductions.com/file/ambientCG-Web/download/a.zip", 1),
+                            ("port not a number", "https://ambientcg.com:abc/x", 0),
+                            ("redirect port not a number", "https://acg-download.struffelproductions.com:abc/file/ambientCG-Web/download/a.zip", 1),
+                            ("port out of range", "https://ambientcg.com:99999/x", 1),
+                            ("broken IPv6 address", "https://[::1/x", 1)):
         expect_error(label, lambda url=url, hop=hop: check_url(url, hop))
+    expect_error("redirect to a broken IPv6 address",
+                 lambda: redirect_target("https://ambientcg.com/get?file=a.zip", "https://[::1/x"))
+    if redirect_target("https://ambientcg.com/get?file=a.zip", "/view?id=a") != "https://ambientcg.com/view?id=a":
+        failures.append("relative redirect not resolved")
+
+    # 8. a hostile redirect through download() itself (no network: the opener answers 302) is a clean
+    #    refusal, not a ValueError traceback that would stop the run before the manifest is written
+    class _RedirectingOpener:
+        def __init__(self, location):
+            self.location = location
+
+        def open(self, request, timeout=None):
+            raise urllib.error.HTTPError(request.full_url, 302, "Found", {"Location": self.location}, None)
+
+    build_opener = urllib.request.build_opener
+    try:
+        for label, location in (("download redirect with a bad port", "https://ambientcg.com:abc/x"),
+                                ("download redirect with a broken IPv6 address", "https://[::1/x")):
+            urllib.request.build_opener = lambda *handlers, location=location: _RedirectingOpener(location)
+            dest = base / "redirect.zip"
+            expect_error(label, lambda dest=dest: download("https://ambientcg.com/get?file=a.zip", dest))
+            if dest.exists():
+                failures.append("%s: a file was written" % label)
+    finally:
+        urllib.request.build_opener = build_opener
     try:
         check_url("https://acg-download.struffelproductions.com/file/ambientCG-Web/download/a.zip", 1)
         check_url("https://dl.polyhaven.org/file/ph-assets/a.zip", 0)

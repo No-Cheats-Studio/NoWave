@@ -86,16 +86,26 @@ FurnitureTransform dragOnFloor(const Ray& ray, const FurnitureInstance& piece, g
     if (!(t >= 0.0f))
         return piece.transform; // the plane is behind the ray
     const glm::vec3 hit = ray.origin + t * ray.direction;
-    const float yaw = glm::radians(piece.transform.yawDegrees);
+    FurnitureTransform result = piece.transform;
+    result.position.x = hit.x - grabOffset.x;
+    result.position.z = hit.z - grabOffset.y;
+    return clampIntoRoom(piece, result, room);
+}
+
+FurnitureTransform clampIntoRoom(const FurnitureInstance& piece, FurnitureTransform transform,
+                                 const BoundingBox& room)
+{
+    if (!std::isfinite(transform.yawDegrees))
+        return transform;
+    const float yaw = glm::radians(transform.yawDegrees);
     const float c = std::abs(std::cos(yaw)), s = std::abs(std::sin(yaw));
     const float reachX = c * piece.footprintHalfSize.x + s * piece.footprintHalfSize.y;
     const float reachZ = s * piece.footprintHalfSize.x + c * piece.footprintHalfSize.y;
     const auto clampInside = [](float v, float lo, float hi, float reach) {
         return hi - lo <= 2.0f * reach ? 0.5f * (lo + hi) : std::clamp(v, lo + reach, hi - reach);
     };
-    FurnitureTransform result = piece.transform;
-    result.position.x = clampInside(hit.x - grabOffset.x, room.min.x, room.max.x, reachX);
-    result.position.z = clampInside(hit.z - grabOffset.y, room.min.z, room.max.z, reachZ);
-    return result;
+    transform.position.x = clampInside(transform.position.x, room.min.x, room.max.x, reachX);
+    transform.position.z = clampInside(transform.position.z, room.min.z, room.max.z, reachZ);
+    return transform;
 }
 } // namespace nowave::viewport

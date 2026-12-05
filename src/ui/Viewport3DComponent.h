@@ -55,7 +55,8 @@ namespace nowave
  * Edit mode (toolbar "Edit", only rooms with RoomView::editable): a click on a piece selects it
  * (outlined), dragging moves a local preview along the floor (viewport::dragOnFloor, clamped into
  * the room box), releasing hands RoomEdit::Move to onRoomEdit; R turns the selection by 15
- * degrees, Del or Backspace removes it, Esc deselects. A click on empty space deselects and
+ * degrees (viewport::clampIntoRoom keeps the turned footprint in the room box), Del or Backspace
+ * removes it, Esc deselects. A click on empty space deselects and
  * navigates the camera as outside edit mode. The toolbar's furniture switch and Reset hand
  * SetFurnishing and Reset to onRoomEdit. A failed edit drops the preview (the editor shows the
  * message).

@@ -27,4 +27,13 @@ std::optional<std::size_t> pickFurniture(const Ray& ray, std::span<const Furnitu
 /** New transform of `piece` dragged to where the ray meets its floor plane, minus grabOffset. */
 FurnitureTransform dragOnFloor(const Ray& ray, const FurnitureInstance& piece, glm::vec2 grabOffset,
                                const BoundingBox& room);
+
+/**
+ * `transform` for `piece` with its position (x, z) moved just far enough that the footprint, turned
+ * by transform.yawDegrees, lies in the room box (centred on an axis where it does not fit); y and
+ * yaw stay. dragOnFloor uses it, and the R key turns a piece through it (review R5-N5), so a turned
+ * piece at a wall does not reach through it. A non-finite yaw keeps the transform.
+ */
+FurnitureTransform clampIntoRoom(const FurnitureInstance& piece, FurnitureTransform transform,
+                                 const BoundingBox& room);
 } // namespace nowave::viewport
