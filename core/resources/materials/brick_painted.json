@@ -13,10 +13,10 @@
   },
   "texture": {
     "source": "ambientCG",
-    "asset": "PaintedBricks003",
+    "asset": "Bricks060",
     "license": "CC0-1.0",
-    "url": "https://ambientcg.com/view?id=PaintedBricks003",
-    "tileSizeM": 1.5
+    "url": "https://ambientcg.com/view?id=Bricks060",
+    "tileSizeM": 1.05
   },
   "keywords": [],
   "matchPriority": 0,

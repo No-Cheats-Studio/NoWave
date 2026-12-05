@@ -17,7 +17,7 @@
     "asset": "OfficeCeiling001",
     "license": "CC0-1.0",
     "url": "https://ambientcg.com/view?id=OfficeCeiling001",
-    "tileSizeM": 0.6
+    "tileSizeM": 3.85
   },
   "keywords": ["ceiling_tile", "ceilingtile", "tile_ceiling"],
   "matchPriority": 90,

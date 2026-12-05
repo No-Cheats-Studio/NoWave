@@ -54,4 +54,6 @@ cmake -P packaging/check_textures.cmake
 1. Set `texture` in the material JSON (source, asset, licence `CC0-1.0`, url, `tileSizeM`).
 2. Run the fetch script with `--from-materials ... --pin --only <asset>`.
 3. Run `check_textures.cmake` and the contact sheet, look at the image, commit JPG and manifest together.
-4. If an asset is gone or its archive hash changed: do not take it over; check the new file by eye and pin again on purpose.
+4. To drop a texture: remove its entry from `manifest.json` and delete its JPG (the script never deletes),
+   after no material references it any more.
+5. If an asset is gone or its archive hash changed: do not take it over; check the new file by eye and pin again on purpose.

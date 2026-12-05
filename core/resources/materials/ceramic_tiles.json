@@ -13,10 +13,10 @@
   },
   "texture": {
     "source": "ambientCG",
-    "asset": "Tiles101",
+    "asset": "Tiles036",
     "license": "CC0-1.0",
-    "url": "https://ambientcg.com/view?id=Tiles101",
-    "tileSizeM": 0.6
+    "url": "https://ambientcg.com/view?id=Tiles036",
+    "tileSizeM": 1.0
   },
   "keywords": ["tile", "ceramic"],
   "matchPriority": 25,
