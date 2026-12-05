@@ -1,5 +1,6 @@
 ﻿#include "ui/Viewport3DComponent.h"
 #include "ui/Palette.h"
+#include "viewport/Camera.h"
 
 #include <nowave/engine/SimulationSetup.h>
 
@@ -336,6 +337,16 @@ Viewport3DComponent::~Viewport3DComponent()
 
 void Viewport3DComponent::setRoomMesh(std::shared_ptr<const RoomMesh> mesh)
 {
+    // The camera starts in the room centre. Done here on the message thread (until P4-01 at the
+    // upload on the render thread), so a setCameraPose() after setRoomMesh() is never overwritten.
+    if (mesh != nullptr && mesh->isValid())
+    {
+        const glm::vec3 center = mesh->bounds.center();
+        cameraX.store(center.x);
+        cameraY.store(center.y);
+        cameraZ.store(center.z);
+    }
+
     {
         const std::lock_guard<std::mutex> lock(meshMutex);
         pendingMesh = std::move(mesh);
@@ -351,6 +362,41 @@ void Viewport3DComponent::setRoomMesh(std::shared_ptr<const RoomMesh> mesh)
     {
         roomNameLabel.setText("No Room Loaded", juce::dontSendNotification);
     }
+}
+
+void Viewport3DComponent::setCameraPose(const viewport::CameraPose& pose)
+{
+    cameraX.store(pose.position.x);
+    cameraY.store(pose.position.y);
+    cameraZ.store(pose.position.z);
+    yawDeg.store(pose.yawDeg);
+    pitchDeg.store(pose.pitchDeg);
+    fovDeg.store(std::clamp(pose.fovDeg, 1.0f, 170.0f));
+}
+
+viewport::CameraPose Viewport3DComponent::getCameraPose() const noexcept
+{
+    viewport::CameraPose pose;
+    pose.position = glm::vec3(cameraX.load(), cameraY.load(), cameraZ.load());
+    pose.yawDeg = yawDeg.load();
+    pose.pitchDeg = pitchDeg.load();
+    pose.fovDeg = fovDeg.load();
+    return pose;
+}
+
+void Viewport3DComponent::requestCapture(int width, int height, CaptureCallback callback)
+{
+    if (callback == nullptr)
+        return;
+
+    if (width < 1 || height < 1 || width > kMaxCaptureSize || height > kMaxCaptureSize)
+    {
+        juce::MessageManager::callAsync([callback = std::move(callback)] { callback(juce::Image()); });
+        return;
+    }
+
+    const std::lock_guard<std::mutex> lock(captureMutex);
+    captureRequests.push_back({ width, height, std::move(callback) });
 }
 
 void Viewport3DComponent::paint(juce::Graphics& g)
@@ -479,6 +525,7 @@ void Viewport3DComponent::newOpenGLContextCreated()
 void Viewport3DComponent::openGLContextClosing()
 {
     destroyBuffers();
+    textureLibrary.release();
     shader.reset();
 }
 
@@ -647,10 +694,6 @@ void Viewport3DComponent::uploadPendingMeshIfNeeded()
 
     roomBoundsMin = meshCopy->bounds.min;
     roomBoundsMax = meshCopy->bounds.max;
-    const glm::vec3 center = meshCopy->bounds.center();
-    cameraX.store(center.x);
-    cameraY.store(center.y);
-    cameraZ.store(center.z);
 
     std::vector<GLVertex> gpuVerts;
     gpuVerts.reserve(meshCopy->triangles.size() * 3);
@@ -1028,16 +1071,84 @@ void Viewport3DComponent::destroyBuffers()
 
 void Viewport3DComponent::renderOpenGL()
 {
-    using namespace juce::gl;
-
     if (shader == nullptr)
+    {
+        renderPendingCaptures(false);
         return;
+    }
 
     uploadPendingMeshIfNeeded();
+    renderPendingCaptures(true);
 
     const float scale = static_cast<float>(openGLContext.getRenderingScale());
     const int width = std::max(1, static_cast<int>(static_cast<float>(getWidth()) * scale));
     const int height = std::max(1, static_cast<int>(static_cast<float>(getHeight()) * scale));
+    drawScene(width, height);
+}
+
+void Viewport3DComponent::renderPendingCaptures(bool canDraw)
+{
+    std::vector<CaptureRequest> requests;
+    {
+        const std::lock_guard<std::mutex> lock(captureMutex);
+        requests.swap(captureRequests);
+    }
+
+    for (auto& request : requests)
+    {
+        juce::Image image = canDraw ? renderCapture(request.width, request.height) : juce::Image();
+        juce::MessageManager::callAsync([callback = std::move(request.callback), image] { callback(image); });
+    }
+}
+
+juce::Image Viewport3DComponent::renderCapture(int width, int height)
+{
+    using namespace juce::gl;
+
+    // JUCE's framebuffer has a colour texture only; the room needs depth testing as on screen, so
+    // a depth renderbuffer is attached. Everything is released before returning (context active).
+    const auto previousTarget = static_cast<GLuint>(juce::OpenGLFrameBuffer::getCurrentFrameBufferTarget());
+    juce::OpenGLFrameBuffer frameBuffer;
+    if (!frameBuffer.initialise(openGLContext, width, height))
+        return {};
+
+    juce::Image image;
+    GLuint depthBuffer = 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, frameBuffer.getFrameBufferID());
+    glGenRenderbuffers(1, &depthBuffer);
+    glBindRenderbuffer(GL_RENDERBUFFER, depthBuffer);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthBuffer);
+
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+    {
+        drawScene(width, height);
+
+        std::vector<juce::PixelARGB> pixels(static_cast<size_t>(width) * static_cast<size_t>(height));
+        if (frameBuffer.readPixels(pixels.data(), juce::Rectangle<int>(0, 0, width, height)))
+        {
+            // Software image: it is created here and used on the message thread. Opaque like on
+            // screen (the window ignores the framebuffer's alpha); GL rows run bottom-up.
+            image = juce::Image(juce::Image::RGB, width, height, false, juce::SoftwareImageType());
+            const juce::Image::BitmapData data(image, juce::Image::BitmapData::writeOnly);
+            for (int y = 0; y < height; ++y)
+            {
+                const auto* row = pixels.data() + static_cast<size_t>(height - 1 - y) * static_cast<size_t>(width);
+                for (int x = 0; x < width; ++x)
+                    data.setPixelColour(x, y, juce::Colour(row[x].getRed(), row[x].getGreen(), row[x].getBlue()));
+            }
+        }
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, previousTarget);
+    glDeleteRenderbuffers(1, &depthBuffer);
+    return image;
+}
+
+void Viewport3DComponent::drawScene(int width, int height)
+{
+    using namespace juce::gl;
 
     glViewport(0, 0, width, height);
     const glm::vec3 clear = palette::rgb(palette::argb::background);
@@ -1047,18 +1158,9 @@ void Viewport3DComponent::renderOpenGL()
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
     const float aspect = static_cast<float>(width) / static_cast<float>(height);
-    const glm::mat4 proj = glm::perspective(glm::radians(65.0f), aspect, 0.05f, 200.0f);
-
-    const float yawRad = glm::radians(yawDeg.load());
-    const float pitchRad = glm::radians(pitchDeg.load());
-    const glm::vec3 forward(
-        std::cos(pitchRad) * std::sin(yawRad),
-        std::sin(pitchRad),
-        -std::cos(pitchRad) * std::cos(yawRad));
-
-    const glm::vec3 cameraPos(cameraX.load(), cameraY.load(), cameraZ.load());
-    const glm::mat4 view = glm::lookAt(cameraPos, cameraPos + forward, glm::vec3(0.0f, 1.0f, 0.0f));
-    const glm::mat4 vp = proj * view;
+    const viewport::CameraPose pose = getCameraPose();
+    const glm::mat4 vp = viewport::viewProjection(pose, aspect);
+    const float tanHalfFov = std::tan(glm::radians(pose.fovDeg * 0.5f));
 
     shader->use();
 
@@ -1112,7 +1214,7 @@ void Viewport3DComponent::renderOpenGL()
             if (showCloud && cloudPointCount > 0)
             {
                 // Soft additive sprites sized to one voxel: colour = level in dB.
-                const float focalPx = static_cast<float>(height) / (2.0f * std::tan(glm::radians(32.5f)));
+                const float focalPx = static_cast<float>(height) / (2.0f * tanHalfFov);
                 glEnable(GL_PROGRAM_POINT_SIZE);
                 glUniform1i(uRayModeLoc, 2);
                 glBlendFunc(GL_SRC_ALPHA, GL_ONE);
@@ -1152,8 +1254,7 @@ void Viewport3DComponent::renderOpenGL()
                 {
                     glEnable(GL_PROGRAM_POINT_SIZE);
                     glUniform1i(uRayModeLoc, 4);
-                    glUniform1f(uPointScaleLoc, 0.09f * static_cast<float>(height) /
-                                                    (2.0f * std::tan(glm::radians(32.5f))));
+                    glUniform1f(uPointScaleLoc, 0.09f * static_cast<float>(height) / (2.0f * tanHalfFov));
                     glDrawArrays(GL_POINTS, heatPointFirst, heatPointCount);
                     glDisable(GL_PROGRAM_POINT_SIZE);
                 }

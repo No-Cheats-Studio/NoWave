@@ -41,6 +41,11 @@ if(NOWAVE_BUILD_C_API)
     add_subdirectory(capi)
 endif()
 
+# The JUCE-free viewport modules (phase 4): used by the plugin, tested in every tree with tests.
+if(NOWAVE_BUILD_PLUGIN OR NOWAVE_BUILD_TESTS)
+    include(cmake/NoWaveViewport.cmake)
+endif()
+
 if(NOWAVE_BUILD_PLUGIN)
     add_subdirectory(adapters/juce)
     # include() instead of add_subdirectory(): the plugin target stays in the top-level binary

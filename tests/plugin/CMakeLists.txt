@@ -14,16 +14,21 @@ nowave_add_test(nowave_tests_plugin
         PluginDeviceTest.cpp
         PluginEditorTest.cpp
         PluginEngineTest.cpp
+        PluginFurnitureTest.cpp
         PluginLevelTest.cpp
         PluginOfflineTest.cpp
         PluginPathPolicyTest.cpp
         PluginRealtimeTest.cpp
         PluginRoomTest.cpp
+        PluginScreenshotTest.cpp
         PluginSmokeTest.cpp
         PluginStateTest.cpp
         PluginTestSupport.h
+        PluginViewportTest.cpp
+        MessagePump.h
     LIBS
         NoWave
+        nowave_texture_data   # texture seam: the data adapter, like the plugin formats (P4-Q1)
 )
 target_include_directories(nowave_tests_plugin PRIVATE "$<TARGET_PROPERTY:NoWave,INCLUDE_DIRECTORIES>")
 target_compile_definitions(nowave_tests_plugin PRIVATE "$<TARGET_PROPERTY:NoWave,COMPILE_DEFINITIONS>")

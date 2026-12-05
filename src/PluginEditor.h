@@ -31,6 +31,8 @@ public:
     /** Text of the scene status line (empty if none); for tests. */
     juce::String getSceneStatus() const { return sceneStatusLabel.getText(); }
     nowave::SourcesPanel& getSourcesPanel() noexcept { return sourcesPanel; }
+    /** The 3D view (camera, capture); for tests and the screenshot harness (phase 4). */
+    nowave::Viewport3DComponent& getViewport3D() noexcept { return viewport3D; }
 
 private:
     void loadRoomFromFile(const juce::File& file);

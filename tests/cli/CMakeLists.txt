@@ -7,6 +7,7 @@ nowave_add_test(nowave_tests_cli
         CliTest.cpp
     LIBS
         NoWave
+        nowave_texture_stub   # texture seam: the stub, like nowave-cli (P4-Q1)
 )
 target_include_directories(nowave_tests_cli PRIVATE "$<TARGET_PROPERTY:NoWave,INCLUDE_DIRECTORIES>")
 target_compile_definitions(nowave_tests_cli

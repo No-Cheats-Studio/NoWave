@@ -3,6 +3,8 @@
 #include "parameters/ParameterLayout.h"
 #include "ui/LevelLegendComponent.h"
 #include "ui/SoundView.h"
+#include "ui/TextureLibrary.h"
+#include "viewport/ViewportTypes.h"
 
 #include <nowave/scene/RoomMesh.h>
 #include <nowave/sim/EmitterLayout.h>
@@ -37,7 +39,33 @@ public:
                         std::function<void()> onChangeRoomRequested);
     ~Viewport3DComponent() override;
 
+    /** Message thread. The room to draw; a valid mesh also moves the camera to its centre. */
     void setRoomMesh(std::shared_ptr<const RoomMesh> mesh);
+
+    /**
+     * Message thread. Camera of the next frames (fovDeg is clamped to 1..170). It stays until the
+     * user moves the camera or the next setRoomMesh() centres it again.
+     */
+    void setCameraPose(const viewport::CameraPose& pose);
+    /** Any thread: the current camera (the user's navigation included). */
+    viewport::CameraPose getCameraPose() const noexcept;
+
+    using CaptureCallback = std::function<void(juce::Image)>;
+    static constexpr int kMaxCaptureSize = 8192;
+
+    /**
+     * Message thread. In the next rendered frame, draws the 3D scene with the current camera into an
+     * offscreen framebuffer of width x height pixels (own colour and depth buffer, independent of the
+     * on-screen size and display scale) and hands the opaque RGB image to `callback`, always
+     * asynchronously on the message thread. The child components (labels, buttons) are not in it.
+     * An invalid image means failure: size outside 1..kMaxCaptureSize, no framebuffer, or no
+     * shader. Requests wait for the first rendered frame: while the GL context renders nothing (no
+     * peer, component hidden) the callback is not called, and requests still pending when the
+     * viewport is destroyed are dropped without a call; a request rendered just before can still be
+     * delivered afterwards, so the callback must not rely on the viewport. Several requests are
+     * served in one frame.
+     */
+    void requestCapture(int width, int height, CaptureCallback callback);
 
     void paint(juce::Graphics& g) override;
     void resized() override;
@@ -52,6 +80,11 @@ public:
     void openGLContextClosing() override;
 
 private:
+    /** Render thread: the scene into the bound framebuffer (viewport width x height pixels). */
+    void drawScene(int width, int height);
+    /** Render thread: serves the capture requests (all of them invalid if `canDraw` is false). */
+    void renderPendingCaptures(bool canDraw);
+    juce::Image renderCapture(int width, int height);
     void uploadPendingMeshIfNeeded();
     void uploadRayPathsIfNeeded();
     /** Polls the emitter provider on the message thread; the render thread reads the copy. */
@@ -79,6 +112,16 @@ private:
 
     juce::OpenGLContext openGLContext;
     std::unique_ptr<juce::OpenGLShaderProgram> shader;
+    TextureLibrary textureLibrary;
+
+    struct CaptureRequest
+    {
+        int width;
+        int height;
+        CaptureCallback callback;
+    };
+    std::mutex captureMutex;
+    std::vector<CaptureRequest> captureRequests;
 
     GLint uMvpLoc { -1 };
     GLint uModelLoc { -1 };
@@ -129,6 +172,7 @@ private:
     std::atomic<float> cameraZ { 0.0f };
     std::atomic<float> yawDeg { 0.0f };
     std::atomic<float> pitchDeg { 0.0f };
+    std::atomic<float> fovDeg { viewport::CameraPose {}.fovDeg };
     juce::Point<int> lastDragPos;
     bool cameraNavigationHeld { false };
 

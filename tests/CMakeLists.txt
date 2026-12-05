@@ -71,6 +71,7 @@ add_subdirectory(core/sim)
 add_subdirectory(core/convolution)
 add_subdirectory(core/synthesis)
 add_subdirectory(core/engine)
+add_subdirectory(viewport)         # nowave_viewport (phase 4), JUCE-free, every tree
 
 if(NOWAVE_BUILD_C_API)
     add_subdirectory(capi)
@@ -100,3 +101,8 @@ add_test(NAME packaging/consistency-selftest
          COMMAND "${CMAKE_COMMAND}" "-DNOWAVE_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/packaging-selftest"
                  -P "${NoWave_SOURCE_DIR}/packaging/check_packaging_selftest.cmake")
 set_tests_properties(packaging/consistency-selftest PROPERTIES LABELS packaging)
+# Texture check (phase-4 plan 3.5): manifest, licence, hashes and sizes of resources/textures.
+# A script test like packaging/consistency (P4-01 registers the stub, P4-03a fills it).
+add_test(NAME packaging/textures
+         COMMAND "${CMAKE_COMMAND}" -P "${NoWave_SOURCE_DIR}/packaging/check_textures.cmake")
+set_tests_properties(packaging/textures PROPERTIES LABELS packaging)

@@ -16,6 +16,7 @@ nowave_add_test(nowave_tests_standalone
         StandaloneHostTest.cpp
     LIBS
         NoWave
+        nowave_texture_data   # texture seam: the data adapter, like the standalone app (P4-Q1)
 )
 target_include_directories(nowave_tests_standalone
     PRIVATE "$<TARGET_PROPERTY:NoWave,INCLUDE_DIRECTORIES>")

@@ -64,6 +64,12 @@ target_sources(NoWave
         src/ui/StartScreenComponent.h
         src/ui/Viewport3DComponent.cpp
         src/ui/Viewport3DComponent.h
+        src/ui/ViewportToolbar.cpp
+        src/ui/ViewportToolbar.h
+        src/ui/TextureLibrary.cpp
+        src/ui/TextureLibrary.h
+        # Only the declaration: the definition comes from one of the two adapters below.
+        src/ui/TextureData.h
         src/ui/LevelLegendComponent.cpp
         src/ui/LevelLegendComponent.h
         src/ui/BottomControlBar.cpp
@@ -108,9 +114,48 @@ target_link_libraries(NoWave
         NoWave::juce
         juce::juce_opengl
         glm::glm
+        nowave_viewport
     PUBLIC
         nowave_juce_defaults
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags
 )
+
+# Texture data seam (phase-4 plan 3.5, P4-Q1; src/ui/TextureData.h). The colour maps in
+# resources/textures/*.jpg go into the standalone app, VST3 and AU only, never into nowave-cli.
+# NoWave (shared code, also linked by the CLI) only declares findEmbeddedTexture(); every program
+# that links NoWave links exactly one adapter, as an object library so its object is always part of
+# the program (no static-library order issue; a second adapter is a duplicate symbol, a missing one
+# an unresolved symbol of TextureLibrary):
+#   nowave_texture_data  - plugin formats (below), tests/plugin, tests/standalone
+#   nowave_texture_stub  - nowave-cli (cmake/NoWaveCli.cmake), tests/cli
+# juce_add_binary_data needs at least one file; while there is no JPG yet, NoWaveTextureData is an
+# empty interface target and the data adapter is built from the stub source.
+file(GLOB _nowave_texture_files CONFIGURE_DEPENDS "${NoWave_SOURCE_DIR}/resources/textures/*.jpg")
+list(SORT _nowave_texture_files)
+if(_nowave_texture_files)
+    juce_add_binary_data(NoWaveTextureData
+        NAMESPACE NoWaveTextureData
+        HEADER_NAME NoWaveTextureData.h
+        SOURCES ${_nowave_texture_files})
+    set_target_properties(NoWaveTextureData PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    set(_nowave_texture_data_source src/ui/TextureData.cpp)
+else()
+    add_library(NoWaveTextureData INTERFACE)
+    set(_nowave_texture_data_source src/ui/TextureDataStub.cpp)
+endif()
+
+add_library(nowave_texture_data OBJECT ${_nowave_texture_data_source} src/ui/TextureData.h)
+target_link_libraries(nowave_texture_data PUBLIC NoWaveTextureData PRIVATE nowave_compile_options)
+add_library(nowave_texture_stub OBJECT src/ui/TextureDataStub.cpp src/ui/TextureData.h)
+target_link_libraries(nowave_texture_stub PRIVATE nowave_compile_options)
+foreach(_nowave_texture_adapter IN ITEMS nowave_texture_data nowave_texture_stub)
+    target_include_directories(${_nowave_texture_adapter} PRIVATE "${NoWave_SOURCE_DIR}/src")
+    target_compile_features(${_nowave_texture_adapter} PRIVATE cxx_std_20)
+    set_target_properties(${_nowave_texture_adapter} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endforeach()
+
+foreach(_nowave_format IN LISTS _nowave_plugin_formats)
+    target_link_libraries(NoWave_${_nowave_format} PRIVATE nowave_texture_data)
+endforeach()
