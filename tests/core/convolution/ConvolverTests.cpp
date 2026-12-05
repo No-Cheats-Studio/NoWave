@@ -16,11 +16,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -1522,23 +1524,44 @@ TEST_CASE("Memory of Convolver::prepare grows with the sources that have an inpu
 {
     if (!test::processMemoryBytes())
         SKIP("the system reports no process memory");
-    const auto prepared = [](const ConvolverLimits& limits)
+    // A single reading of the process memory is not reproducible: a Convolver that is destroyed
+    // leaves committed heap behind and the next one is built partly from it, so the same
+    // prepare() shows 17.2 or 18.9 MB for the same limits (the margin of the 1.6x bound is
+    // 1.5 %). The readings therefore (a) keep every Convolver alive until the end of a rate, so
+    // no reading is served from memory freed by an earlier one, and (b) repeat each limit
+    // kRuns times, interleaved with the others, and use the median. The bounds stay as they were.
+    constexpr int kRuns = 3;
+    const auto median = [](std::vector<double> values)
     {
-        const std::size_t before = *test::processMemoryBytes();
-        Convolver conv;
-        REQUIRE(conv.prepare(limits));
-        const std::size_t after = *test::processMemoryBytes();
-        return after > before ? static_cast<double>(after - before) / 1.0e6 : 0.0;
+        std::sort(values.begin(), values.end());
+        return values[values.size() / 2];
     };
     for (const double rate : { 48000.0, 192000.0 })
     {
-        const double twoByTwo = prepared({ rate, 2, 2, kMaxIrSeconds });
-        const double allEight = prepared({ rate, 8, 2, kMaxIrSeconds });
-        const double mainOnly = prepared({ rate, 8, 2, kMaxIrSeconds, 0b11u });
-        const double withSidechain = prepared({ rate, 8, 2, kMaxIrSeconds, 0b1111u });
-        WARN("Convolver::prepare at " << rate << " Hz, 10 s: 2x2 " << twoByTwo << " MB, 8x2 all inputs "
-                                      << allEight << " MB, 8x2 main input " << mainOnly
-                                      << " MB, 8x2 main + 1 sidechain " << withSidechain << " MB");
+        const std::array<ConvolverLimits, 4> configs { {
+            { rate, 2, 2, kMaxIrSeconds },
+            { rate, 8, 2, kMaxIrSeconds },
+            { rate, 8, 2, kMaxIrSeconds, 0b11u },
+            { rate, 8, 2, kMaxIrSeconds, 0b1111u },
+        } };
+        std::vector<std::unique_ptr<Convolver>> alive;
+        std::array<std::vector<double>, 4> readings;
+        for (int run = 0; run < kRuns; ++run)
+            for (std::size_t c = 0; c < configs.size(); ++c)
+            {
+                const std::size_t before = *test::processMemoryBytes();
+                alive.push_back(std::make_unique<Convolver>());
+                REQUIRE(alive.back()->prepare(configs[c]));
+                const std::size_t after = *test::processMemoryBytes();
+                readings[c].push_back(after > before ? static_cast<double>(after - before) / 1.0e6 : 0.0);
+            }
+        const double twoByTwo = median(readings[0]);
+        const double allEight = median(readings[1]);
+        const double mainOnly = median(readings[2]);
+        const double withSidechain = median(readings[3]);
+        WARN("Convolver::prepare at " << rate << " Hz, 10 s, median of " << kRuns << ": 2x2 " << twoByTwo
+                                      << " MB, 8x2 all inputs " << allEight << " MB, 8x2 main input "
+                                      << mainOnly << " MB, 8x2 main + 1 sidechain " << withSidechain << " MB");
         // 8 x 2 with the 2 slots of the main input costs what 2 x 2 costs; every further input
         // pair adds its delay lines (about 2 floats per IR sample per source).
         CHECK(mainOnly <= 1.1 * twoByTwo + 1.0);
