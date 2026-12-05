@@ -32,8 +32,8 @@
     },
     {
       "source": "nowave-estimate",
-      "key": "kirchhoff_class_porous_absorber",
-      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.003 m of class porous_absorber, clamped to the class floor (christensen-rindel2005)"
+      "key": "pbr_height_Fabric034",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss from the height map of Fabric034 (sigma_h=0.797 mm at the class depth 0.01 m, tile 1.20 m), clamped to the class floor and ceiling (christensen-rindel2005)"
     }
   ],
   "provenance": "literature",

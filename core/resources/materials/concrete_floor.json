@@ -28,8 +28,8 @@
     },
     {
       "source": "nowave-estimate",
-      "key": "kirchhoff_class_concrete",
-      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.003 m of class concrete, clamped to the class floor (christensen-rindel2005)"
+      "key": "pbr_height_Concrete019",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss from the height map of Concrete019 (sigma_h=0.706 mm at the class depth 0.005 m, tile 2.00 m), clamped to the class floor and ceiling (christensen-rindel2005)"
     }
   ],
   "provenance": "literature",

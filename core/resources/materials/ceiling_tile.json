@@ -5,7 +5,7 @@
   "name": "Acoustic Ceiling Tile",
   "class": "ceiling_absorber",
   "absorption": [0.49, 0.53, 0.53, 0.75, 0.92, 0.99],
-  "scattering": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1537],
+  "scattering": 0.1,
   "surfaces": ["ceiling"],
   "viewportStyle": "ceiling_tile",
   "placement": {
@@ -29,8 +29,8 @@
     },
     {
       "source": "nowave-estimate",
-      "key": "kirchhoff_class_ceiling_absorber",
-      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.004 m of class ceiling_absorber, clamped to the class floor (christensen-rindel2005)"
+      "key": "pbr_height_OfficeCeiling001",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss from the height map of OfficeCeiling001 (sigma_h=0.342 mm at the class depth 0.005 m, tile 3.85 m), clamped to the class floor and ceiling (christensen-rindel2005)"
     }
   ],
   "provenance": "literature",

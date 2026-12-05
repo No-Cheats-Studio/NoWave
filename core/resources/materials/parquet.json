@@ -28,8 +28,8 @@
     },
     {
       "source": "nowave-estimate",
-      "key": "kirchhoff_class_wood_solid",
-      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.001 m of class wood_solid, clamped to the class floor (christensen-rindel2005)"
+      "key": "pbr_height_WoodFloor043",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss from the height map of WoodFloor043 (sigma_h=0.238 mm at the class depth 0.003 m, tile 0.90 m), clamped to the class floor and ceiling (christensen-rindel2005)"
     }
   ],
   "provenance": "literature",

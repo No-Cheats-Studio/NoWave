@@ -28,8 +28,8 @@
     },
     {
       "source": "nowave-estimate",
-      "key": "kirchhoff_class_gypsum_board",
-      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.001 m of class gypsum_board, clamped to the class floor (christensen-rindel2005)"
+      "key": "pbr_height_PaintedPlaster017",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss from the height map of PaintedPlaster017 (sigma_h=0.064 mm at the class depth 0.001 m, tile 1.20 m), clamped to the class floor and ceiling (christensen-rindel2005)"
     }
   ],
   "provenance": "literature",

@@ -24,7 +24,7 @@
       "id": "nowave-estimate",
       "citation": "NoWave assumption: Kirchhoff/Rayleigh-Gauss scattering s_b = 1 - (1 - exp(-a)) / a with a = (2 k sigma_h)^2, k = 2 pi f_b / 343 m/s, clamped to the floor and ceiling of the class (phase-2 plan 3.5).",
       "url": null,
-      "note": "sigma_h per class is a NoWave assumption, listed in the note of each class. Materials whose scattering rests on it are marked estimated for scattering."
+      "note": "sigma_h per class is a NoWave assumption, listed in the note of each class. For materials with a texture (keys pbr_height_<asset>) sigma_h comes from the height map at the class depth, tile size from the material (P4-08). Materials whose scattering rests on it are marked estimated for scattering."
     }
   ]
 }

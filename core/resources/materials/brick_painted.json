@@ -5,7 +5,7 @@
   "name": "Painted Brick",
   "class": "masonry",
   "absorption": [0.01, 0.01, 0.02, 0.02, 0.02, 0.02],
-  "scattering": [0.1, 0.1, 0.1, 0.1, 0.1, 0.3036],
+  "scattering": 0.1,
   "surfaces": ["wall"],
   "viewportStyle": "brick",
   "placement": {
@@ -28,8 +28,8 @@
     },
     {
       "source": "nowave-estimate",
-      "key": "kirchhoff_class_masonry",
-      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.006 m of class masonry, clamped to the class floor (christensen-rindel2005)"
+      "key": "pbr_height_Bricks060",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss from the height map of Bricks060 (sigma_h=1.479 mm at the class depth 0.01 m, tile 1.05 m), clamped to the class floor and ceiling (christensen-rindel2005)"
     }
   ],
   "provenance": "literature",

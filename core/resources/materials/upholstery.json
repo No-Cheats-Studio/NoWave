@@ -5,7 +5,7 @@
   "name": "Upholstery",
   "class": "upholstery",
   "absorption": [0.44, 0.6, 0.77, 0.89, 0.82, 0.7],
-  "scattering": [0.3, 0.3, 0.3, 0.3, 0.5887, 0.8836],
+  "scattering": 0.3,
   "surfaces": ["furniture"],
   "viewportStyle": "curtain",
   "placement": {
@@ -29,8 +29,8 @@
     },
     {
       "source": "nowave-estimate",
-      "key": "kirchhoff_class_upholstery",
-      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.02 m of class upholstery, clamped to the class floor (nowave-estimate)"
+      "key": "pbr_height_Fabric031",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss from the height map of Fabric031 (sigma_h=0.993 mm at the class depth 0.02 m, tile 0.50 m), clamped to the class floor and ceiling (floor: NoWave assumption of the class)"
     }
   ],
   "provenance": "literature",

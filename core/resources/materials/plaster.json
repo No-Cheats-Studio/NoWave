@@ -28,8 +28,8 @@
     },
     {
       "source": "nowave-estimate",
-      "key": "kirchhoff_class_plaster",
-      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.001 m of class plaster, clamped to the class floor (christensen-rindel2005)"
+      "key": "pbr_height_Plaster003",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss from the height map of Plaster003 (sigma_h=0.192 mm at the class depth 0.002 m, tile 1.00 m), clamped to the class floor and ceiling (christensen-rindel2005)"
     }
   ],
   "provenance": "literature",

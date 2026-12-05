@@ -10,6 +10,8 @@ Poly Haven (CC0) is accepted by the script as well, but no asset uses it yet. Th
 ## Files
 
 - `fetch_textures.py`: downloads, verifies and re-encodes the maps, updates the manifest.
+- `export_height.py`: writes the displacement and OpenGL normal map of each pinned archive as 16-bit PGM / 8-bit PPM
+  for the Q10 report (see below); the files are never committed.
 - `make_contact_sheet.py`: review image of all maps with the material IDs that use them (never committed).
 - `packaging/check_textures.cmake` (ctest `packaging/textures`): manifest, licence, hashes, sizes, material coverage.
 
@@ -57,3 +59,16 @@ cmake -P packaging/check_textures.cmake
 4. To drop a texture: remove its entry from `manifest.json` and delete its JPG (the script never deletes),
    after no material references it any more.
 5. If an asset is gone or its archive hash changed: do not take it over; check the new file by eye and pin again on purpose.
+
+## Q10 report: scattering from the height and normal maps (P4-08)
+
+```
+python -I tools/textures/export_height.py --manifest resources/textures/manifest.json     --cache <cache-dir>/dl --out <dir>/q10 [--only <asset>]
+python -I tools/textures/export_height.py --selftest --cache <cache-dir>/selftest     # no network, "SELFTEST ok"
+NOWAVE_Q10_DIR=<dir>/q10 NOWAVE_Q10_OUT=<dir>/table.txt nowave_tests_material "[.q10]"
+```
+
+The script uses the same cache folders, pins and checks as `fetch_textures.py` (it imports it) and reads the members
+`<Asset>_1K-JPG_Displacement.jpg` and `<Asset>_1K-JPG_NormalGL.jpg` of the pinned archive in memory. A hash that
+differs from the pin stops the asset. The hidden test (`tests/core/material/Q10ReportTest.cpp`) feeds the maps to
+`estimateFromPbr` with the tile size of each material JSON and prints the table. Results: `docs/release-1-0/phase-4-q10.md`.

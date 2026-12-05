@@ -5,7 +5,7 @@
   "name": "Light Curtain",
   "class": "textile_curtain",
   "absorption": [0.06, 0.1, 0.38, 0.63, 0.7, 0.73],
-  "scattering": [0.2, 0.2, 0.2, 0.2262, 0.5887, 0.8836],
+  "scattering": 0.2,
   "surfaces": ["wall"],
   "viewportStyle": "curtain",
   "placement": {
@@ -32,8 +32,8 @@
     },
     {
       "source": "nowave-estimate",
-      "key": "kirchhoff_class_textile_curtain",
-      "note": "scattering: Kirchhoff/Rayleigh-Gauss with sigma_h=0.02 m of class textile_curtain, clamped to the class floor (nowave-estimate)"
+      "key": "pbr_height_Fabric032",
+      "note": "scattering: Kirchhoff/Rayleigh-Gauss from the height map of Fabric032 (sigma_h=2.882 mm at the class depth 0.05 m, tile 1.00 m), clamped to the class floor and ceiling (floor: NoWave assumption of the class)"
     }
   ],
   "provenance": "literature",
