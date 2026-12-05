@@ -11,6 +11,7 @@ nowave_add_test(nowave_tests_viewport
         ModelCatalogTests.cpp
         EmitterModelsTests.cpp
         PickingTests.cpp
+        ModelSheetDump.cpp
     LIBS
         nowave_viewport
 )

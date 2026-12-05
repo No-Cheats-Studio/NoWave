@@ -1,7 +1,9 @@
 #include "viewport/ModelKit.h"
 
+#include <glm/common.hpp>
 #include <glm/geometric.hpp>
 #include <glm/gtc/matrix_inverse.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/mat3x3.hpp>
 #include <glm/trigonometric.hpp>
 #include <glm/gtc/constants.hpp>
@@ -188,5 +190,76 @@ void appendPrism(std::vector<DrawVertex>& out, const glm::mat4& transform, glm::
     w.quad(a0, b0, b1, a1, { 0, 0, 1 });
     w.quad(a0, c0, c1, a1, { -1, 0, 0 });
     w.quad(b0, c0, c1, b1, { inv, 0, -inv });
+}
+
+HullBuilder::HullBuilder(std::vector<DrawVertex>& out, glm::vec3 sizeM)
+    : out_(out), sizeM_(glm::max(sizeM, glm::vec3(1e-4f))),
+      toHullMatrix_(glm::scale(glm::mat4(1.0f), 1.0f / sizeM_))
+{
+}
+
+glm::vec3 HullBuilder::toHull(glm::vec3 metres) const noexcept
+{
+    return metres / sizeM_;
+}
+
+void HullBuilder::box(glm::vec3 min, glm::vec3 max, glm::vec4 tint)
+{
+    const glm::vec3 lo = glm::min(min, max), hi = glm::max(min, max);
+    appendBox(out_, toHullMatrix_ * glm::translate(glm::mat4(1.0f), 0.5f * (lo + hi)) * glm::scale(glm::mat4(1.0f), hi - lo),
+              tint);
+}
+
+void HullBuilder::cylinder(glm::vec3 base, float height, glm::vec2 radii, int segments, glm::vec4 tint)
+{
+    appendCylinder(out_,
+                   toHullMatrix_ * glm::translate(glm::mat4(1.0f), base + glm::vec3(0.0f, 0.5f * height, 0.0f))
+                       * glm::scale(glm::mat4(1.0f), { 2.0f * radii.x, height, 2.0f * radii.y }),
+                   segments, tint);
+}
+
+void HullBuilder::cone(glm::vec3 base, float height, glm::vec2 radii, int segments, glm::vec4 tint)
+{
+    appendCone(out_,
+               toHullMatrix_ * glm::translate(glm::mat4(1.0f), base + glm::vec3(0.0f, 0.5f * height, 0.0f))
+                   * glm::scale(glm::mat4(1.0f), { 2.0f * radii.x, height, 2.0f * radii.y }),
+               segments, tint);
+}
+
+void HullBuilder::sphere(glm::vec3 centre, glm::vec3 radii, int segments, int rings, glm::vec4 tint)
+{
+    appendSphere(out_, toHullMatrix_ * glm::translate(glm::mat4(1.0f), centre) * glm::scale(glm::mat4(1.0f), 2.0f * radii),
+                 segments, rings, tint);
+}
+
+void HullBuilder::strut(glm::vec3 from, glm::vec3 to, float radius, int segments, glm::vec4 tint)
+{
+    const glm::vec3 axis = to - from;
+    const float length = glm::length(axis);
+    if (!(length > 1e-6f))
+        return;
+    const glm::vec3 dir = axis / length;
+    // Turn the cylinder axis (+y) onto dir; a flip needs an arbitrary perpendicular axis.
+    const glm::vec3 up { 0.0f, 1.0f, 0.0f };
+    glm::mat4 turn(1.0f);
+    const glm::vec3 about = glm::cross(up, dir);
+    if (glm::length(about) > 1e-6f)
+        turn = glm::rotate(glm::mat4(1.0f), std::acos(std::clamp(glm::dot(up, dir), -1.0f, 1.0f)), glm::normalize(about));
+    else if (dir.y < 0.0f)
+        turn = glm::rotate(glm::mat4(1.0f), glm::pi<float>(), { 1.0f, 0.0f, 0.0f });
+    appendCylinder(out_,
+                   toHullMatrix_ * glm::translate(glm::mat4(1.0f), 0.5f * (from + to)) * turn
+                       * glm::scale(glm::mat4(1.0f), { 2.0f * radius, length, 2.0f * radius }),
+                   segments, tint);
+}
+
+void HullBuilder::prism(glm::vec3 min, glm::vec3 max, bool mirrorX, bool mirrorZ, glm::vec4 tint)
+{
+    const glm::vec3 lo = glm::min(min, max), hi = glm::max(min, max);
+    const glm::vec3 size = hi - lo;
+    appendPrism(out_,
+                toHullMatrix_ * glm::translate(glm::mat4(1.0f), 0.5f * (lo + hi))
+                    * glm::scale(glm::mat4(1.0f), { mirrorX ? -size.x : size.x, size.y, mirrorZ ? -size.z : size.z }),
+                tint);
 }
 } // namespace nowave::viewport::modelkit

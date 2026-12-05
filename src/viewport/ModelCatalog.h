@@ -2,8 +2,8 @@
 // model per catalogue furniture item (23) and per source/receiver type (6, P4-Q2/Q19). The models
 // are only drawn; acoustically the furniture stays the phase-2 stand-in (P4-Q3) and the emitter
 // models are never part of a RoomMesh.
-// Since P4-06a every model is a placeholder: one box that fills the hull (P4-06b designs the real
-// shapes inside the same hull and the same frames).
+// Since P4-06b every model is a low-poly shape built from the ModelKit parts with part colours
+// (P4-06a had one placeholder box per hull); an item the shape table does not know stays a box.
 //
 // Model frames (the contract between the shapes and the placements):
 //  - Furniture: the normalised hull. x and z -0.5..0.5, y 0..1, front = -z (like the generator's
@@ -15,8 +15,12 @@
 //    frame (mouth, membrane centre, capsule, ear centre) and ModelMesh::footprintM the width and
 //    depth in metres. emitterPlacements() stretches y so that the foot reaches the floor and the
 //    anchor sits on the acoustic point (a body or stand is as long as the point is high).
+//    The shapes are designed for a point 1.5 m above the floor (ModelMesh::referenceSizeM); another
+//    height only stretches y (a PA top whose point is 2.5 m high is drawn 1.7 times as tall).
 //  - Tint: vertex tint is the colour of the part. A part with tint (1, 1, 1, 1) takes the colour
-//    of the source group (Placement::colourGroup) in the renderer (decision of P4-07).
+//    of the source group (Placement::colourGroup) in the renderer (decision of P4-07). Only the
+//    emitter models have such parts; furniture parts always have a fixed colour.
+//  - Front: furniture front = -z, back = +z (against a wall); the emitter models face -z.
 //
 // Placement::model is a key of modelForKey(): the item key for furniture, emitterModelKey() for
 // sources and receivers.
@@ -47,6 +51,12 @@ struct ModelMesh
     glm::vec3 anchor { 0.0f, 0.5f, 0.0f };
     /** Width (x) and depth (z) in metres (emitter models; furniture takes them from the piece). */
     glm::vec2 footprintM { 0.5f, 0.5f };
+    /**
+     * Size in metres the shape was designed for: width x, height y, depth z. For furniture this is
+     * the hull of the stand-in (the tests compare it to the catalogue); for emitters the hull at the
+     * default pose (point 1.5 m above the floor). The placeholder box has (1, 1, 1).
+     */
+    glm::vec3 referenceSizeM { 1.0f, 1.0f, 1.0f };
 };
 
 enum class EmitterModel

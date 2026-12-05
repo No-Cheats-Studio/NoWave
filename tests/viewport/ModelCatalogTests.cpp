@@ -1,12 +1,15 @@
-// Tests of src/viewport/ModelCatalog.h (phase-4 plan 3.2, P4-06a): every catalogue item and every
+// Tests of src/viewport/ModelCatalog.h (phase-4 plan 3.2, P4-06a/b): every catalogue item and every
 // emitter type has a model, all vertices lie in the hull of the stand-in (P4-Q3), normals are unit,
-// the triangle budgets hold, and furniturePlacements() fits the hull to the real stand-in geometry.
+// the triangle budgets hold, furniturePlacements() fits the hull to the real stand-in geometry, and
+// since P4-06b every model is a real shape (parts and colours, outward winding, touching its hull,
+// designed for the size of the catalogue item).
 
 #include "viewport/ModelCatalog.h"
 
 #include <nowave/generator/FurnitureCatalog.h>
 #include <nowave/generator/RoomPresets.h>
 #include <nowave/generator/SceneBuilder.h>
+#include <nowave/generator/SceneEdit.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -14,9 +17,13 @@
 #include <glm/mat4x4.hpp>
 #include <glm/trigonometric.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
+#include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace
@@ -47,6 +54,58 @@ void checkMesh(const ModelMesh& mesh, std::size_t budget)
     CHECK(mesh.vertices.size() / 3 <= budget);
     for (const DrawVertex& v : mesh.vertices)
         CHECK(std::abs(glm::length(v.normal) - 1.0f) < 1e-5f);
+}
+
+struct Bounds
+{
+    glm::vec3 min { std::numeric_limits<float>::max() };
+    glm::vec3 max { std::numeric_limits<float>::lowest() };
+};
+
+Bounds boundsOf(const ModelMesh& mesh)
+{
+    Bounds b;
+    for (const DrawVertex& v : mesh.vertices)
+    {
+        b.min = glm::min(b.min, v.position);
+        b.max = glm::max(b.max, v.position);
+    }
+    return b;
+}
+
+/** Every triangle has an area and its normals agree with its winding (the face is outward). */
+void checkSolidTriangles(const ModelMesh& mesh)
+{
+    REQUIRE(mesh.vertices.size() % 3 == 0);
+    std::size_t degenerate = 0, inward = 0;
+    for (std::size_t i = 0; i < mesh.vertices.size(); i += 3)
+    {
+        const glm::vec3 geometric = glm::cross(mesh.vertices[i + 1].position - mesh.vertices[i].position,
+                                               mesh.vertices[i + 2].position - mesh.vertices[i].position);
+        if (glm::length(geometric) < 1e-9f)
+        {
+            ++degenerate;
+            continue;
+        }
+        for (std::size_t k = 0; k < 3; ++k)
+            if (glm::dot(mesh.vertices[i + k].normal, geometric) <= 0.0f)
+                ++inward;
+    }
+    CHECK(degenerate == 0);
+    CHECK(inward == 0);
+}
+
+std::size_t distinctTints(const ModelMesh& mesh)
+{
+    std::set<std::tuple<float, float, float, float>> tints;
+    for (const DrawVertex& v : mesh.vertices)
+        tints.insert({ v.tint.r, v.tint.g, v.tint.b, v.tint.a });
+    return tints.size();
+}
+
+bool isGroupTint(const glm::vec4& t)
+{
+    return t == glm::vec4(1.0f);
 }
 
 /** Vertex of the model in the frame of the hull (x, z -0.5..0.5, y 0..1) through `placement`. */
@@ -143,7 +202,7 @@ TEST_CASE("Furniture models lie in the hull of the stand-in for every item, yaw 
         CHECK(maxZ <= piece.footprintHalfSize.y + kHullTolM);
         CHECK(maxY <= piece.height + kHullTolM);
         CHECK(minY >= -kHullTolM);
-        // The placeholder fills the hull (a model may be smaller, but not the box placeholder).
+        // A shape touches its hull (per model in "Every furniture model is a real shape" below).
         CHECK(maxX >= piece.footprintHalfSize.x - kHullTolM);
         CHECK(maxY >= piece.height - kHullTolM);
     }
@@ -211,4 +270,113 @@ TEST_CASE("furniturePlacements skips pieces without a model or without a hull an
     CHECK(p[0].model == "sofa");
     CHECK(p[1].model == "bed");
     CHECK(furniturePlacements({}).empty());
+}
+
+TEST_CASE("Every furniture model is a real shape: parts, colours, outward faces, touching its hull",
+          "[viewport][models]")
+{
+    constexpr float kTouch = 1e-3f; // in hull units
+    for (const std::string_view key : furnitureItemKeys())
+    {
+        DYNAMIC_SECTION(std::string(key))
+        {
+            const ModelMesh* mesh = furnitureModel(key);
+            REQUIRE(mesh != nullptr);
+            // More than the 12 triangles of the placeholder box, and at least two part colours.
+            CHECK(mesh->vertices.size() / 3 >= 36);
+            CHECK(distinctTints(*mesh) >= 2);
+            for (const DrawVertex& v : mesh->vertices)
+            {
+                CHECK_FALSE(isGroupTint(v.tint)); // white is the group colour of the emitters only
+                CHECK(v.tint.a == 1.0f);
+                CHECK(v.layer < 0.0f); // flat part colours; the texture seam is for the room
+            }
+            checkSolidTriangles(*mesh);
+            // The shape fills its hull on every side, and a floor piece stands on y = 0.
+            const Bounds b = boundsOf(*mesh);
+            CHECK(b.min.x <= -0.5f + kTouch);
+            CHECK(b.max.x >= 0.5f - kTouch);
+            CHECK(b.min.z <= -0.5f + kTouch);
+            CHECK(b.max.z >= 0.5f - kTouch);
+            CHECK(b.min.y <= kTouch);
+            CHECK(b.max.y >= 1.0f - kTouch);
+            CHECK(b.min.y >= -kTouch);
+            CHECK(b.max.y <= 1.0f + kTouch);
+        }
+    }
+}
+
+TEST_CASE("Furniture models are designed for the size of their catalogue item", "[viewport][models]")
+{
+    // Add every item to a room, build it and compare the hull of the stand-in with the size the
+    // shape was designed for: a drift of the catalogue sizes would stretch the shape.
+    const auto presets = RoomPresets::getAll();
+    REQUIRE_FALSE(presets.empty());
+    Result<SceneDocument> doc = RoomPresets::sceneDocument(presets.front().id);
+    REQUIRE(doc.ok());
+    std::map<std::string, std::string> idOfItem;
+    for (const std::string_view key : furnitureItemKeys())
+    {
+        FurnitureTransform at;
+        at.position = { 0.0f, 0.0f, 0.0f };
+        const Result<std::string> id = addFurniture(*doc.value, key, at);
+        REQUIRE(id.ok());
+        idOfItem[std::string(key)] = *id.value;
+    }
+    const Result<BuiltScene> built = buildScene(*doc.value);
+    REQUIRE(built.ok());
+    std::size_t compared = 0;
+    for (const FurnitureInstance& piece : built.value->furniture)
+    {
+        const auto it = idOfItem.find(piece.item);
+        if (it == idOfItem.end() || it->second != piece.id)
+            continue;
+        const ModelMesh* mesh = furnitureModel(piece.item);
+        REQUIRE(mesh != nullptr);
+        INFO(piece.item);
+        CHECK(std::abs(mesh->referenceSizeM.x - 2.0f * piece.footprintHalfSize.x) < 1e-4f);
+        CHECK(std::abs(mesh->referenceSizeM.y - piece.height) < 1e-4f);
+        CHECK(std::abs(mesh->referenceSizeM.z - 2.0f * piece.footprintHalfSize.y) < 1e-4f);
+        ++compared;
+    }
+    CHECK(compared == furnitureItemKeys().size());
+}
+
+TEST_CASE("Every emitter model is a real shape with a group-coloured part, a foot and its point in front",
+          "[viewport][models][emitters]")
+{
+    constexpr float kTouch = 1e-3f;
+    for (const EmitterModel m : { EmitterModel::Person, EmitterModel::SpeakerBox, EmitterModel::PaTopOnStand,
+                                  EmitterModel::MicOnStand, EmitterModel::DummyHead, EmitterModel::MicPair })
+    {
+        DYNAMIC_SECTION(std::string(emitterModelKey(m)))
+        {
+            const ModelMesh& mesh = emitterModel(m);
+            CHECK(mesh.vertices.size() / 3 >= 36);
+            CHECK(distinctTints(mesh) >= 2);
+            const auto groupVertices = std::count_if(mesh.vertices.begin(), mesh.vertices.end(),
+                                                     [](const DrawVertex& v) { return isGroupTint(v.tint); });
+            CHECK(groupVertices > 0);
+            CHECK(static_cast<std::size_t>(groupVertices) < mesh.vertices.size()); // stands and heads keep their colour
+            checkSolidTriangles(mesh);
+            const Bounds b = boundsOf(mesh);
+            CHECK(b.min.y >= -kTouch);
+            CHECK(b.min.y <= kTouch);          // the foot is the floor
+            CHECK(b.max.y >= 1.0f - kTouch);   // the top fills the reference height
+            CHECK(b.max.y <= 1.0f + kTouch);
+            // The acoustic point lies inside the model's box and not behind its middle (the models face -z;
+            // the dummy head's ear centre is its middle).
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                CHECK(mesh.anchor[axis] >= b.min[axis] - kTouch);
+                CHECK(mesh.anchor[axis] <= b.max[axis] + kTouch);
+            }
+            CHECK(mesh.anchor.z <= kTouch);
+            // Reference size and footprint agree (the hull is scaled with the footprint).
+            CHECK(mesh.footprintM.x == mesh.referenceSizeM.x);
+            CHECK(mesh.footprintM.y == mesh.referenceSizeM.z);
+            // At the default pose the point sits 1.5 m above the foot.
+            CHECK(std::abs(mesh.anchor.y * mesh.referenceSizeM.y - 1.5f) < 0.02f);
+        }
+    }
 }

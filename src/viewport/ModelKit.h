@@ -1,5 +1,6 @@
 // Internal building kit of nowave_viewport for the procedural low-poly models (phase-4 plan 3.1,
-// P4-Q2: cuboid, cylinder, cone, sphere, prism; P4-06a implements, P4-06b designs the shapes).
+// P4-Q2: cuboid, cylinder, cone, sphere, prism; P4-06a implements, P4-06b designs the shapes with
+// the HullBuilder at the end).
 // Only ModelCatalog uses it; it is not part of the interface of the module.
 //
 // All shapes are built in a unit frame and then transformed by `transform` (a negative scale
@@ -17,6 +18,7 @@
 #include "viewport/ViewportTypes.h"
 
 #include <glm/mat4x4.hpp>
+#include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
 #include <cstddef>
@@ -54,4 +56,39 @@ void appendSphere(std::vector<DrawVertex>& out, const glm::mat4& transform, int 
  * the right angle at (x = -0.5, z = +0.5), the hypotenuse faces +x / -z. Flat normals.
  */
 void appendPrism(std::vector<DrawVertex>& out, const glm::mat4& transform, glm::vec4 tint);
+
+/**
+ * Builds one model in metres and writes it into the normalised hull of ModelCatalog.h (x and z
+ * -0.5..0.5, y 0..1). `sizeM` is the size of the hull in metres (width x, height y, depth z). The
+ * coordinates of every call are metres in the frame of the hull: origin on the floor in the middle,
+ * x -w/2..w/2, y 0..h, z -d/2..d/2, front = -z. So a shape is designed in real sizes and still
+ * stretches with its hull. Every call appends one part with its own `tint`. The segment and ring
+ * counts are clamped like the shapes above.
+ */
+class HullBuilder
+{
+public:
+    HullBuilder(std::vector<DrawVertex>& out, glm::vec3 sizeM);
+
+    /** Axis-aligned box between two corners. */
+    void box(glm::vec3 min, glm::vec3 max, glm::vec4 tint);
+    /** Upright cylinder: `base` is the middle of the lower disc, radii along x and z. */
+    void cylinder(glm::vec3 base, float height, glm::vec2 radii, int segments, glm::vec4 tint);
+    /** Upright cone: `base` is the middle of the base disc, the apex is `height` above it. */
+    void cone(glm::vec3 base, float height, glm::vec2 radii, int segments, glm::vec4 tint);
+    /** Ellipsoid around `centre` with the radii along x, y and z. */
+    void sphere(glm::vec3 centre, glm::vec3 radii, int segments, int rings, glm::vec4 tint);
+    /** Cylinder from one point to another (any direction), flat caps. */
+    void strut(glm::vec3 from, glm::vec3 to, float radius, int segments, glm::vec4 tint);
+    /** Right-angled prism in the box between `min` and `max` (the prism of appendPrism(), optionally mirrored). */
+    void prism(glm::vec3 min, glm::vec3 max, bool mirrorX, bool mirrorZ, glm::vec4 tint);
+
+    /** A point in metres -> the hull frame. */
+    glm::vec3 toHull(glm::vec3 metres) const noexcept;
+
+private:
+    std::vector<DrawVertex>& out_;
+    glm::vec3 sizeM_;
+    glm::mat4 toHullMatrix_;
+};
 } // namespace nowave::viewport::modelkit
