@@ -27,7 +27,10 @@ set(copied_files
     packaging/windows/NoWave.iss
     packaging/linux/control
     packaging/macos/INSTALL-macOS.txt
-    packaging/macos/check_sdk.sh)
+    packaging/macos/check_sdk.sh
+    README.md
+    examples/cpp/main.cpp
+    examples/c/main.c)
 
 function(make_copy case out)
     set(copy "${NOWAVE_WORK_DIR}/${case}")
@@ -36,6 +39,15 @@ function(make_copy case out)
         file(COPY "${source_dir}/${file}" DESTINATION "${directory}")
     endforeach()
     file(COPY "${source_dir}/packaging/licenses" DESTINATION "${copy}/packaging")
+    # P4-10: check_packaging also runs check_textures on the copy. The manifest and the materials
+    # are copied; the 4 MB of JPG are hard links (a copy where links are not possible).
+    file(COPY "${source_dir}/core/resources/materials" DESTINATION "${copy}/core/resources")
+    file(COPY "${source_dir}/resources/textures/manifest.json" DESTINATION "${copy}/resources/textures")
+    file(GLOB texture_files "${source_dir}/resources/textures/*.jpg")
+    foreach(texture IN LISTS texture_files)
+        get_filename_component(texture_name "${texture}" NAME)
+        file(CREATE_LINK "${texture}" "${copy}/resources/textures/${texture_name}" COPY_ON_ERROR)
+    endforeach()
     set(${out} "${copy}" PARENT_SCOPE)
 endfunction()
 
@@ -249,6 +261,48 @@ make_copy(moltenvk-subcomponent-entry copy)
 change_file("${copy}" packaging/THIRD_PARTY.txt "Component: SPIRV-Cross"
     "MoltenVK-SPIRV-Cross-LICENSE.txt" "MoltenVK-LICENSE.txt")
 expect_rejected(moltenvk-subcomponent-entry "${copy}" "MoltenVK sub-component SPIRV-Cross has no entry" "MoltenVK-SPIRV-Cross-LICENSE.txt")
+
+# 24. The CC0 text is missing from the licence folder (P4-10): named, and named as missing.
+make_copy(cc0-missing copy)
+file(REMOVE "${copy}/packaging/licenses/CC0-1.0.txt")
+expect_rejected(cc0-missing "${copy}" "CC0-1.0.txt is missing" "CC0-1.0.txt")
+
+# 25. The CC0 text is a stub, not the legal code.
+make_copy(cc0-stub copy)
+file(WRITE "${copy}/packaging/licenses/CC0-1.0.txt" "CC0
+")
+expect_rejected(cc0-stub "${copy}" "CC0-1.0.txt" "not the legal code")
+
+# 26. The CC0 text is missing from the Windows zip (the texture licence must be in every package).
+make_copy(cc0-windows-zip copy)
+change_file("${copy}" .github/workflows/release.yml "- name: Package Windows artifacts"
+    "            'CC0-1.0.txt'
+" "")
+expect_rejected(cc0-windows-zip "${copy}" "Package Windows artifacts" "CC0-1.0.txt")
+
+# 27. A hash of the manifest is wrong (the texture file does not match its manifest entry).
+make_copy(manifest-hash copy)
+file(READ "${copy}/resources/textures/manifest.json" manifest)
+string(REPLACE "\"sha256\": \"" "\"sha256\": \"0" manifest "${manifest}")
+file(WRITE "${copy}/resources/textures/manifest.json" "${manifest}")
+expect_rejected(manifest-hash "${copy}" "check_textures.cmake failed" "differs from the manifest")
+
+# 28. THIRD_PARTY.txt no longer names the standalone for the textures.
+make_copy(third-party-textures copy)
+change_file("${copy}" packaging/THIRD_PARTY.txt "Component: Textures"
+    "Used in:   VST3 plugin, Audio Unit plugin, standalone application" "Used in:   VST3 plugin, Audio Unit plugin")
+expect_rejected(third-party-textures "${copy}" "THIRD_PARTY.txt" "CC0-1.0.txt")
+
+# 29. The C++ code block of the README no longer equals examples/cpp/main.cpp.
+make_copy(readme-cpp copy)
+change_file("${copy}" README.md "```cpp" "nowave::Engine engine(config);" "nowave::Engine engine(config, 1);")
+expect_rejected(readme-cpp "${copy}" "README.md" "examples/cpp/main.cpp")
+
+# 30. The C code block of the README no longer equals examples/c/main.c.
+make_copy(readme-c copy)
+change_file("${copy}" README.md "```c
+" "nw_engine_create(&config, &engine)" "nw_engine_create(&engine, &config)")
+expect_rejected(readme-c "${copy}" "README.md" "examples/c/main.c")
 
 list(LENGTH failures failure_count)
 if(failure_count GREATER 0)

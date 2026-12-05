@@ -17,7 +17,7 @@ It comes in three forms from one code base:
 - **`NoWave::c` / `NoWave::c_shared`**: a C API (`nw_` prefix) over the engine, as a static and
   a shared library.
 
-> **Status: 0.9.x, on the way to 1.0.** The current version is 0.9.3 (end of phase 3 of the
+> **Status: 0.9.x, on the way to 1.0.** The current version is 0.9.4 (end of phase 4 of the
 > 1.0 roadmap). Interfaces may still change; the C API makes no ABI or API promise before 2.0.
 > Build and tests are verified on Windows. Linux and macOS are set up in CI and in the presets
 > but are not yet verified on real systems. Anything not listed under *Features* is not
@@ -25,7 +25,7 @@ It comes in three forms from one code base:
 
 ## Features
 
-State of phase 3:
+State of phase 4:
 
 - **Raytracing** of the room on a Vulkan GPU or on the CPU. NoWave has its own CPU raytracer
   that mirrors the compute shader, so it also runs on machines without a usable GPU. Vulkan is
@@ -43,7 +43,15 @@ State of phase 3:
   channels (for example `num_sources = 8` in the C API with 2 emitters) the impulse response can be
   longer than in 0.9.2, never shorter.
 - **Rooms**: six built-in presets (Treated Studio, Concert Hall, Glass Atrium, Living Room,
-  Underground Garage, Classroom), generated rooms and your own `.obj` or `.fbx` files.
+  Underground Garage, Classroom), generated rooms and your own `.obj` or `.fbx` files (at most
+  64 MiB per file, 4 MiB per `.mtl` file and 1 million triangles).
+- **Textures in the 3D view**: 20 of the 24 built-in materials show a texture (1K colour maps from
+  ambientCG, CC0, see *License*); the others (glass, linoleum, audience) get a flat colour. Textures
+  only change the picture: the simulation uses the acoustic values of the materials.
+- **Edit the furniture in the 3D view**: switch the furniture of a preset or scene room on or off,
+  move, turn and remove single pieces with the mouse, reset them to the generator's layout. The
+  furniture, the sources and the receivers are drawn as 3D models. A hint line shows warnings
+  about the room file (for example that its material file lies on a network share and was not loaded).
 - **Room generator**: a regular polygon with 3 to 32 walls, material shares in percent per
   surface with placement rules, furniture, all reproducible from seeds. The presets are scenes
   of this generator.
@@ -52,7 +60,8 @@ State of phase 3:
   the state embeds it.
 - **Materials**: 24 built-in acoustic materials in 18 classes with absorption and scattering per
   band, a JSON format (`nowave-material`), a user folder for your own materials and an estimate
-  of the scattering from height or normal maps (PBR).
+  of the scattering from height or normal maps (PBR); the scattering of the 20 textured materials
+  was estimated from the height maps of their textures.
 - **Device choice**: automatic, a specific GPU or the CPU; a status line shows what ran.
 - **Plugin**: 3D room view with optional ray display, ray density and bounce settings,
   per-channel EQ, input and output gain, dry/wet.
@@ -139,43 +148,59 @@ target_link_libraries(app PRIVATE NoWave::core)   # C++20 library
 ### C++
 
 ```cpp
+// NoWave C++ example: the "studio" room preset, one CPU simulation pass, the IR length.
+// Linked against NoWave::core (installed SDK: examples/cpp, FetchContent: examples/fetchcontent).
 #include <nowave/nowave.hpp>
 
-#include <array>
-#include <span>
-#include <vector>
+#include <cstdio>
+#include <exception>
 
 int main()
 {
-    nowave::EngineConfig config;
-    config.sampleRate = 48000.0;
-    config.maxBlockSize = 512;
-    config.numSources = 1;
-    config.numReceivers = 2;
-    config.device = nowave::DeviceId::cpu(); // default: automatic() (GPU if there is one)
-    nowave::Engine engine(config);
+    try
+    {
+        nowave::EngineConfig config;             // 1 source, 1 receiver, 48 kHz
+        config.device = nowave::DeviceId::cpu(); // no GPU needed
+        nowave::Engine engine(config);
 
-    engine.setScene(nowave::RoomPresets::createMesh(nowave::RoomPresetId::Studio));
+        const auto preset = nowave::RoomPresets::fromKey("studio");
+        if (!preset)
+        {
+            std::fprintf(stderr, "room preset 'studio' not found\n");
+            return 1;
+        }
+        engine.setScene(nowave::RoomPresets::createMesh(*preset));
 
-    nowave::Emitter source;
-    source.position = { -2.0f, 1.5f, 0.0f };
-    source.direction = { 1.0f, 0.0f, 0.0f };
-    std::array<nowave::Emitter, 2> ears;
-    ears[0].position = { 2.0f, 1.5f, -0.1f };
-    ears[1].position = { 2.0f, 1.5f, 0.1f };
-    ears[0].direction = ears[1].direction = { -1.0f, 0.0f, 0.0f };
-    engine.setEmitters(std::span(&source, 1), ears);
+        // The plugin's default emitters: a vocal source and a cardioid microphone, 4 m apart.
+        const nowave::EmitterLayout layout = nowave::makeEmitterLayout(nowave::EmitterTypeSetup {});
+        if (!engine.setEmitters(layout.sources, layout.receivers))
+        {
+            std::fprintf(stderr, "invalid emitters\n");
+            return 1;
+        }
 
-    engine.prepare(48000.0, 512);
-    if (engine.simulate().status != nowave::SimulationStatus::Ready) // blocking, one pass
+        nowave::SimulationSettings settings; // fewer rays than the default: a quick example
+        settings.rays = 512;
+        settings.bounces = 8;
+        engine.setSettings(settings);
+
+        const nowave::SimulationResult result = engine.simulate(); // on the calling thread
+        if (result.status != nowave::SimulationStatus::Ready || !result.impulseResponses)
+        {
+            std::fprintf(stderr, "simulation failed: %s\n", result.error.c_str());
+            return 1;
+        }
+
+        const nowave::ImpulseResponseSet& irs = *result.impulseResponses;
+        std::printf("NoWave %s (C++): ir_length_samples=%d ir_seconds=%.3f\n", NOWAVE_VERSION_STRING,
+                    irs.length, irs.durationSeconds());
+        return irs.length > 0 ? 0 : 1;
+    }
+    catch (const std::exception& e)
+    {
+        std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
-
-    std::vector<float> in(512, 0.0f), left(512), right(512);
-    in[0] = 1.0f; // a unit impulse returns the impulse response
-    const float* inputs[] = { in.data() };
-    float* outputs[] = { left.data(), right.data() };
-    engine.process(inputs, outputs, 512); // real-time safe, no latency
-    return 0;
+    }
 }
 ```
 
@@ -186,40 +211,67 @@ running.
 ### C
 
 ```c
+/* NoWave C example: the "studio" room preset, one CPU simulation pass, the IR length.
+ * Built twice (examples/c/CMakeLists.txt): against NoWave::c (static) and NoWave::c_shared. */
 #include <nowave/nowave.h>
 
 #include <stdio.h>
 
+#ifndef NOWAVE_EXAMPLE_VARIANT
+#define NOWAVE_EXAMPLE_VARIANT "C"
+#endif
+
+static int fail(const char* what, nw_result result)
+{
+    fprintf(stderr, "%s: %s (%s)\n", what, nw_result_string(result), nw_last_error_message());
+    return 1;
+}
+
 int main(void)
 {
     nw_engine_config config;
+    nw_simulation_settings settings;
     nw_engine* engine = NULL;
-    nw_emitter source = { { -2.0f, 1.5f, 0.0f }, { 1.0f, 0.0f, 0.0f }, NW_PATTERN_OMNIDIRECTIONAL };
-    nw_emitter ears[2] = {
-        { { 2.0f, 1.5f, -0.1f }, { -1.0f, 0.0f, 0.0f }, NW_PATTERN_CARDIOID },
-        { { 2.0f, 1.5f, 0.1f }, { -1.0f, 0.0f, 0.0f }, NW_PATTERN_CARDIOID },
-    };
-    float in[512] = { 1.0f }, left[512], right[512];
-    const float* inputs[] = { in };
-    float* outputs[] = { left, right };
+    nw_result result;
+    size_t length = 0;
+    double seconds = 0.0;
+    int exit_code = 0;
 
-    nw_engine_config_init(&config);
-    config.num_sources = 1;
-    config.num_receivers = 2;
-    config.device = "cpu";
-    if (nw_engine_create(&config, &engine) != NW_OK
-        || nw_engine_load_room_preset(engine, "studio") != NW_OK
-        || nw_engine_set_emitters(engine, &source, 1, ears, 2) != NW_OK
-        || nw_engine_prepare(engine, config.sample_rate, config.max_block_size) != NW_OK
-        || nw_engine_simulate(engine) != NW_OK
-        || nw_engine_process(engine, inputs, outputs, 512) != NW_OK)
+    /* The plugin's default emitters: a vocal source and a cardioid microphone, 4 m apart and
+     * facing each other (positions in metres, directions need not be unit length). */
+    const nw_emitter source = { { -2.0f, 1.5f, 0.0f }, { 1.0f, 0.0f, 0.0f }, NW_PATTERN_CARDIOID };
+    const nw_emitter receiver = { { 2.0f, 1.5f, 0.0f }, { -1.0f, 0.0f, 0.0f }, NW_PATTERN_CARDIOID };
+
+    nw_engine_config_init(&config); /* 1 source, 1 receiver, 48 kHz */
+    config.device = "cpu";          /* no GPU needed */
+    result = nw_engine_create(&config, &engine);
+    if (result != NW_OK)
+        return fail("nw_engine_create", result);
+
+    nw_simulation_settings_init(&settings); /* fewer rays than the default: a quick example */
+    settings.rays = 512;
+    settings.bounces = 8;
+
+    if ((result = nw_engine_load_room_preset(engine, "studio")) != NW_OK)
+        exit_code = fail("nw_engine_load_room_preset", result);
+    else if ((result = nw_engine_set_emitters(engine, &source, 1, &receiver, 1)) != NW_OK)
+        exit_code = fail("nw_engine_set_emitters", result);
+    else if ((result = nw_engine_set_settings(engine, &settings)) != NW_OK)
+        exit_code = fail("nw_engine_set_settings", result);
+    else if ((result = nw_engine_simulate(engine)) != NW_OK) /* on the calling thread */
+        exit_code = fail("nw_engine_simulate", result);
+    else if ((result = nw_engine_get_ir(engine, 0, 0, NULL, 0, &length)) != NW_OK)
+        exit_code = fail("nw_engine_get_ir", result);
+    else
     {
-        fprintf(stderr, "NoWave %s: %s\n", nw_version_string(), nw_last_error_message());
-        nw_engine_destroy(engine);
-        return 1;
+        nw_engine_get_tail_seconds(engine, &seconds);
+        printf("NoWave %s (%s): ir_length_samples=%lu ir_seconds=%.3f\n", nw_version_string(),
+               NOWAVE_EXAMPLE_VARIANT, (unsigned long)length, seconds);
+        exit_code = length > 0 ? 0 : 1;
     }
+
     nw_engine_destroy(engine);
-    return 0;
+    return exit_code;
 }
 ```
 
@@ -490,6 +542,17 @@ for `nw_engine_set_scene()`; every change makes the build stale. The header
   limiter, so the output can clip.
 - **3D navigation**: hold the left mouse button and use **W/A/S/D** to move, **Space** to go up
   and **Ctrl** to go down.
+- **Furniture** (bar at the top of the 3D view): *Furniture* shows the furniture of a room preset
+  or scene or leaves the room empty (this also changes the sound). *Edit* switches to edit mode:
+  click a piece to select it, drag it over the floor to move it, **R** turns it by 15 degrees,
+  **Del** (or Backspace) removes it, **Esc** or a click on empty space clears the selection.
+  *Reset* puts every moved or removed piece back. For a room from an `.obj` or `.fbx` file the three
+  controls are off (hover them for the reason). Edits are part of the plugin state.
+- **Hint line**: a yellow line below that bar appears when the room file had problems that did not
+  stop it from loading (for example its material file lies on a network share and was not used);
+  the tooltip lists all hints.
+- **Sources and receivers** are drawn as models of their type (person, box, PA top, microphone, dummy
+  head, microphone pair) in the colour of their source group; a thin line shows the direction.
 
 Without a room, or until the first impulse response is ready, the dry signal passes. Until then
 the plugin reports the longest possible tail (10 s) to the host, so hosts that ask only once do
@@ -598,7 +661,7 @@ from Homebrew) it runs on the CPU.
 - **State.** The plugin state has a version (`stateFormat`, now 1) and embeds generated rooms.
   It reads states of NoWave 0.9.2, always saves format 1 and loads a state of a newer format as
   far as it understands it, with a warning in the log. Older versions may not read a state you
-  saved with 0.9.3.
+  saved with 0.9.4.
 
 ## Security notes
 
@@ -607,13 +670,15 @@ material and texture files. NoWave opens such files only from **local drives, by
 path**. Network paths (`\\server\...`, `//`), `\\?\` and `\\.\` paths, device names (`CON`,
 `NUL`, ...), alternate data streams and links that point outside are rejected, so opening a
 foreign preset does not start a network connection. A rejected material file leaves the default
-material; the editor does not show a warning for it yet. State files are checked for size and
-structure before they are parsed.
+material; the hint line of the 3D view says so for the material file of a room file. Room files
+are limited to 64 MiB (`.obj`, `.fbx`), 4 MiB (`.mtl`) and 1 million triangles, on every way a
+room is loaded; a larger file is rejected with a short message. State files are checked for size
+and structure before they are parsed.
 
 ## Releases
 
 *Actions, Build and publish release, Run workflow* builds for Windows, Linux and macOS. The tag
-(for example `v0.9.3`, also `v0.9.3-rc1`) must match the project version in `CMakeLists.txt`.
+(for example `v0.9.4`, also `v0.9.4-rc1`) must match the project version in `CMakeLists.txt`.
 The workflow publishes:
 
 - Windows: a ZIP, an installer (`.exe`) and an SDK ZIP.
@@ -634,7 +699,11 @@ packages it is used in, is listed in [`packaging/THIRD_PARTY.txt`](packaging/THI
 SheenBidi, GLEW with Mesa and Khronos notices), MoltenVK with the components inside it (cereal,
 SPIRV-Cross, SPIRV-Tools, SPIRV-Headers), Vulkan-Headers, volk, PFFFT, glm, tinyobjloader, ufbx,
 nlohmann/json and the notice for the pyroomacoustics data (MIT) behind the built-in absorption
-values. Every release package carries `THIRD_PARTY.txt` and all licence texts; the texts kept in the
+values. The 20 textures in the 3D view are colour maps from [ambientCG](https://ambientcg.com)
+under **CC0 1.0** (public domain dedication, no attribution required; the legal code is
+`packaging/licenses/CC0-1.0.txt`, the list and the download pins are in
+`resources/textures/manifest.json`). The 3D models of furniture, sources and receivers are
+generated by NoWave's own code. Every release package carries `THIRD_PARTY.txt` and all licence texts; the texts kept in the
 repository are in `packaging/licenses/`.
 
 ## About

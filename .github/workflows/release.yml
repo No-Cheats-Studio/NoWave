@@ -125,6 +125,7 @@ jobs:
           # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
           $licenses = @(
             'AudioUnitSDK-LICENSE.txt'
+            'CC0-1.0.txt'
             'GLEW-Mesa-Khronos-LICENSE.txt'
             'HarfBuzz-COPYING.txt'
             'JUCE-LICENSE.md'
@@ -191,6 +192,7 @@ jobs:
           # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
           $licenses = @(
             'AudioUnitSDK-LICENSE.txt'
+            'CC0-1.0.txt'
             'GLEW-Mesa-Khronos-LICENSE.txt'
             'HarfBuzz-COPYING.txt'
             'JUCE-LICENSE.md'
@@ -338,6 +340,7 @@ jobs:
           # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
           licenses=(
             AudioUnitSDK-LICENSE.txt
+            CC0-1.0.txt
             GLEW-Mesa-Khronos-LICENSE.txt
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
@@ -402,6 +405,7 @@ jobs:
           # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
           licenses=(
             AudioUnitSDK-LICENSE.txt
+            CC0-1.0.txt
             GLEW-Mesa-Khronos-LICENSE.txt
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
@@ -467,6 +471,7 @@ jobs:
           # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
           licenses=(
             AudioUnitSDK-LICENSE.txt
+            CC0-1.0.txt
             GLEW-Mesa-Khronos-LICENSE.txt
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
@@ -610,6 +615,7 @@ jobs:
           # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
           licenses=(
             AudioUnitSDK-LICENSE.txt
+            CC0-1.0.txt
             GLEW-Mesa-Khronos-LICENSE.txt
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
@@ -679,6 +685,7 @@ jobs:
           # Every file of packaging/licenses/, one by one (packaging/check_packaging.cmake).
           licenses=(
             AudioUnitSDK-LICENSE.txt
+            CC0-1.0.txt
             GLEW-Mesa-Khronos-LICENSE.txt
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md

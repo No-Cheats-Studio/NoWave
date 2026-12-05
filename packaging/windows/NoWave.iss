@@ -45,6 +45,7 @@ Source: "{#BuildDir}\VST3\NoWave.vst3\*"; DestDir: "{commoncf}\VST3\NoWave.vst3"
 Source: "{#SourceRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "{#PackagingDir}\THIRD_PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\AudioUnitSDK-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
+Source: "{#BundledLicenseDir}\CC0-1.0.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\GLEW-Mesa-Khronos-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\HarfBuzz-COPYING.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\JUCE-LICENSE.md"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion

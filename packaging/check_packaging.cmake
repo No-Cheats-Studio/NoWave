@@ -21,6 +21,10 @@
 #      (ci.yml too), the script keeps its Mach-O checks, THIRD_PARTY.txt names the SDK for MoltenVK.
 #   7. MoltenVK sub-components (P3-16): cereal, SPIRV-Cross, SPIRV-Tools and SPIRV-Headers, compiled
 #      into libMoltenVK.dylib, each have a text MoltenVK-<name>-LICENSE.txt and a THIRD_PARTY entry.
+#   8. Textures (P4-10): CC0-1.0.txt is the real legal code, THIRD_PARTY.txt has the texture entry
+#      (File: CC0-1.0.txt, used in the standalone), and check_textures.cmake passes on the tree.
+#   9. README (P4-10): the C++ and C code blocks of 'Use the library' equal examples/cpp/main.cpp and
+#      examples/c/main.c word for word.
 # -DNOWAVE_SOURCE_DIR=<dir> checks another tree (default: the tree of this script); the self-test
 # packaging/check_packaging_selftest.cmake runs it on broken copies.
 # Exit 0 = consistent; otherwise message(FATAL_ERROR) lists every finding with its file (exit 1).
@@ -322,6 +326,68 @@ Used in:[^
     endif()
 endforeach()
 
+# ------------------------------------------------------------- textures: CC0 (phase-4 plan P4-10)
+# The 20 colour maps in resources/textures are embedded in the plugin formats and the standalone
+# application (CC0 1.0, ambientCG). The licence text goes into every package through the list
+# check above (it is a file of packaging/licenses); here: it is the real text, THIRD_PARTY.txt names
+# it for the textures, and check_textures.cmake (manifest, hashes, licence field, sizes) is green.
+set(cc0_text_path "${root}/packaging/licenses/CC0-1.0.txt")
+if(NOT EXISTS "${cc0_text_path}")
+    finding("packaging/licenses: CC0-1.0.txt is missing, the textures in resources/textures are CC0 1.0 (P4-10)")
+else()
+    read_text("${cc0_text_path}" cc0_text)
+    string(LENGTH "${cc0_text}" cc0_length)
+    if(cc0_length LESS 6000 OR NOT cc0_text MATCHES "CC0 1\\.0 Universal" OR NOT cc0_text MATCHES "Statement of Purpose")
+        finding("packaging/licenses/CC0-1.0.txt: not the legal code of CC0 1.0 Universal (stub or wrong text)")
+    endif()
+endif()
+if(NOT third_party_MISSING)
+    if(NOT "
+${third_party}" MATCHES "
+File: *CC0-1\\.0\\.txt
+Used in:[^
+]*standalone")
+        finding("packaging/THIRD_PARTY.txt: the textures have no entry with File: CC0-1.0.txt and 'Used in' naming the standalone application (P4-10)")
+    endif()
+endif()
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/check_textures.cmake")
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" "-DNOWAVE_SOURCE_DIR=${root}" -P "${CMAKE_CURRENT_LIST_DIR}/check_textures.cmake"
+        RESULT_VARIABLE textures_rc
+        OUTPUT_VARIABLE textures_out
+        ERROR_VARIABLE textures_err)
+    if(NOT textures_rc EQUAL 0)
+        finding("resources/textures: check_textures.cmake failed (manifest, licence, hashes or sizes): ${textures_out}${textures_err}")
+    endif()
+else()
+    finding("packaging/check_textures.cmake: file not found")
+endif()
+
+# ------------------------------------------------------------------- README code = examples/
+# The two programs of the section "Use the library" (C++ and C) are the files examples/cpp/main.cpp
+# and examples/c/main.c, word for word (a README that shows code that does not build is a defect).
+read_text("${root}/README.md" readme)
+if(readme_MISSING)
+    finding("README.md: file not found")
+else()
+    foreach(example IN ITEMS "cpp|examples/cpp/main.cpp" "c|examples/c/main.c")
+        string(REPLACE "|" ";" example "${example}")
+        list(GET example 0 fence)
+        list(GET example 1 example_file)
+        read_text("${root}/${example_file}" example_text)
+        if(example_text_MISSING)
+            finding("${example_file}: file not found")
+            continue()
+        endif()
+        string(FIND "${readme}" "```${fence}
+${example_text}```
+" position)
+        if(position EQUAL -1)
+            finding("README.md: the ${fence} code block of 'Use the library' differs from ${example_file}")
+        endif()
+    endforeach()
+endif()
+
 # ------------------------------------------------------------------------ version and vendor
 read_text("${root}/CMakeLists.txt" top_level)
 read_text("${root}/packaging/linux/control" control)
@@ -409,4 +475,4 @@ if(finding_count GREATER 0)
     message(FATAL_ERROR "packaging consistency: ${finding_count} finding(s)\n  - ${text}")
 endif()
 message(STATUS "packaging consistency: OK (${license_count} licence texts, release.yml, NoWave.iss, "
-               "THIRD_PARTY.txt, control, install rules, macOS SDK MoltenVK, pinned actions)")
+               "THIRD_PARTY.txt, control, install rules, macOS SDK MoltenVK, textures CC0, README code, pinned actions)")
