@@ -4,6 +4,7 @@
 
 #include <nowave/generator/GeneratorLimits.h>
 #include <nowave/generator/SceneBuilder.h>
+#include <nowave/generator/SceneEdit.h>
 #include <nowave/generator/SceneJson.h>
 #include <nowave/scene/PathPolicy.h>
 #include <nowave/scene/RoomPresets.h>
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <string_view>
 
 namespace
 {
@@ -117,6 +119,53 @@ juce::String firstError(const std::vector<nowave::Diagnostic>& diagnostics)
             return juce::String::fromUTF8(diagnostic.message.c_str())
                    + (diagnostic.path.empty() ? juce::String() : " (" + juce::String::fromUTF8(diagnostic.path.c_str()) + ")");
     return "unknown error";
+}
+
+/**
+ * Hints of a built scene (F13a): its warnings, except "furnishing_disabled" (the switch is off on
+ * purpose; the overrides it keeps are not a problem).
+ */
+std::vector<juce::String> buildHints(const std::vector<nowave::Diagnostic>& warnings)
+{
+    std::vector<juce::String> hints;
+    for (const auto& warning : warnings)
+        if (warning.severity == nowave::Diagnostic::Severity::Warning && warning.code != "furnishing_disabled")
+            hints.push_back("The scene: " + juce::String::fromUTF8(warning.message.c_str()) + ".");
+    return hints;
+}
+
+/**
+ * Hints of a loaded room file (F13a). The OBJ loader's notice that PathPolicy refused the material
+ * library is explained for the network cases (an OBJ opened from a share, a link to one): the
+ * reason is protection, and the remedy is a local copy. Other warnings pass as they are.
+ */
+std::vector<juce::String> loaderHints(const std::vector<std::string>& warnings)
+{
+    static constexpr std::string_view kRefusedMtl = "The material library of the OBJ file is not used: ";
+    static constexpr std::array kNetworkProblems { nowave::PathProblem::NetworkPath, nowave::PathProblem::NetworkDrive,
+                                                   nowave::PathProblem::NetworkFileSystem,
+                                                   nowave::PathProblem::LinkOutside };
+    std::vector<juce::String> hints;
+    for (const auto& warning : warnings)
+    {
+        const bool network = std::any_of(kNetworkProblems.begin(), kNetworkProblems.end(), [&](auto problem) {
+            return warning == std::string(kRefusedMtl) + nowave::describe(problem) + ".";
+        });
+        if (network)
+            hints.push_back("The room's materials were not loaded: its material file (MTL) is on a network share or "
+                            "behind a link to one, and NoWave opens material files from local drives only, so that a "
+                            "room cannot make the computer connect to a foreign server. The room uses the default "
+                            "material; copy the room folder to a local drive to use its materials.");
+        else
+            hints.push_back(juce::String::fromUTF8(warning.c_str()));
+    }
+    return hints;
+}
+
+bool hasPiece(const std::vector<nowave::FurnitureInstance>* furniture, const std::string& id)
+{
+    return furniture != nullptr
+           && std::any_of(furniture->begin(), furniture->end(), [&](const auto& piece) { return piece.id == id; });
 }
 
 /** target = max(target, value) */
@@ -523,33 +572,69 @@ nowave::SimulationStatus NoWaveAudioProcessor::getSimulationStatus() const
 
 void NoWaveAudioProcessor::setRoomMesh(std::shared_ptr<const nowave::RoomMesh> mesh,
                                        const juce::String& sourceType,
-                                       const juce::String& identifier)
+                                       const juce::String& identifier,
+                                       const std::vector<std::string>& loaderWarnings)
+{
+    PreparedRoom room;
+    room.mesh = std::move(mesh);
+    room.hints = loaderHints(loaderWarnings);
+    switchRoom(std::move(room), sourceType, identifier, false);
+}
+
+void NoWaveAudioProcessor::switchRoom(PreparedRoom room, const juce::String& sourceType,
+                                      const juce::String& identifier, bool keepRoomSettings)
 {
     saveCurrentRoomAudioSettings();
-    restoreRoomAudioSettings(sourceType, identifier);
-    applyRoomMesh(std::move(mesh));
+    if (keepRoomSettings)
     {
-        const std::lock_guard<std::mutex> lock(roomMeshMutex);
-        roomProblem = juce::String();
+        // A preset becomes a scene (P4-Q4): the listener keeps every value, and an entry an older
+        // edit left under the scene's key must not bring back older values.
+        apvts.state.setProperty(nowave::StateProps::roomSourceType, sourceType, nullptr);
+        apvts.state.setProperty(nowave::StateProps::roomIdentifier, identifier, nullptr);
+        saveCurrentRoomAudioSettings();
     }
+    else
+        restoreRoomAudioSettings(sourceType, identifier);
+    applyRoom(std::move(room), {});
 
     apvts.state.setProperty(nowave::StateProps::roomSourceType, sourceType, nullptr);
     apvts.state.setProperty(nowave::StateProps::roomIdentifier, identifier, nullptr);
+    // Only the room changed (no parameter, unless room settings were restored): without this the
+    // host would not mark the project as changed.
+    updateHostDisplay(juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged(true));
 }
 
-void NoWaveAudioProcessor::applyRoomMesh(std::shared_ptr<const nowave::RoomMesh> mesh)
+void NoWaveAudioProcessor::applyRoom(PreparedRoom room, const juce::String& problem)
 {
     // The restored emitter positions reach the engine before the room, so the room is traced once.
     parameterBridge->push();
+    auto mesh = room.mesh;
     bool changed = false;
     {
         const std::lock_guard<std::mutex> lock(roomMeshMutex);
         changed = activeRoomMesh != mesh;
         activeRoomMesh = mesh;
+        roomScene = std::move(room.scene);
+        roomFurniture = std::move(room.furniture);
+        roomHints = std::move(room.hints);
+        roomProblem = problem;
+        ++roomGeneration;
     }
     if (changed)
         expectPass(); // another room is always traced (the scene pointer differs)
     bridge.engine().setScene(std::move(mesh));
+}
+
+juce::Result NoWaveAudioProcessor::buildRoom(const nowave::SceneDocument& scene, PreparedRoom& room)
+{
+    auto built = nowave::buildScene(scene);
+    if (!built.ok() || built.value->mesh == nullptr)
+        return juce::Result::fail(firstError(built.diagnostics));
+    room.mesh = std::move(built.value->mesh);
+    room.scene = std::make_shared<const nowave::SceneDocument>(scene);
+    room.furniture = std::make_shared<const std::vector<nowave::FurnitureInstance>>(std::move(built.value->furniture));
+    room.hints = buildHints(built.value->warnings);
+    return juce::Result::ok();
 }
 
 void NoWaveAudioProcessor::saveCurrentRoomAudioSettings()
@@ -629,9 +714,9 @@ juce::Result NoWaveAudioProcessor::setRoomScene(const nowave::SceneDocument& sce
 {
     try
     {
-        auto built = nowave::buildScene(scene);
-        if (!built.ok() || built.value->mesh == nullptr)
-            return juce::Result::fail("The scene cannot be built: " + firstError(built.diagnostics));
+        PreparedRoom room;
+        if (const auto built = buildRoom(scene, room); built.failed())
+            return juce::Result::fail("The scene cannot be built: " + built.getErrorMessage());
         auto json = std::make_shared<const std::string>(nowave::writeSceneJson(scene));
         if (json->size() > nowave::kSceneJsonMaxBytes)
             return juce::Result::fail("The scene is larger than 4 MiB and cannot be stored in the plugin state.");
@@ -639,7 +724,7 @@ juce::Result NoWaveAudioProcessor::setRoomScene(const nowave::SceneDocument& sce
             const std::lock_guard<std::mutex> lock(roomMeshMutex);
             roomSceneJson = std::move(json);
         }
-        setRoomMesh(std::move(built.value->mesh), nowave::state::roomTypeKey(RoomType::Scene), sceneIdentifier(scene));
+        switchRoom(std::move(room), nowave::state::roomTypeKey(RoomType::Scene), sceneIdentifier(scene), false);
         return juce::Result::ok();
     }
     catch (...)
@@ -648,10 +733,121 @@ juce::Result NoWaveAudioProcessor::setRoomScene(const nowave::SceneDocument& sce
     }
 }
 
+juce::Result NoWaveAudioProcessor::loadRoomPreset(nowave::RoomPresetId preset)
+{
+    try
+    {
+        const auto document = nowave::RoomPresets::sceneDocument(preset);
+        if (!document.ok())
+            return juce::Result::fail("The room preset cannot be loaded: " + firstError(document.diagnostics));
+        PreparedRoom room;
+        if (const auto built = buildRoom(*document.value, room); built.failed())
+            return juce::Result::fail("The room preset cannot be built: " + built.getErrorMessage());
+        switchRoom(std::move(room), nowave::state::roomTypeKey(RoomType::Preset), nowave::RoomPresets::toKey(preset),
+                   false);
+        return juce::Result::ok();
+    }
+    catch (...)
+    {
+        return juce::Result::fail("The room preset cannot be loaded (out of memory).");
+    }
+}
+
 std::shared_ptr<const nowave::RoomMesh> NoWaveAudioProcessor::getRoomMesh() const
 {
     const std::lock_guard<std::mutex> lock(roomMeshMutex);
     return activeRoomMesh;
+}
+
+nowave::RoomView NoWaveAudioProcessor::getRoomView() const
+{
+    nowave::RoomView view;
+    const std::lock_guard<std::mutex> lock(roomMeshMutex);
+    view.mesh = activeRoomMesh;
+    view.furniture = roomFurniture;
+    view.editable = roomScene != nullptr;
+    view.furnishingEnabled = roomScene != nullptr && roomScene->furnishing.enabled;
+    view.generation = roomGeneration;
+    view.hints = roomHints;
+    if (roomProblem.isNotEmpty())
+        view.hints.push_back(roomProblem + ".");
+    return view;
+}
+
+juce::Result NoWaveAudioProcessor::editRoom(const nowave::RoomEdit& edit)
+{
+    try
+    {
+        std::shared_ptr<const nowave::SceneDocument> current;
+        std::shared_ptr<const std::vector<nowave::FurnitureInstance>> furniture;
+        {
+            const std::lock_guard<std::mutex> lock(roomMeshMutex);
+            current = roomScene;
+            furniture = roomFurniture;
+        }
+        const auto type = nowave::state::roomTypeFromKey(
+                              apvts.state.getProperty(nowave::StateProps::roomSourceType).toString())
+                              .value_or(RoomType::None);
+        if (current == nullptr || (type != RoomType::Preset && type != RoomType::Scene))
+            return juce::Result::fail("Only the furniture of a room preset or a scene can be changed, not that of a "
+                                      "room file.");
+
+        nowave::SceneDocument document = *current;
+        switch (edit.kind)
+        {
+            case nowave::RoomEdit::Kind::Move:
+            case nowave::RoomEdit::Kind::Remove:
+            {
+                // Only pieces the room has: SceneEdit would keep an unknown id as an override.
+                if (!hasPiece(furniture.get(), edit.id))
+                    return juce::Result::fail("The room has no such piece of furniture.");
+                const auto changed = edit.kind == nowave::RoomEdit::Kind::Move
+                                         ? nowave::moveFurniture(document, edit.id, edit.transform)
+                                         : nowave::removeFurniture(document, edit.id);
+                if (!changed.ok())
+                    return juce::Result::fail("The furniture cannot be changed: " + firstError(changed.diagnostics));
+                break;
+            }
+            case nowave::RoomEdit::Kind::SetFurnishing:
+                document.furnishing.enabled = edit.enabled;
+                break;
+            case nowave::RoomEdit::Kind::Reset:
+                nowave::resetFurniture(document);
+                break;
+        }
+
+        // The canonical JSON is what the state stores: equal JSON means nothing to change (a
+        // preset stays a preset, invariant 2), and its size is the limit of the state.
+        auto json = std::make_shared<const std::string>(nowave::writeSceneJson(document));
+        if (*json == nowave::writeSceneJson(*current))
+            return juce::Result::ok();
+        if (json->size() > nowave::kSceneJsonMaxBytes)
+            return juce::Result::fail("The changed scene would be larger than 4 MiB and cannot be stored in the plugin "
+                                      "state.");
+        PreparedRoom room;
+        if (const auto built = buildRoom(document, room); built.failed())
+            return juce::Result::fail("The changed room cannot be built: " + built.getErrorMessage());
+
+        {
+            const std::lock_guard<std::mutex> lock(roomMeshMutex);
+            roomSceneJson = std::move(json);
+        }
+        if (type == RoomType::Preset)
+        {
+            // The first change of a preset: it becomes a scene, the room settings go with it.
+            switchRoom(std::move(room), nowave::state::roomTypeKey(RoomType::Scene), sceneIdentifier(document), true);
+            return juce::Result::ok();
+        }
+        // A scene: only the mesh changes; no room setting is saved or restored, so no parameter
+        // reaches the host, only the notice that the state changed.
+        applyRoom(std::move(room), {});
+        updateHostDisplay(juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged(true));
+        return juce::Result::ok();
+    }
+    catch (...)
+    {
+        return juce::Result::fail("The room cannot be changed (out of memory).");
+    }
 }
 
 std::shared_ptr<const std::vector<nowave::RaySegment>>
@@ -667,14 +863,23 @@ void NoWaveAudioProcessor::restoreRoomFromState()
 
     const auto type = nowave::state::roomTypeFromKey(sourceType).value_or(RoomType::None);
 
-    std::shared_ptr<const nowave::RoomMesh> restored;
+    PreparedRoom restored;
     juce::String problem;  // short reason without a path, for getRoomProblem()
     try
     {
         if (type == RoomType::Preset)
         {
+            // The preset's scene document, built once (the mesh of RoomPresets::createMesh): the
+            // room is editable and its furniture known (P4-05b).
             if (const auto presetId = nowave::RoomPresets::fromKey(identifier.toStdString()))
-                restored = nowave::RoomPresets::createMesh(*presetId);
+            {
+                const auto document = nowave::RoomPresets::sceneDocument(*presetId);
+                if (!document.ok() || buildRoom(*document.value, restored).failed())
+                {
+                    restored = {};
+                    problem = "The room preset of the state cannot be built";
+                }
+            }
             else
                 problem = "The room preset of the state is unknown";
         }
@@ -698,7 +903,10 @@ void NoWaveAudioProcessor::restoreRoomFromState()
                 for (const auto& warning : result.warnings)
                     juce::Logger::writeToLog("NoWave: " + juce::String::fromUTF8(warning.c_str()));
                 if (result.success)
-                    restored = result.mesh;
+                {
+                    restored.mesh = result.mesh;
+                    restored.hints = loaderHints(result.warnings);
+                }
                 else
                     problem = "The room file of the state could not be read";
             }
@@ -718,26 +926,25 @@ void NoWaveAudioProcessor::restoreRoomFromState()
                 juce::Logger::writeToLog("NoWave: The scene of the state cannot be read: " + firstError(parsed.diagnostics));
                 problem = "The room scene of the state cannot be read";
             }
-            else if (auto built = nowave::buildScene(*parsed.value); built.ok() && built.value->mesh != nullptr)
-                restored = std::move(built.value->mesh);
-            else
+            // Built, the document with its overrides becomes the room's (P4-Q4): the furniture
+            // stands where it was saved and the room can be edited on.
+            else if (const auto built = buildRoom(*parsed.value, restored); built.failed())
             {
-                juce::Logger::writeToLog("NoWave: The scene of the state cannot be built: " + firstError(built.diagnostics));
+                restored = {};
+                juce::Logger::writeToLog("NoWave: The scene of the state cannot be built: " + built.getErrorMessage());
                 problem = "The room scene of the state cannot be built";
             }
         }
     }
     catch (...)
     {
-        restored = nullptr; // e.g. a path the file system rejects: no room, no exception to the host
+        restored = {}; // e.g. a path the file system rejects: no room, no exception to the host
         juce::Logger::writeToLog("NoWave: The room of the state cannot be loaded.");
         problem = "The room of the state cannot be loaded";
     }
 
     restoreRoomAudioSettings(sourceType, identifier);
-    applyRoomMesh(std::move(restored));
-    const std::lock_guard<std::mutex> lock(roomMeshMutex);
-    roomProblem = problem;
+    applyRoom(std::move(restored), problem);
 }
 
 juce::String NoWaveAudioProcessor::getRoomProblem() const

@@ -151,17 +151,21 @@ void NoWaveAudioProcessorEditor::loadRoomFromFile(const juce::File& file)
         return;
     }
 
-    audioProcessor.setRoomMesh(result.mesh, "file", file.getFullPathName());
+    audioProcessor.setRoomMesh(result.mesh, "file", file.getFullPathName(), result.warnings);
     startScreen.setStatusMessage("", false);
     showRoomView(result.mesh);
 }
 
 void NoWaveAudioProcessorEditor::loadRoomPreset(nowave::RoomPresetId presetId)
 {
-    auto mesh = nowave::RoomPresets::createMesh(presetId);
-    audioProcessor.setRoomMesh(mesh, "preset", nowave::RoomPresets::toKey(presetId));
+    // The processor builds the preset's scene, so its furniture can be edited (P4-05b).
+    if (const auto loaded = audioProcessor.loadRoomPreset(presetId); loaded.failed())
+    {
+        startScreen.setStatusMessage(loaded.getErrorMessage(), true);
+        return;
+    }
     startScreen.setStatusMessage("", false);
-    showRoomView(std::move(mesh));
+    showRoomView(audioProcessor.getRoomMesh());
 }
 
 void NoWaveAudioProcessorEditor::showRoomView(std::shared_ptr<const nowave::RoomMesh> mesh)

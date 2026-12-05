@@ -4,6 +4,8 @@
 #include "parameters/ParameterLayout.h"
 
 #include <nowave/juce/EngineAudioBridge.h>
+#include <nowave/generator/RoomPresets.h>
+#include <nowave/generator/SceneBuilder.h>
 #include <nowave/generator/SceneDocument.h>
 #include <nowave/juce/ParameterBridge.h>
 #include <nowave/scene/RoomMesh.h>
@@ -18,6 +20,42 @@
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace nowave
+{
+/**
+ * The room as the editor shows it (P4-05b): one consistent snapshot, taken under one lock.
+ * `generation` grows with every change of the room (another room, an applied state, a furniture
+ * edit), so a viewport that polls it uploads only after a change.
+ */
+struct RoomView
+{
+    std::shared_ptr<const RoomMesh> mesh;                            // nullptr: no room
+    std::shared_ptr<const std::vector<FurnitureInstance>> furniture; // nullptr: not editable
+    bool editable = false;          // a preset or a scene; room files (OBJ/FBX) are not
+    bool furnishingEnabled = false; // the furnishing switch of the scene (false if not editable)
+    std::uint64_t generation = 0;
+    /** Short English notes for the hint line (F13a): loader and build warnings, the room problem. No paths. */
+    std::vector<juce::String> hints;
+};
+
+/** One furniture change from the editor (P4-05b; adding pieces comes in phase 5). */
+struct RoomEdit
+{
+    enum class Kind
+    {
+        Move,          // id, transform
+        Remove,        // id
+        SetFurnishing, // enabled: the furnishing switch; overrides stay in the scene while it is off
+        Reset          // drops every override (moved and removed pieces are back as generated)
+    };
+
+    Kind kind = Kind::Move;
+    std::string id; // a piece of RoomView::furniture (Move, Remove)
+    FurnitureTransform transform;
+    bool enabled = true;
+};
+} // namespace nowave
 
 // Not final: the standalone's render processor derives from it to hold the message manager lock
 // while it is deleted on the render thread (src/standalone/StandaloneHost.cpp, P3-13).
@@ -116,7 +154,8 @@ public:
     /**
      * Why the room of the last loaded state is missing (refused path, unreadable file or scene,
      * unknown preset), as a short text without paths; empty when the state had a room or none.
-     * Cleared by setRoomMesh/setRoomScene. OfflineRenderer::RoomProblem for NoWave processors
+     * Cleared when another room is set (setRoomMesh, setRoomScene, loadRoomPreset). Also the last
+     * hint of getRoomView(). OfflineRenderer::RoomProblem for NoWave processors
      * (other processors: empty).
      */
     juce::String getRoomProblem() const;
@@ -138,19 +177,69 @@ public:
     bool isDeviceFallbackActive() const;
     nowave::SimulationStatus getSimulationStatus() const;
 
+    /**
+     * Message thread. Makes a mesh the room (a room file, or any mesh of a caller): the room
+     * settings of the previous room are saved and those stored for (sourceType, identifier) are
+     * restored. Such a room has no scene document and cannot be edited; `loaderWarnings`
+     * (SceneLoadResult::warnings of a room file) become hints of the RoomView. Tells the host that
+     * the state changed.
+     */
     void setRoomMesh(std::shared_ptr<const nowave::RoomMesh> mesh,
                      const juce::String& sourceType,
-                     const juce::String& identifier);
+                     const juce::String& identifier,
+                     const std::vector<std::string>& loaderWarnings = {});
     /**
      * Message thread. Builds the scene (buildScene, built-in materials plus the scene's own) and
      * makes it the room, type "scene" with the scene name as identifier; the state embeds its
      * canonical JSON (writeSceneJson). On failure the room stays and the result names the error.
      */
     juce::Result setRoomScene(const nowave::SceneDocument& scene);
+    /**
+     * Message thread. Makes a built-in preset the room, type "preset" with its key. The preset's
+     * scene document is built once (RoomPresets::sceneDocument + buildScene: the mesh of
+     * RoomPresets::createMesh), so its furniture is known and editRoom can change it. On failure
+     * the room stays.
+     */
+    juce::Result loadRoomPreset(nowave::RoomPresetId preset);
     std::shared_ptr<const nowave::RoomMesh> getRoomMesh() const;
+
+    /** Any thread (the editor polls it): mesh, furniture, switch, generation and hints of the room. */
+    nowave::RoomView getRoomView() const;
+    /**
+     * Message thread only. Changes the furniture of a preset or scene room through SceneEdit, then
+     * buildScene (at most kMaxSceneTriangles) and the 4-MiB JSON limit of the state. The first
+     * change of a preset makes it a scene (type "scene", the scene name as identifier; the room
+     * settings move to the new key unchanged). Later changes only swap the mesh: no room setting
+     * is saved or restored. Each change raises the generation and tells the host that the state
+     * changed (non-parameter state). Fails without any change for a room file, no room, an id that
+     * is not in RoomView::furniture, an argument out of range or a room that cannot be built. An
+     * edit that leaves the scene as it was succeeds without any change (a preset stays a preset).
+     * Runs buildScene on the calling thread (measured: see the furniture tests).
+     */
+    juce::Result editRoom(const nowave::RoomEdit& edit);
 
 private:
     using Setup = nowave::juce_adapter::ParameterBridge::Setup;
+
+    /** A room to be made current: the mesh and, for presets and scenes, document and furniture. */
+    struct PreparedRoom
+    {
+        std::shared_ptr<const nowave::RoomMesh> mesh;
+        std::shared_ptr<const nowave::SceneDocument> scene; // nullptr: not editable
+        std::shared_ptr<const std::vector<nowave::FurnitureInstance>> furniture;
+        std::vector<juce::String> hints;
+    };
+
+    /** buildScene of `scene` into `room`; the first error (English, no path) on failure. */
+    static juce::Result buildRoom(const nowave::SceneDocument& scene, PreparedRoom& room);
+    /**
+     * Another room (setRoomMesh, setRoomScene, loadRoomPreset, the first edit of a preset): saves
+     * the room settings of the old room, then either restores those of the new key or, with
+     * `keepRoomSettings`, stores the current values under the new key; applies the room, sets the
+     * room type and identifier and tells the host.
+     */
+    void switchRoom(PreparedRoom room, const juce::String& sourceType, const juce::String& identifier,
+                    bool keepRoomSettings);
 
     nowave::juce_adapter::BusChannels hostBusChannels() const;
     void storeSidechainChannels(const nowave::juce_adapter::BusChannels& buses) noexcept;
@@ -166,7 +255,11 @@ private:
     void restoreRoomAudioSettings(const juce::String& sourceType,
                                   const juce::String& identifier);
 
-    void applyRoomMesh(std::shared_ptr<const nowave::RoomMesh> mesh);
+    /**
+     * Hands the room to the engine and stores mesh, document, furniture, hints and `problem` in one
+     * step under roomMeshMutex (getRoomView never sees half a change); raises the generation.
+     */
+    void applyRoom(PreparedRoom room, const juce::String& problem);
 
     juce::AudioProcessorValueTreeState apvts;
     nowave::ParameterPointers params;
@@ -182,6 +275,12 @@ private:
     // JSON of the scene room (roomMeshMutex); written to the state only while the room type is
     // "scene".
     std::shared_ptr<const std::string> roomSceneJson;
+    // The room's scene document and furniture (roomMeshMutex; nullptr for room files and no
+    // room), its hints and the generation of getRoomView() (P4-05b).
+    std::shared_ptr<const nowave::SceneDocument> roomScene;
+    std::shared_ptr<const std::vector<nowave::FurnitureInstance>> roomFurniture;
+    std::vector<juce::String> roomHints;
+    std::uint64_t roomGeneration = 0;
     nowave::DeviceId deviceWish = nowave::DeviceId::automatic(); // message thread
 
     // Host widths of the sidechain buses 1..3 (prepareToPlay, processorLayoutsChanged), read by
