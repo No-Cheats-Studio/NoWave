@@ -19,22 +19,31 @@ constexpr double kRate = 48000.0;
 constexpr double kTail = 0.25;
 constexpr int kInputLength = 3000;  // not a multiple of the block size on purpose
 
+// What a test processor saw. It lives in the fixture, because render() owns the processor and
+// destroys it before it returns; reading the processor afterwards would read freed memory.
+struct Probe
+{
+    bool nonRealtimeAtPrepare = false;
+    int released = 0;
+};
+
 class TestProcessor : public juce::AudioProcessor
 {
 public:
-    TestProcessor()
+    explicit TestProcessor(Probe& probeToFill)
         : AudioProcessor(BusesProperties()
                              .withInput("Main", juce::AudioChannelSet::stereo(), true)
                              .withInput("SC1", juce::AudioChannelSet::stereo(), false)
                              .withInput("SC2", juce::AudioChannelSet::stereo(), false)
                              .withInput("SC3", juce::AudioChannelSet::stereo(), false)
-                             .withOutput("Out", juce::AudioChannelSet::stereo(), true))
+                             .withOutput("Out", juce::AudioChannelSet::stereo(), true)),
+          probe(probeToFill)
     {
     }
 
     const juce::String getName() const override { return "Test"; }
-    void prepareToPlay(double, int) override { nonRealtimeAtPrepare = isNonRealtime(); }
-    void releaseResources() override { ++released; }
+    void prepareToPlay(double, int) override { probe.nonRealtimeAtPrepare = isNonRealtime(); }
+    void releaseResources() override { ++probe.released; }
     bool isBusesLayoutSupported(const BusesLayout& layout) const override
     {
         const auto out = layout.getMainOutputChannelSet();
@@ -72,8 +81,8 @@ public:
     void getStateInformation(juce::MemoryBlock&) override {}
     void setStateInformation(const void*, int) override {}
 
-    bool nonRealtimeAtPrepare = false;
-    int released = 0;
+private:
+    Probe& probe;
 };
 
 // Folder that disappears with the test.
@@ -138,15 +147,14 @@ struct Fixture
     std::atomic<bool> cancel { false };
     int waits = 0;
     bool waitResult = true;
-    TestProcessor* last = nullptr;
+    Probe last;  // what the processor created last saw
 
     OfflineRenderer makeRenderer()
     {
         return OfflineRenderer(
             [this] {
-                auto processor = std::make_unique<TestProcessor>();
-                last = processor.get();
-                return std::unique_ptr<juce::AudioProcessor>(std::move(processor));
+                last = Probe {};
+                return std::unique_ptr<juce::AudioProcessor>(std::make_unique<TestProcessor>(last));
             },
             [this](juce::AudioProcessor&, std::chrono::milliseconds, const std::atomic<bool>&) {
                 ++waits;
@@ -176,8 +184,8 @@ TEST_CASE("Offline render: length is input plus tail and samples are 0.5 x main 
     CHECK(result.samplesWritten == kInputLength + kTailSamples);
     CHECK(result.tailUsed == kTail);
     CHECK(f.waits == 1);
-    CHECK(f.last->nonRealtimeAtPrepare);
-    CHECK(f.last->released == 1);
+    CHECK(f.last.nonRealtimeAtPrepare);
+    CHECK(f.last.released == 1);
     REQUIRE_FALSE(progress.empty());
     CHECK(progress.back() == 1.0);
     CHECK(std::is_sorted(progress.begin(), progress.end()));
@@ -279,7 +287,7 @@ TEST_CASE("Offline render: cancel leaves no output file", "[offline]")
     CHECK(result.error == "Cancelled");
     CHECK_FALSE(job.output.exists());
     CHECK(f.temp.count() == filesBefore);  // no temporary file either
-    CHECK(f.last->released == 1);
+    CHECK(f.last.released == 1);
 }
 
 TEST_CASE("Offline render: batch of three files gives three outputs", "[offline]")
@@ -366,7 +374,7 @@ TEST_CASE("Offline render: errors are short messages and leave no output", "[off
     {
         f.waitResult = false;
         CHECK(renderer.render(job, {}, f.cancel).error.contains("not ready"));
-        CHECK(f.last->released == 1);
+        CHECK(f.last.released == 1);
     }
     SECTION("output is also an input")
     {
