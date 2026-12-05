@@ -44,6 +44,8 @@ uniform mat4 uMvp;
 uniform mat4 uModel;
 uniform int uRayMode;
 uniform float uPointScale;
+uniform int uFaceCull; // 0 off; +1 / -1 keep what faces the eye if the counter-clockwise normal aNormal looks to / away from it (room wireframe)
+uniform vec3 uEye;
 
 out vec3 vNormal;
 out float vRayEnergy;
@@ -53,6 +55,8 @@ void main()
     vNormal = mat3(uModel) * aNormal;
     vRayEnergy = aRayEnergy;
     gl_Position = uMvp * vec4(aPosition, 1.0);
+    if (uFaceCull != 0 && dot(aNormal, uEye - aPosition) * float(uFaceCull) <= 0.0)
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0); // outside the clip volume: the whole segment is clipped
     if (uRayMode == 2 || uRayMode == 4)
         gl_PointSize = clamp(uPointScale / gl_Position.w, 2.0, 120.0);
 }
@@ -873,6 +877,8 @@ void Viewport3DComponent::newOpenGLContextCreated()
         uUseLightingLoc = glGetUniformLocation(shader->getProgramID(), "uUseLighting");
         uRayModeLoc = glGetUniformLocation(shader->getProgramID(), "uRayMode");
         uPointScaleLoc = glGetUniformLocation(shader->getProgramID(), "uPointScale");
+        uFaceCullLoc = glGetUniformLocation(shader->getProgramID(), "uFaceCull");
+        uEyeLoc = glGetUniformLocation(shader->getProgramID(), "uEye");
 
         std::array<float, 15> ramp {};
         for (size_t i = 0; i < 5; ++i)
@@ -1015,6 +1021,17 @@ void Viewport3DComponent::uploadPendingMeshIfNeeded()
     roomVertexCount = 0;
     roomOpaqueCount = 0;
     roomCulling = 0;
+    if (wireVbo != 0)
+    {
+        glDeleteBuffers(1, &wireVbo);
+        wireVbo = 0;
+    }
+    if (wireVao != 0)
+    {
+        glDeleteVertexArrays(1, &wireVao);
+        wireVao = 0;
+    }
+    wireVertexCount = 0;
 
     if (meshCopy == nullptr || !meshCopy->isValid())
     {
@@ -1118,6 +1135,28 @@ void Viewport3DComponent::uploadPendingMeshIfNeeded()
                  GL_STATIC_DRAW);
     setDrawVertexAttributes();
     glBindVertexArray(0);
+
+    // Wireframe: only the polygon edges of the same triangles, not the diagonals of a wall's
+    // triangulation (P4-07-E3). Each segment carries the normal of its triangle, the overlay
+    // shader culls it with that face (doll's house, like the surfaces).
+    const std::vector<viewport::WireVertex> wire = viewport::buildRoomWireframe(vertices);
+    if (!wire.empty())
+    {
+        std::vector<GLVertex> wireVertices;
+        wireVertices.reserve(wire.size());
+        for (const viewport::WireVertex& v : wire)
+            wireVertices.push_back({ v.position.x, v.position.y, v.position.z, v.faceNormal.x, v.faceNormal.y,
+                                     v.faceNormal.z, 1.0f });
+        wireVertexCount = static_cast<GLsizei>(wireVertices.size());
+        glGenVertexArrays(1, &wireVao);
+        glGenBuffers(1, &wireVbo);
+        glBindVertexArray(wireVao);
+        glBindBuffer(GL_ARRAY_BUFFER, wireVbo);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(wireVertices.size() * sizeof(GLVertex)),
+                     wireVertices.data(), GL_STATIC_DRAW);
+        setGlVertexAttributes();
+        glBindVertexArray(0);
+    }
 }
 
 void Viewport3DComponent::uploadEmittersIfNeeded()
@@ -1480,6 +1519,8 @@ void Viewport3DComponent::destroyBuffers()
     };
     release(roomVao, roomVbo);
     roomVertexCount = roomOpaqueCount = 0;
+    release(wireVao, wireVbo);
+    wireVertexCount = 0;
     release(emitterVao, emitterVbo);
     emitterVertexCount = 0;
     release(lineVao, lineVbo);
@@ -1672,12 +1713,16 @@ void Viewport3DComponent::drawScene(int width, int height)
             const glm::vec3 wire = palette::rgb(palette::argb::roomWireframe);
             glUniform3f(uColorLoc, wire.r, wire.g, wire.b);
             glUniform1f(uAlphaLoc, 0.45f);
-            cullRoom(true);
-            glBindVertexArray(roomVao);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-            glDrawArrays(GL_TRIANGLES, 0, roomVertexCount);
-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-            cullRoom(false);
+            if (wireVao != 0 && wireVertexCount > 0)
+            {
+                // Polygon edges as lines, culled with their face in the shader (roomCulling 1: the
+                // counter-clockwise side is the front, 2: the clockwise side).
+                glUniform1i(uFaceCullLoc, roomCulling == 0 ? 0 : (roomCulling == 1 ? 1 : -1));
+                glUniform3f(uEyeLoc, pose.position.x, pose.position.y, pose.position.z);
+                glBindVertexArray(wireVao);
+                glDrawArrays(GL_LINES, 0, wireVertexCount);
+                glUniform1i(uFaceCullLoc, 0);
+            }
         }
         if (furniture != nullptr && furniture->selection.has_value() && outlineVao != 0)
         {

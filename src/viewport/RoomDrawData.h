@@ -20,7 +20,9 @@
 #include <nowave/generator/SceneBuilder.h>
 #include <nowave/scene/RoomMesh.h>
 
+#include <cstddef>
 #include <span>
+#include <vector>
 
 namespace nowave::viewport
 {
@@ -42,4 +44,25 @@ enum class RoomFacing
  * index outside the mesh do not vote (an invalid mesh is Unknown).
  */
 RoomFacing roomFacing(const RoomMesh& mesh);
+
+/** End point of a wireframe line segment (two consecutive vertices form one segment). */
+struct WireVertex
+{
+    glm::vec3 position { 0.0f };
+    glm::vec3 faceNormal { 0.0f, 1.0f, 0.0f }; // unit counter-clockwise normal of the triangle the edge belongs to
+};
+
+/**
+ * Wireframe of a room (P4-09, P4-07-E3): the polygon edges of `triangles` (3 vertices per
+ * triangle, as DrawBatch::vertices) without the inner edges of coplanar neighbours, i.e. the
+ * diagonals the triangulation of a wall adds. An edge is dropped when exactly two triangles share
+ * it (end points equal on a 0.1 mm grid) and they lie in one plane (normals within 0.5 degrees, same
+ * side) with the same look (layer, tile size, tint). Kept: boundary and non-manifold edges, edges
+ * between triangles of different planes (each owner emits it, so the viewport can cull it with its
+ * face) and the shared edge of coplanar triangles of different look (emitted once).
+ * Degenerate triangles give no edge. Above kMaxWireframeFilterTriangles triangles the matching is
+ * skipped (memory) and every edge of every triangle is returned.
+ */
+inline constexpr std::size_t kMaxWireframeFilterTriangles = 200'000;
+std::vector<WireVertex> buildRoomWireframe(std::span<const DrawVertex> triangles);
 } // namespace nowave::viewport

@@ -45,7 +45,10 @@ constexpr uint32_t rayPath = receiver;
 // 3D models (P4-07): the parts of tint (1, 1, 1, 1) of a source model and its direction line take
 // the colour of its source group (main input, sidechains 1..3; the marker colours since P3-12),
 // receiver models and their lines take `receiver`. kMaxSourceGroups (EmitterLayout.h) is 4.
-constexpr uint32_t sourceGroups[4] { source, accentSky, accentViolet, error };
+// Sidechain 1 is lime (P4-09, P4-07-E2): the former accentSky (#38BDF8) sat too close to the
+// receiver cyan (#22D3EE), so a source could be mistaken for the listener.
+constexpr uint32_t sourceGroupLime = 0xffa3e635;
+constexpr uint32_t sourceGroups[4] { source, sourceGroupLime, accentViolet, error };
 constexpr uint32_t selection = 0xfffacc15; // the selected piece of furniture in edit mode
 constexpr uint32_t warning = 0xfffbbf24;   // the hint line of the editor (F13a)
 

@@ -295,6 +295,8 @@ private:
     GLint uUseLightingLoc { -1 };
     GLint uRayModeLoc { -1 };
     GLint uPointScaleLoc { -1 };
+    GLint uFaceCullLoc { -1 };
+    GLint uEyeLoc { -1 };
     GLint roomMvpLoc { -1 };
     GLint roomModelLoc { -1 };
     GLint roomNormalLoc { -1 };
@@ -314,6 +316,9 @@ private:
     GLuint lineVao { 0 };
     GLuint lineVbo { 0 };
     std::vector<glm::vec3> lineColours;
+    GLuint wireVao { 0 }; // polygon edges of the room (viewport::buildRoomWireframe), GLVertex layout
+    GLuint wireVbo { 0 };
+    GLsizei wireVertexCount { 0 };
     GLuint outlineVao { 0 };
     GLuint outlineVbo { 0 };
     GLsizei outlineVertexCount { 0 };

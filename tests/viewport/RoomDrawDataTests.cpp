@@ -4,12 +4,17 @@
 
 #include "viewport/RoomDrawData.h"
 
+#include <glm/geometric.hpp>
+#include <glm/trigonometric.hpp>
+
 #include <nowave/generator/RoomPresets.h>
 #include <nowave/material/MaterialLibrary.h>
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -252,5 +257,173 @@ TEST_CASE("Room facing: every preset faces inward, turned around outward", "[vie
         for (auto& triangle : flipped.triangles)
             std::swap(triangle.i1, triangle.i2);
         CHECK(roomFacing(flipped) == RoomFacing::Outward);
+    }
+}
+
+// ---- Wireframe: polygon edges without the diagonals of the triangulation (P4-09, P4-07-E3) ----
+
+namespace
+{
+using nowave::viewport::DrawVertex;
+using nowave::viewport::WireVertex;
+
+DrawVertex vertexAt(float x, float y, float z, float layer = 0.0f)
+{
+    DrawVertex vertex;
+    vertex.position = { x, y, z };
+    vertex.layer = layer;
+    return vertex;
+}
+
+/** A w x h grid of unit cells in the plane z = 0 (counter-clockwise seen from +z), two triangles each. */
+std::vector<DrawVertex> gridWall(int w, int h, float layer = 0.0f)
+{
+    std::vector<DrawVertex> triangles;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+        {
+            const auto fx = static_cast<float>(x);
+            const auto fy = static_cast<float>(y);
+            const DrawVertex a = vertexAt(fx, fy, 0, layer), b = vertexAt(fx + 1, fy, 0, layer),
+                             c = vertexAt(fx + 1, fy + 1, 0, layer), d = vertexAt(fx, fy + 1, 0, layer);
+            for (const DrawVertex& v : { a, b, c, a, c, d })
+                triangles.push_back(v);
+        }
+    return triangles;
+}
+
+/** Number of segments between the points p and q (either direction). */
+int segmentsBetween(const std::vector<WireVertex>& lines, glm::vec3 p, glm::vec3 q)
+{
+    int n = 0;
+    for (std::size_t i = 0; i + 1 < lines.size(); i += 2)
+        n += (lines[i].position == p && lines[i + 1].position == q) || (lines[i].position == q && lines[i + 1].position == p);
+    return n;
+}
+} // namespace
+
+TEST_CASE("Wireframe: a flat wall of many triangles keeps only its outline", "[viewport][wireframe]")
+{
+    using nowave::viewport::buildRoomWireframe;
+    // 3 x 3 cells = 18 triangles: 12 boundary edges, the 21 inner edges (grid lines and diagonals) go.
+    const auto lines = buildRoomWireframe(gridWall(3, 3));
+    CHECK(lines.size() == 2 * 12);
+    CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 1, 1, 0 }) == 0); // a diagonal
+    CHECK(segmentsBetween(lines, { 1, 0, 0 }, { 1, 1, 0 }) == 0); // an inner grid line (the unit cell edge)
+    CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 1, 0, 0 }) == 1); // boundary edges stay, once
+    CHECK(segmentsBetween(lines, { 3, 2, 0 }, { 3, 3, 0 }) == 1);
+    for (const WireVertex& v : lines)
+        CHECK(v.faceNormal == glm::vec3(0.0f, 0.0f, 1.0f));
+}
+
+TEST_CASE("Wireframe: edges between different planes stay once per face, coplanar ones with another look once", "[viewport][wireframe]")
+{
+    using nowave::viewport::buildRoomWireframe;
+    SECTION("a cube: 12 edges for each of the two faces, no face diagonal, every segment with the normal of its face")
+    {
+        const RoomMesh mesh = cube({ true, true, true, true, true, true });
+        TextureAssignment textures;
+        const DrawBatch batch = nowave::viewport::buildRoomDrawData(mesh, {}, textures);
+        const auto lines = buildRoomWireframe(batch.vertices);
+        CHECK(lines.size() == 2 * 24);
+        CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 0, 1, 1 }) == 0);
+        CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 1, 1, 0 }) == 0);
+        CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 0, 0, 1 }) == 2); // the edge of the -x and the -y face
+        for (std::size_t i = 0; i < lines.size(); i += 2)
+        {
+            CHECK(glm::length(lines[i].faceNormal) == Catch::Approx(1.0f));
+            CHECK(lines[i].faceNormal == lines[i + 1].faceNormal);
+            // Inward faces: the normal looks at the centre of the cube from the middle of the segment.
+            const glm::vec3 middle = 0.5f * (lines[i].position + lines[i + 1].position);
+            CHECK(glm::dot(lines[i].faceNormal, glm::vec3(0.5f) - middle) > 0.0f);
+        }
+    }
+    SECTION("two coplanar cells of different materials: the seam between them is drawn once")
+    {
+        const RoomMesh mesh = quads(2); // plaster, glass_window
+        TextureAssignment textures;
+        const DrawBatch batch = nowave::viewport::buildRoomDrawData(mesh, {}, textures);
+        const auto lines = buildRoomWireframe(batch.vertices);
+        CHECK(lines.size() == 2 * 7); // 6 outline edges + the seam
+        CHECK(segmentsBetween(lines, { 1, 0, 0 }, { 1, 1, 0 }) == 1);
+        CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 1, 1, 0 }) == 0);
+    }
+    SECTION("two coplanar cells of one material: no seam")
+    {
+        RoomMesh mesh = quads(2);
+        for (auto& triangle : mesh.triangles)
+            triangle.materialId = 0;
+        TextureAssignment textures;
+        const DrawBatch batch = nowave::viewport::buildRoomDrawData(mesh, {}, textures);
+        CHECK(buildRoomWireframe(batch.vertices).size() == 2 * 6);
+    }
+    SECTION("a fold of 5 degrees keeps the shared edge for both faces, a fold of 0.1 degrees does not")
+    {
+        const auto fold = [](float degrees)
+        {
+            const float rise = std::tan(glm::radians(degrees));
+            // Two unit triangles sharing the edge (0,0,0)-(0,1,0); the right one tilts by `degrees` about it.
+            return std::vector<DrawVertex> { vertexAt(-1, 0, 0), vertexAt(0, 0, 0), vertexAt(0, 1, 0),
+                                             vertexAt(0, 0, 0), vertexAt(1, 0, rise), vertexAt(0, 1, 0) };
+        };
+        CHECK(segmentsBetween(buildRoomWireframe(fold(5.0f)), { 0, 0, 0 }, { 0, 1, 0 }) == 2);
+        CHECK(segmentsBetween(buildRoomWireframe(fold(0.1f)), { 0, 0, 0 }, { 0, 1, 0 }) == 0);
+    }
+    SECTION("neighbours with opposite windings (a double-sided wall) keep the shared edge")
+    {
+        const std::vector<DrawVertex> twin { vertexAt(0, 0, 0), vertexAt(1, 0, 0), vertexAt(0, 1, 0),
+                                             vertexAt(0, 0, 0), vertexAt(-1, 1, 0), vertexAt(0, 1, 0) };
+        // The triangles share (0,0,0)-(0,1,0) and turn their fronts to opposite sides.
+        CHECK(segmentsBetween(buildRoomWireframe(twin), { 0, 0, 0 }, { 0, 1, 0 }) == 2);
+    }
+}
+
+TEST_CASE("Wireframe: degenerate input, shared corners within 0.1 mm, very large rooms", "[viewport][wireframe]")
+{
+    using nowave::viewport::buildRoomWireframe;
+    CHECK(buildRoomWireframe({}).empty());
+    const std::vector<DrawVertex> line { vertexAt(0, 0, 0), vertexAt(1, 0, 0), vertexAt(2, 0, 0) }; // zero area
+    CHECK(buildRoomWireframe(line).empty());
+    const std::vector<DrawVertex> twoVertices { vertexAt(0, 0, 0), vertexAt(1, 0, 0) }; // incomplete triangle
+    CHECK(buildRoomWireframe(twoVertices).empty());
+
+    // The same wall with the seam vertices 0.04 mm apart (an imported file with unwelded vertices).
+    std::vector<DrawVertex> wall = gridWall(2, 1);
+    wall[6].position.x += 0.00004f; // the corner (1, 0) of the second cell
+    wall[9].position.x += 0.00004f;
+    wall[11].position.x -= 0.00004f; // the corner (1, 1) of the second cell
+    CHECK(buildRoomWireframe(wall).size() == 2 * 6);
+
+    // Above kMaxWireframeFilterTriangles the matching is skipped: every edge of every triangle.
+    std::vector<DrawVertex> many;
+    const std::size_t count = nowave::viewport::kMaxWireframeFilterTriangles + 1;
+    many.reserve(3 * count);
+    for (std::size_t t = 0; t < count; ++t)
+    {
+        const auto x = static_cast<float>(t);
+        many.push_back(vertexAt(x, 0, 0));
+        many.push_back(vertexAt(x + 0.5f, 0, 0));
+        many.push_back(vertexAt(x, 0.5f, 0));
+    }
+    CHECK(buildRoomWireframe(many).size() == 6 * count);
+}
+
+TEST_CASE("Wireframe: every preset loses the triangulation diagonals and keeps unit normals", "[viewport][wireframe]")
+{
+    for (const auto& info : nowave::RoomPresets::getAll())
+    {
+        CAPTURE(info.key);
+        const std::shared_ptr<RoomMesh> mesh = nowave::RoomPresets::createMesh(info.id);
+        REQUIRE(mesh != nullptr);
+        TextureAssignment textures;
+        const DrawBatch batch = nowave::viewport::buildRoomDrawData(*mesh, {}, textures);
+        const auto lines = nowave::viewport::buildRoomWireframe(batch.vertices);
+        INFO("triangles " << mesh->triangles.size() << ", segments " << lines.size() / 2);
+        CHECK(lines.size() % 2 == 0);
+        CHECK_FALSE(lines.empty());
+        // Unfiltered: three edges per triangle. The rooms are boxes of rectangles, so less than 2/3 remain.
+        CHECK(lines.size() / 2 < 2 * mesh->triangles.size());
+        for (const WireVertex& v : lines)
+            CHECK(glm::length(v.faceNormal) == Catch::Approx(1.0f).margin(1e-4));
     }
 }
