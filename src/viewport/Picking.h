@@ -1,7 +1,8 @@
 // Picking and dragging of furniture in the viewport (phase-4 plan 3.2/3.3, P4-06a implements):
 // a ray from Camera::rayThrough() against the oriented boxes of the pieces, and dragging on the
-// floor plane, clamped into the room minus the footprint (plan, assumption 10: y stays).
-// Stub since P4-01: nothing is hit, a drag keeps the transform.
+// floor plane, clamped into the room box minus the footprint (plan, assumption 10: y stays).
+// The floor plane of a piece is the horizontal plane at its position.y; grabOffset (x, z) is the
+// vector from the piece centre to the grab point at the click.
 //
 // Threads: pure functions. Errors: none; a ray parallel to the floor keeps the transform.
 #pragma once
