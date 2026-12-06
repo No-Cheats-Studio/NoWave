@@ -20,8 +20,9 @@
 // Threads: message thread only (the panels). reload() and saveUser() touch the file system
 // synchronously; the folder holds at most kMaxUserMaterialFiles small files.
 //
-// Stub (P5-01): entries() lists the built-in materials only; reload(), setScene() and the user
-// folder have no effect yet; saveUser() fails with "not available yet".
+// Errors: saveUser() reports them as diagnostics with fixed English texts (no paths); reload()
+// returns one warning per file it could not use. Nothing here throws for file system errors.
+// Since P5-10 the private part holds the loaded user materials; the interface is unchanged.
 #pragma once
 
 #include <nowave/generator/SceneDocument.h>
@@ -88,6 +89,7 @@ public:
 
 private:
     std::filesystem::path userFolder;
+    std::vector<MaterialDefinition> userMaterials; // read by reload(), kept sorted by id
     std::shared_ptr<const SceneDocument> sceneDocument;
 };
 } // namespace nowave
