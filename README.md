@@ -683,8 +683,8 @@ from Homebrew) it runs on the CPU.
   format as far as it understands it, with a warning in the log. Older versions may not read a
   state you saved with 1.0.0.
 - **RAM for large room files.** Opening a room file near the limit of 1 million triangles needs
-  about **1.2 GiB** of RAM at the peak (measured: 1185 MiB for the process, plus about 350 MiB of
-  video memory, 5.6 ms per frame in the 3D view).
+  about **1.4 GiB** of RAM at the peak (measured: about 1400 MiB for the process, plus about 420 MiB of
+  video memory, 5.7 to 6.9 ms per frame in the 3D view).
 - **Fonts and textures.** The editor embeds Space Grotesk and JetBrains Mono (SIL Open Font
   License 1.1) and 20 colour maps from ambientCG (CC0 1.0), see *License*. `nowave-cli` carries
   neither.

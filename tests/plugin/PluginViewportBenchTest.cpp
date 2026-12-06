@@ -151,8 +151,9 @@ TEST_CASE("Viewport GL: a room of 1 000 000 triangles, load time, peak RAM and V
         std::printf("N3: peak working set %.0f MiB (before %.0f MiB), VRAM delta %s\n", peakAfter, peakBefore,
                     (vramBefore && vramAfter) ? (std::to_string(std::lround(*vramAfter - *vramBefore)) + " MiB").c_str() : "n/a");
         CHECK(triangles == 1'000'000u);
-        // Regression guard, not the plan limit: 1185 MiB is accepted as a documented limit (ENTSCHEIDUNGEN "P5-06 N3 Folge").
-        CHECK(peakAfter <= 1280.0);
+        // Regression guard, not the plan limit: measured 1401 MiB since 3a00f89 (edge pass in RoomDrawData); accepted
+        // as a documented limit (ENTSCHEIDUNGEN "Abschlusslauf-Befunde" B1/A). A leaner edge pass is planned after 1.0.
+        CHECK(peakAfter <= 1450.0);
         if (vramBefore && vramAfter)
             CHECK(*vramAfter - *vramBefore <= 512.0);
         window.clearContentComponent();
