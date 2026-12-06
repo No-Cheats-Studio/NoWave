@@ -5,7 +5,9 @@
 // rays and bounces, fixed seeds) twice: with the built-in materials, and with the scattering of
 // the six materials that P4-08 changed set back to the value they handed to the simulation before
 // (the simulation uses the mean of the 500 Hz and 1 kHz band, MaterialDefinition::toAcoustic()).
-// T30 per octave band (125 Hz .. 4 kHz) comes from the Schroeder decay of the band-filtered IR.
+// T30 per octave band (125 Hz .. 4 kHz) comes from the Schroeder decay of the band-filtered IR
+// (IIR Butterworth octave filter since P5-07; phase-4-q10.md still shows the values of the former
+// ideal FFT mask, which read too long for short IRs, see phase-5-rt60.md).
 // The table goes to stdout and, if NOWAVE_Q10RT60_OUT names a file, to that file. The test fails
 // if a preset is not deterministic (new rendered twice differs) or the "old" patch changed nothing
 // in a preset that uses a changed material with a different value.
@@ -70,55 +72,64 @@ std::string environment(const char* name)
 #endif
 }
 
-void fft(std::vector<std::complex<double>>& x, bool inverse)
+// Octave band filter (P5-07, H2): digital Butterworth band pass of order 2 x 4 between
+// centre/sqrt2 and centre*sqrt2 (bilinear transform, prewarped; the design of
+// scipy.signal.butter(4, band)). Until P5-07 this test masked the spectrum with an ideal band
+// (FFT length = next power of two): the sinc tails of the mask and the circular wrap raised the
+// end of short IRs (studio 500 Hz: 0.47 s reported, 0.17 s with this filter; phase-5-rt60.md).
+struct OctaveSection
 {
-    const std::size_t n = x.size();
-    for (std::size_t i = 1, j = 0; i < n; ++i)
+    double a1 = 0.0, a2 = 0.0; // numerator 1 - z^-2 for every section
+};
+
+std::vector<float> octaveBand(std::span<const float> x, double centre, double rate)
+{
+    constexpr int kOrder = 4;
+    const double fs2 = 2.0 * rate;
+    const double wl = fs2 * std::tan(std::numbers::pi * centre / std::numbers::sqrt2 / rate);
+    const double wh = fs2 * std::tan(std::numbers::pi * centre * std::numbers::sqrt2 / rate);
+    const double bw = wh - wl;
+    std::complex<double> denominator = 1.0;
+    std::vector<OctaveSection> sections;
+    for (int k = 0; k < kOrder; ++k)
     {
-        std::size_t bit = n >> 1;
-        for (; j & bit; bit >>= 1)
-            j ^= bit;
-        j ^= bit;
-        if (i < j)
-            std::swap(x[i], x[j]);
-    }
-    for (std::size_t len = 2; len <= n; len <<= 1)
-    {
-        const double angle = (inverse ? 2.0 : -2.0) * std::numbers::pi / static_cast<double>(len);
-        const std::complex<double> step = std::polar(1.0, angle);
-        for (std::size_t i = 0; i < n; i += len)
+        const std::complex<double> p = std::polar(1.0, std::numbers::pi * (2.0 * k + kOrder + 1) / (2.0 * kOrder));
+        const std::complex<double> a = p * (bw / 2.0);
+        const std::complex<double> d = std::sqrt(a * a - wl * wh);
+        for (const std::complex<double> s : { a + d, a - d })
         {
-            std::complex<double> w = 1.0;
-            for (std::size_t k = 0; k < len / 2; ++k, w *= step)
-            {
-                const auto a = x[i + k];
-                const auto b = x[i + k + len / 2] * w;
-                x[i + k] = a + b;
-                x[i + k + len / 2] = a - b;
-            }
+            denominator *= fs2 - s;
+            const std::complex<double> z = (fs2 + s) / (fs2 - s);
+            if (z.imag() > 0.0)
+                sections.push_back({ -2.0 * z.real(), std::norm(z) });
         }
     }
-    if (inverse)
-        for (auto& v : x)
-            v /= static_cast<double>(n);
+    const double gain = std::real(std::pow(bw, kOrder) * std::pow(fs2, kOrder) / denominator);
+    std::vector<double> y(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i)
+        y[i] = gain * static_cast<double>(x[i]);
+    for (const OctaveSection& s : sections)
+    {
+        double z1 = 0.0, z2 = 0.0; // transposed direct form II
+        for (double& v : y)
+        {
+            const double in = v;
+            const double out = in + z1;
+            z1 = z2 - s.a1 * out;
+            z2 = -in - s.a2 * out;
+            v = out;
+        }
+    }
+    std::vector<float> result(y.size());
+    for (std::size_t i = 0; i < y.size(); ++i)
+        result[i] = static_cast<float>(y[i]);
+    return result;
 }
 
-/** T30 of the octave band around `centre`: ideal band mask in the spectrum, Schroeder -5..-35 dB. */
-double bandT30(const std::vector<std::complex<double>>& spectrum, std::size_t n, double rate, double centre,
-               std::size_t length)
+/** T30 of the octave band around `centre`: IIR octave filter, Schroeder -5..-35 dB. */
+double bandT30(std::span<const float> ir, double rate, double centre)
 {
-    const auto lo = static_cast<std::size_t>(std::ceil(centre / std::numbers::sqrt2 * static_cast<double>(n) / rate));
-    const auto hi = static_cast<std::size_t>(std::ceil(centre * std::numbers::sqrt2 * static_cast<double>(n) / rate));
-    std::vector<std::complex<double>> filtered(n);
-    for (std::size_t bin = lo; bin < hi && bin < n / 2; ++bin)
-    {
-        filtered[bin] = spectrum[bin];
-        filtered[n - bin] = std::conj(spectrum[bin]);
-    }
-    fft(filtered, true);
-    std::vector<float> band(length);
-    for (std::size_t i = 0; i < length; ++i)
-        band[i] = static_cast<float>(filtered[i].real());
+    const std::vector<float> band = octaveBand(ir, centre, rate);
     return test::measureRt60(std::span<const float>(band), rate, -5.0, -35.0);
 }
 
@@ -149,21 +160,13 @@ Measured render(const std::shared_ptr<const RoomMesh>& mesh)
     REQUIRE(result.impulseResponses != nullptr);
 
     const ImpulseResponseSet& irs = *result.impulseResponses;
-    const std::size_t length = static_cast<std::size_t>(irs.length);
-    std::size_t n = 1;
-    while (n < length)
-        n <<= 1;
-    std::vector<std::complex<double>> spectrum(n);
-    const float* ir = irs.path(0, 0);
-    for (std::size_t i = 0; i < length; ++i)
-        spectrum[i] = ir[i];
-    fft(spectrum, false);
+    const std::span<const float> ir(irs.path(0, 0), static_cast<std::size_t>(irs.length));
 
     Measured measured;
     measured.seconds = irs.durationSeconds();
-    measured.broadband = test::measureRt60(std::span<const float>(ir, length), irs.sampleRate, -5.0, -35.0);
+    measured.broadband = test::measureRt60(ir, irs.sampleRate, -5.0, -35.0);
     for (std::size_t band = 0; band < kCentres.size(); ++band)
-        measured.t30[band] = bandT30(spectrum, n, irs.sampleRate, kCentres[band], length);
+        measured.t30[band] = bandT30(ir, irs.sampleRate, kCentres[band]);
     return measured;
 }
 
