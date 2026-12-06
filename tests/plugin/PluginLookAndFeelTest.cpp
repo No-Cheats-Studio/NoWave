@@ -723,11 +723,34 @@ TEST_CASE("The LookAndFeel maps the default sans-serif request to the system tex
 {
     nowave::NoCheatsLookAndFeel lookAndFeel;
     const auto face = lookAndFeel.getTypefaceForFont(juce::Font(juce::FontOptions(13.0f)));
-    CHECK(face != nullptr);
     const auto bold = lookAndFeel.getTypefaceForFont(juce::Font(juce::FontOptions(13.0f, juce::Font::bold)));
     CHECK(bold != nullptr);
-    // A named font goes the usual way.
-    CHECK(lookAndFeel.getTypefaceForFont(juce::Font(juce::FontOptions("Segoe UI", 13.0f, juce::Font::plain))) != nullptr);
+    REQUIRE(face != nullptr);
+
+    // A named font goes the usual way (that of LookAndFeel_V4), it does not become the system text
+    // font. The name is a family of this system other than the text font: a family the system lacks
+    // has no typeface on Linux (JUCE's FreeType lookup has no fallback), so a fixed name such as
+    // "Segoe UI" would test which fonts are installed, not the LookAndFeel.
+    juce::LookAndFeel_V4 usual;
+    juce::String family;
+    juce::Typeface::Ptr expected;
+    for (const auto& name : juce::Font::findAllTypefaceNames())
+    {
+        auto candidate = usual.getTypefaceForFont(juce::Font(juce::FontOptions(name, 13.0f, juce::Font::plain)));
+        if (candidate != nullptr && candidate->getName() != face->getName())
+        {
+            family = name;
+            expected = candidate;
+            break;
+        }
+    }
+    INFO("named family \"" << family.toStdString() << "\", system text font \"" << face->getName().toStdString() << "\"");
+    REQUIRE(expected != nullptr);
+    const auto named = lookAndFeel.getTypefaceForFont(juce::Font(juce::FontOptions(family, 13.0f, juce::Font::plain)));
+    REQUIRE(named != nullptr);
+    CHECK(named->getName() == expected->getName());
+    CHECK(named->getStyle() == expected->getStyle());
+    CHECK(named->getName() != face->getName());
 }
 
 // === LookAndFeel =====================================================================================
