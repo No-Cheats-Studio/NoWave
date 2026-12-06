@@ -36,6 +36,11 @@ set_source_files_properties(header_cpp.cpp PROPERTIES COMPILE_OPTIONS "${_nowave
 
 add_executable(nowave_capi_roundtrip capi_roundtrip.c)
 target_link_libraries(nowave_capi_roundtrip PRIVATE NoWave::c_shared)
+# The program itself calls fabs/fmax (<math.h>); glibc keeps them in libm, which the shared library
+# does not pass on (it links the core PRIVATE). Windows and macOS have them in the C runtime.
+if(NOT WIN32 AND NOT APPLE)
+    target_link_libraries(nowave_capi_roundtrip PRIVATE m)
+endif()
 set_target_properties(nowave_capi_roundtrip PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_compile_options(nowave_capi_roundtrip PRIVATE ${_nowave_capi_strict})
 target_compile_definitions(nowave_capi_roundtrip PRIVATE "NOWAVE_TEST_PROJECT_VERSION=\"${NoWave_VERSION}\"")

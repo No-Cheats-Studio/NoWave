@@ -236,6 +236,7 @@ std::vector<UiShot> uiSet(const juce::File& fixtureFolder)
     return shots;
 }
 
+#if NOWAVE_PLUGIN_TEST_CAN_PUMP // pumpMessagesUntil exists only where the test can pump (not macOS)
 /** Waits for one capture; nullopt if none arrived within the timeout. */
 std::optional<juce::Image> capture(nowave::Viewport3DComponent& viewport, int width, int height,
                                    std::chrono::milliseconds timeout)
@@ -246,6 +247,7 @@ std::optional<juce::Image> capture(nowave::Viewport3DComponent& viewport, int wi
         return std::nullopt;
     return *result;
 }
+#endif
 
 int scaled(int value, float scale)
 {

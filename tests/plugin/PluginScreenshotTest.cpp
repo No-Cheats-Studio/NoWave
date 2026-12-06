@@ -344,6 +344,7 @@ std::vector<Shot> imageSet(const juce::File& fixtureFolder)
     return shots;
 }
 
+#if NOWAVE_PLUGIN_TEST_CAN_PUMP // pumpMessagesUntil exists only where the test can pump (not macOS)
 /** Waits for one capture; nullopt if none arrived within the timeout. */
 std::optional<juce::Image> capture(nowave::Viewport3DComponent& viewport, int width, int height,
                                    std::chrono::milliseconds timeout)
@@ -354,6 +355,7 @@ std::optional<juce::Image> capture(nowave::Viewport3DComponent& viewport, int wi
         return std::nullopt;
     return *result;
 }
+#endif
 } // namespace
 
 TEST_CASE("Screenshot harness: SHA-256 matches the FIPS 180-4 test vectors", "[plugin][viewport]")
