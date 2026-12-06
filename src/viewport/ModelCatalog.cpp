@@ -30,6 +30,9 @@ constexpr Colour kGroupTint { 1.0f, 1.0f, 1.0f, 1.0f };
 
 constexpr Colour kSolidWood { 0.52f, 0.37f, 0.25f, 1.0f };
 constexpr Colour kDarkWood { 0.32f, 0.23f, 0.17f, 1.0f };
+// Legs, posts and the sides of the mixing console (P5-12): a pale ash. The dark tone of the legs
+// vanished on the parquet of the studio and the living room (P4-09); this is the second tone.
+constexpr Colour kLegWood { 0.84f, 0.68f, 0.50f, 1.0f };
 constexpr Colour kWoodPanel { 0.70f, 0.58f, 0.43f, 1.0f };
 constexpr Colour kWoodPanelLight { 0.78f, 0.67f, 0.52f, 1.0f };
 constexpr Colour kFabric { 0.38f, 0.45f, 0.58f, 1.0f };
@@ -92,7 +95,7 @@ void tripodLeg(HullBuilder& b, V top, float footX, float footZ, float radius, in
 
 void armchair(HullBuilder& b)
 {
-    legs4(b, 0.38f, 0.38f, 0.06f, 0.10f, kDarkWood);
+    legs4(b, 0.38f, 0.38f, 0.06f, 0.10f, kLegWood);
     b.box({ -0.425f, 0.10f, -0.425f }, { -0.275f, 0.62f, 0.425f }, kFabric);           // arms
     b.box({ 0.275f, 0.10f, -0.425f }, { 0.425f, 0.62f, 0.425f }, kFabric);
     b.box({ -0.275f, 0.10f, -0.425f }, { 0.275f, 0.30f, 0.425f }, kFabric);            // seat frame
@@ -120,7 +123,7 @@ void audienceRow(HullBuilder& b)
 
 void bed(HullBuilder& b)
 {
-    legs4(b, 0.77f, 0.97f, 0.06f, 0.12f, kDarkWood);
+    legs4(b, 0.77f, 0.97f, 0.06f, 0.12f, kLegWood);
     b.box({ -0.80f, 0.12f, -1.0f }, { 0.80f, 0.30f, 0.90f }, kSolidWood);              // frame
     b.box({ -0.76f, 0.30f, -0.96f }, { 0.76f, 0.50f, 0.88f }, kLinen);                 // mattress
     b.box({ -0.78f, 0.50f, -0.96f }, { 0.78f, 0.55f, 0.20f }, kFabric);                // duvet
@@ -132,9 +135,9 @@ void bed(HullBuilder& b)
 void bench(HullBuilder& b)
 {
     b.box({ -0.75f, 0.40f, -0.20f }, { 0.75f, 0.45f, 0.20f }, kSolidWood);             // seat board
-    b.box({ -0.70f, 0.0f, -0.17f }, { -0.64f, 0.40f, 0.17f }, kDarkWood);              // slab legs
-    b.box({ 0.64f, 0.0f, -0.17f }, { 0.70f, 0.40f, 0.17f }, kDarkWood);
-    b.box({ -0.64f, 0.22f, -0.015f }, { 0.64f, 0.26f, 0.015f }, kDarkWood);            // stretcher
+    b.box({ -0.70f, 0.0f, -0.17f }, { -0.64f, 0.40f, 0.17f }, kLegWood);               // slab legs
+    b.box({ 0.64f, 0.0f, -0.17f }, { 0.70f, 0.40f, 0.17f }, kLegWood);
+    b.box({ -0.64f, 0.22f, -0.015f }, { 0.64f, 0.26f, 0.015f }, kLegWood);             // stretcher
 }
 
 void bookshelf(HullBuilder& b)
@@ -207,10 +210,10 @@ void car(HullBuilder& b)
 
 void chair(HullBuilder& b)
 {
-    b.box({ -0.205f, 0.0f, -0.205f }, { -0.165f, 0.42f, -0.165f }, kDarkWood);         // front legs
-    b.box({ 0.165f, 0.0f, -0.205f }, { 0.205f, 0.42f, -0.165f }, kDarkWood);
-    b.box({ -0.225f, 0.0f, 0.175f }, { -0.185f, 0.90f, 0.225f }, kDarkWood);           // back posts
-    b.box({ 0.185f, 0.0f, 0.175f }, { 0.225f, 0.90f, 0.225f }, kDarkWood);
+    b.box({ -0.205f, 0.0f, -0.205f }, { -0.165f, 0.42f, -0.165f }, kLegWood);          // front legs
+    b.box({ 0.165f, 0.0f, -0.205f }, { 0.205f, 0.42f, -0.165f }, kLegWood);
+    b.box({ -0.225f, 0.0f, 0.175f }, { -0.185f, 0.90f, 0.225f }, kLegWood);            // back posts
+    b.box({ 0.185f, 0.0f, 0.175f }, { 0.225f, 0.90f, 0.225f }, kLegWood);
     b.box({ -0.225f, 0.42f, -0.225f }, { 0.225f, 0.46f, 0.20f }, kSolidWood);          // seat
     b.box({ -0.20f, 0.46f, -0.20f }, { 0.20f, 0.49f, 0.17f }, kFabric);                // pad
     b.box({ -0.185f, 0.52f, 0.185f }, { 0.185f, 0.80f, 0.215f }, kSolidWood);          // back panel
@@ -219,7 +222,7 @@ void chair(HullBuilder& b)
 
 void coffeeTable(HullBuilder& b)
 {
-    legs4(b, 0.44f, 0.21f, 0.05f, 0.34f, kDarkWood);
+    legs4(b, 0.44f, 0.21f, 0.05f, 0.34f, kLegWood);
     b.box({ -0.50f, 0.34f, -0.275f }, { 0.50f, 0.38f, 0.275f }, kSolidWood);           // top
     b.box({ -0.44f, 0.12f, -0.20f }, { 0.44f, 0.15f, 0.20f }, kWoodPanel);             // lower shelf
 }
@@ -253,7 +256,7 @@ void desk(HullBuilder& b)
 
 void diningTable(HullBuilder& b)
 {
-    legs4(b, 0.65f, 0.30f, 0.07f, 0.72f, kDarkWood);
+    legs4(b, 0.65f, 0.30f, 0.07f, 0.72f, kLegWood);
     b.box({ -0.80f, 0.72f, -0.45f }, { 0.80f, 0.76f, 0.45f }, kSolidWood);             // top
     for (const float sz : { -1.0f, 1.0f })                                              // aprons
         b.box({ -0.615f, 0.62f, sz * 0.30f - 0.012f }, { 0.615f, 0.72f, sz * 0.30f + 0.012f }, kSolidWood);
@@ -320,8 +323,8 @@ void grandPiano(HullBuilder& b)
 
 void mixingConsole(HullBuilder& b)
 {
-    b.box({ -0.75f, 0.0f, -0.40f }, { -0.68f, 0.70f, 0.40f }, kDarkWood);              // sides
-    b.box({ 0.68f, 0.0f, -0.40f }, { 0.75f, 0.70f, 0.40f }, kDarkWood);
+    b.box({ -0.75f, 0.0f, -0.40f }, { -0.68f, 0.70f, 0.40f }, kLegWood);               // sides
+    b.box({ 0.68f, 0.0f, -0.40f }, { 0.75f, 0.70f, 0.40f }, kLegWood);
     b.box({ -0.75f, 0.70f, -0.40f }, { 0.75f, 0.76f, 0.40f }, kMetalDark);             // surface
     b.box({ -0.72f, 0.76f, -0.40f }, { 0.72f, 0.95f, -0.14f }, kBlack);                // meter bridge
     for (int i = 0; i < 8; ++i)
@@ -390,7 +393,7 @@ void schoolDesk(HullBuilder& b)
 
 void sofa(HullBuilder& b)
 {
-    legs4(b, 0.93f, 0.40f, 0.06f, 0.10f, kDarkWood);
+    legs4(b, 0.93f, 0.40f, 0.06f, 0.10f, kLegWood);
     b.box({ -1.0f, 0.10f, -0.45f }, { -0.80f, 0.70f, 0.45f }, kFabric);                // arms
     b.box({ 0.80f, 0.10f, -0.45f }, { 1.0f, 0.70f, 0.45f }, kFabric);
     b.box({ -0.80f, 0.10f, -0.45f }, { 0.80f, 0.40f, 0.45f }, kFabric);                // frame

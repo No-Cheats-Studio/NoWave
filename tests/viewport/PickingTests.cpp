@@ -3,13 +3,17 @@
 // clamp at the walls and turning at a wall (clampIntoRoom, R5-N5).
 
 #include "viewport/Camera.h"
+#include "viewport/EmitterModels.h"
+#include "viewport/ModelCatalog.h"
 #include "viewport/Picking.h"
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <glm/geometric.hpp>
 #include <glm/trigonometric.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -189,4 +193,189 @@ TEST_CASE("Dragging: a ray that cannot reach the floor plane keeps the transform
         CHECK(t.position == p.transform.position);
         CHECK(t.yawDegrees == p.transform.yawDegrees);
     }
+}
+
+// ---- Sources and receivers: hulls, minimum size on the screen, picking (P5-12) ----
+
+namespace
+{
+MultiSourceSetup emitterSetup(OutputType out, InputType in)
+{
+    MultiSourceSetup s;
+    s.receiverAndMain.outputType = out;
+    s.receiverAndMain.inputType = in;
+    s.receiverAndMain.source = { { -2.0f, 1.6f, 0.5f }, 90.0f, 0.0f };
+    s.receiverAndMain.receiver = { { 2.0f, 1.2f, -0.5f }, -90.0f, 0.0f };
+    s.receiverAndMain.paSources[0] = { { -1.0f, 2.5f, 1.0f }, 30.0f, 0.0f };
+    s.receiverAndMain.paSources[1] = { { 1.0f, 2.5f, 1.0f }, -30.0f, 0.0f };
+    s.receiverAndMain.paReceivers[0] = { { 1.5f, 1.4f, -2.0f }, 180.0f, 0.0f };
+    s.receiverAndMain.paReceivers[1] = { { 2.5f, 1.4f, -2.0f }, 180.0f, 0.0f };
+    return s;
+}
+
+struct EmitterBatch
+{
+    std::vector<Placement> placements;
+    DrawBatch batch;
+    std::vector<EmitterHull> hulls;
+};
+
+EmitterBatch emitterBatch(const MultiSourceSetup& setup, float floorY = 0.0f)
+{
+    EmitterBatch e;
+    e.placements = emitterPlacements(setup, floorY);
+    e.batch = emitterDrawData(setup, floorY, EmitterColours {});
+    e.hulls = emitterHulls(e.batch.vertices, e.placements);
+    return e;
+}
+
+/** A view from `distance` metres in front of the point (looking along -z), 800 px high, 65 degrees. */
+CameraPose viewFrom(glm::vec3 target, float distance)
+{
+    CameraPose pose;
+    pose.position = target + glm::vec3(0.0f, 0.0f, distance);
+    pose.yawDeg = 0.0f;
+    pose.pitchDeg = 0.0f;
+    pose.fovDeg = 65.0f;
+    return pose;
+}
+
+constexpr float kViewportHeightPx = 800.0f;
+
+/** Height on the screen in pixels of the largest edge of a hull scaled by `scale`, seen from `eye`. */
+float screenPixels(const EmitterHull& hull, glm::vec3 eye, float fovDeg, float scale)
+{
+    const glm::vec3 size = hull.max - hull.min;
+    const float edge = std::max({ size.x, size.y, size.z }) * scale;
+    const float distance = glm::length(eye - 0.5f * (hull.min + hull.max));
+    return edge * (kViewportHeightPx / (2.0f * std::tan(glm::radians(fovDeg) * 0.5f))) / distance;
+}
+} // namespace
+
+TEST_CASE("Emitter hulls: one per model, vertex ranges that tile the batch, the point inside the box", "[viewport][picking]")
+{
+    for (const float floorY : { 0.0f, -0.4f })
+    {
+        const EmitterBatch pa = emitterBatch(emitterSetup(OutputType::PA, InputType::PA), floorY);
+        REQUIRE(pa.hulls.size() == 4); // two tops, two microphone pairs
+        REQUIRE(pa.hulls.size() == pa.placements.size());
+        std::size_t next = 0;
+        for (std::size_t i = 0; i < pa.hulls.size(); ++i)
+        {
+            const EmitterHull& h = pa.hulls[i];
+            CAPTURE(i);
+            CHECK(h.first == next);
+            CHECK(h.count == modelForKey(pa.placements[i].model)->vertices.size());
+            next += h.count;
+            // The acoustic point is the pose of the emitter, inside the box; the foot is on the floor.
+            CHECK(h.anchor.x >= h.min.x);
+            CHECK(h.anchor.x <= h.max.x);
+            CHECK(h.anchor.y > h.min.y);
+            CHECK(h.anchor.y < h.max.y);
+            CHECK(h.min.y == Catch::Approx(floorY).margin(1e-3));
+            // Every vertex of the model lies in the box.
+            for (std::size_t v = h.first; v < h.first + h.count; ++v)
+            {
+                CHECK(pa.batch.vertices[v].position.x >= h.min.x);
+                CHECK(pa.batch.vertices[v].position.y <= h.max.y);
+            }
+        }
+        CHECK(next == pa.batch.vertices.size());
+    }
+    const EmitterBatch vocal = emitterBatch(emitterSetup(OutputType::Vocal, InputType::Microphone));
+    REQUIRE(vocal.hulls.size() == 2);
+    CHECK(glm::length(vocal.hulls[0].anchor - glm::vec3(-2.0f, 1.6f, 0.5f)) < 1e-4f); // the source pose
+    CHECK(glm::length(vocal.hulls[1].anchor - glm::vec3(2.0f, 1.2f, -0.5f)) < 1e-4f); // the receiver pose
+
+    // A batch that does not belong to the placements gives nothing rather than wrong ranges.
+    std::vector<DrawVertex> shorter(vocal.batch.vertices.begin(), vocal.batch.vertices.end() - 3);
+    CHECK(emitterHulls(shorter, vocal.placements).empty());
+    CHECK(emitterHulls({}, vocal.placements).empty());
+    CHECK(emitterHulls(vocal.batch.vertices, {}).empty());
+}
+
+TEST_CASE("Emitter scale: 1 while the model is at least 18 px high, else just enough, never more than 20", "[viewport][picking]")
+{
+    const EmitterBatch vocal = emitterBatch(emitterSetup(OutputType::Vocal, InputType::Microphone));
+    const EmitterHull& person = vocal.hulls[0];
+    const glm::vec3 centre = 0.5f * (person.min + person.max);
+    const float fov = 65.0f;
+
+    // Near: far above 18 px, no change.
+    CHECK(emitterScale(person, centre + glm::vec3(0.0f, 0.0f, 5.0f), fov, kViewportHeightPx) == 1.0f);
+
+    // Far: the scaled model is exactly 18 px high; farther away the factor grows in proportion.
+    float previous = 1.0f;
+    for (const float distance : { 80.0f, 120.0f, 200.0f, 400.0f })
+    {
+        const glm::vec3 eye = centre + glm::vec3(0.0f, 0.0f, distance);
+        CAPTURE(distance);
+        const float scale = emitterScale(person, eye, fov, kViewportHeightPx);
+        CHECK(scale >= previous);
+        CHECK(scale > 1.0f);
+        CHECK(screenPixels(person, eye, fov, scale) == Catch::Approx(kMinEmitterScreenPx).epsilon(1e-3));
+        previous = scale;
+    }
+    // Device pixels: the same model needs twice the pixels on a 2x screen.
+    const glm::vec3 far = centre + glm::vec3(0.0f, 0.0f, 120.0f);
+    CHECK(emitterScale(person, far, fov, 2.0f * kViewportHeightPx, 2.0f * kMinEmitterScreenPx)
+          == Catch::Approx(emitterScale(person, far, fov, kViewportHeightPx)).epsilon(1e-4));
+    // The cap, and an eye inside the box, and input that cannot be a view.
+    CHECK(emitterScale(person, centre + glm::vec3(0.0f, 0.0f, 1.0e6f), fov, kViewportHeightPx) == kMaxEmitterScale);
+    CHECK(emitterScale(person, centre, fov, kViewportHeightPx) == 1.0f);
+    CHECK(emitterScale(person, far, 0.0f, kViewportHeightPx) == 1.0f);
+    CHECK(emitterScale(person, far, fov, 0.0f) == 1.0f);
+    CHECK(emitterScale(person, far, fov, kViewportHeightPx, 0.0f) == 1.0f);
+    CHECK(emitterScale(EmitterHull {}, far, fov, kViewportHeightPx) == 1.0f); // an empty box
+    CHECK(emitterScale(person, glm::vec3(std::nanf("")), fov, kViewportHeightPx) == 1.0f);
+}
+
+TEST_CASE("Emitter enlargement grows about the acoustic point and is the box the picking uses", "[viewport][picking]")
+{
+    const EmitterBatch pa = emitterBatch(emitterSetup(OutputType::Vocal, InputType::Ears));
+    const EmitterHull& head = pa.hulls[1]; // the dummy head
+    const float scale = 2.5f;
+    const glm::mat4 m = emitterEnlargement(head, scale);
+    // The point stays where it is, the corners of the box move away from it by the factor.
+    const glm::vec3 anchor = glm::vec3(m * glm::vec4(head.anchor, 1.0f));
+    CHECK(glm::length(anchor - head.anchor) < 1e-4f);
+    const glm::vec3 lo = glm::vec3(m * glm::vec4(head.min, 1.0f));
+    const glm::vec3 hi = glm::vec3(m * glm::vec4(head.max, 1.0f));
+    CHECK(glm::length(lo - (head.anchor + (head.min - head.anchor) * scale)) < 1e-4f);
+    CHECK(glm::length(hi - (head.anchor + (head.max - head.anchor) * scale)) < 1e-4f);
+    // Scale 1 is the identity.
+    CHECK(glm::length(glm::vec3(emitterEnlargement(head, 1.0f) * glm::vec4(head.max, 1.0f)) - head.max) < 1e-5f);
+}
+
+TEST_CASE("Emitter picking: the enlarged hull hits where the model alone would be missed, near it is the model", "[viewport][picking]")
+{
+    const EmitterBatch vocal = emitterBatch(emitterSetup(OutputType::Vocal, InputType::Microphone));
+    const EmitterHull& person = vocal.hulls[0];
+    const glm::vec3 centre = 0.5f * (person.min + person.max);
+    const float aside = 0.75f * (person.max.x - person.min.x); // 1.5 half widths: beside the model, outside its box
+
+    // Far away (a large room's overview) the model is enlarged: about 3.5 times at 200 m, so the box
+    // reaches past `aside`. The ray runs parallel to the view direction, aside the person.
+    const CameraPose farView = viewFrom(centre, 200.0f);
+    const Ray beside { farView.position + glm::vec3(aside, 0.0f, 0.0f), { 0.0f, 0.0f, -1.0f } };
+    REQUIRE(emitterScale(person, farView.position, farView.fovDeg, kViewportHeightPx) > 2.5f);
+    CHECK(pickEmitter(beside, vocal.hulls, farView, kViewportHeightPx) == 0);
+    // Without the enlargement (minimum 0 px) the same ray misses the model.
+    CHECK_FALSE(pickEmitter(beside, vocal.hulls, farView, kViewportHeightPx, 0.0f).has_value());
+    // Straight at the point it hits either way.
+    const Ray through { farView.position + glm::vec3(0.0f, person.anchor.y - centre.y, 0.0f), { 0.0f, 0.0f, -1.0f } };
+    CHECK(pickEmitter(through, vocal.hulls, farView, kViewportHeightPx) == 0);
+    CHECK(pickEmitter(through, vocal.hulls, farView, kViewportHeightPx, 0.0f) == 0);
+    // Well beyond even the enlarged box: a miss.
+    const Ray wide { farView.position + glm::vec3(10.0f, 0.0f, 0.0f), { 0.0f, 0.0f, -1.0f } };
+    CHECK_FALSE(pickEmitter(wide, vocal.hulls, farView, kViewportHeightPx).has_value());
+
+    // Near the model is large enough: the box is the model's own, the ray beside it misses.
+    const CameraPose nearView = viewFrom(centre, 4.0f);
+    const Ray nearBeside { nearView.position + glm::vec3(aside, 0.0f, 0.0f), { 0.0f, 0.0f, -1.0f } };
+    CHECK_FALSE(pickEmitter(nearBeside, vocal.hulls, nearView, kViewportHeightPx).has_value());
+
+    // Bad rays and no hulls.
+    CHECK_FALSE(pickEmitter({ { 0, 0, 0 }, { 0, 0, 0 } }, vocal.hulls, farView, kViewportHeightPx).has_value());
+    CHECK_FALSE(pickEmitter(beside, {}, farView, kViewportHeightPx).has_value());
 }

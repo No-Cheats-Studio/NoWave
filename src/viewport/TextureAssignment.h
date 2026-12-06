@@ -2,8 +2,10 @@
 //
 // A material with a texture reference in the library (MaterialDefinition::texture, looked up by
 // AcousticMaterial::id) gets a layer of the room's texture array: the colour map
-// "<asset>_color.jpg" (resources/textures, P4-03a), its tile size, an opaque white tint. Layers are
-// handed out on first use, in that order; materials with the same asset share one layer.
+// "<asset>_color.jpg" (resources/textures, P4-03a), its tile size, an opaque tint that is white
+// unless the asset has a display gain (displayGain(): the shader multiplies tint and map, so a dark
+// map like Marble006 is shown brighter without touching the file, the material JSON or Q10).
+// Layers are handed out on first use, in that order; materials with the same asset share one layer.
 // Everything else gets a flat colour by the viewport style (AcousticMaterial::texture):
 //  - glass is always tinted and translucent (alpha kGlassAlpha), never textured;
 //  - the built-in materials without a reference use the fallback table of TextureAssignment.cpp
@@ -64,6 +66,13 @@ public:
 
     /** File name of the colour map of an asset id: "<asset>_color.jpg" (naming rule of P4-03a). */
     static std::string colourMapFile(std::string_view asset);
+
+    /**
+     * Display gain of the colour map of an asset (P5-12): the factor of the tint of its surfaces.
+     * 1 for every asset except Marble006, whose map is nearly black (mean 0.10) and made the
+     * floor of the Glass Atrium indistinguishable from the background (P4-09-8). Display only.
+     */
+    static float displayGain(std::string_view asset) noexcept;
 
     /** Flat colour (with alpha) of a viewport style; out-of-range values give the Neutral colour. */
     static glm::vec4 styleColour(SurfaceTexture style) noexcept;

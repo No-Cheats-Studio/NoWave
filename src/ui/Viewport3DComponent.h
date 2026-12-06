@@ -6,6 +6,7 @@
 #include "ui/SoundView.h"
 #include "ui/TextureLibrary.h"
 #include "ui/ViewportToolbar.h"
+#include "viewport/Picking.h"
 #include "viewport/ViewportTypes.h"
 
 #include <nowave/generator/SceneBuilder.h>
@@ -208,6 +209,7 @@ private:
     struct EmitterScene
     {
         std::vector<viewport::DrawVertex> models; // world space, group colours applied
+        std::vector<viewport::EmitterHull> hulls; // one per model: its vertex range, point and box (P5-12)
         struct Line
         {
             glm::vec3 from, to, colour;
@@ -329,6 +331,8 @@ private:
     GLuint emitterVao { 0 };
     GLuint emitterVbo { 0 };
     GLsizei emitterVertexCount { 0 };
+    std::vector<viewport::EmitterHull> emitterHulls; // of the uploaded emitter models (P5-12: minimum size)
+    float renderScale { 1.0f };                      // device pixels per logical pixel of the frame being drawn
     GLuint lineVao { 0 };
     GLuint lineVbo { 0 };
     std::vector<glm::vec3> lineColours;

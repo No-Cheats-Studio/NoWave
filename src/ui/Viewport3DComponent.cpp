@@ -39,12 +39,13 @@ constexpr const char* kVertexShader = R"(
 layout (location = 0) in vec3 aPosition;
 layout (location = 1) in vec3 aNormal;
 layout (location = 2) in float aRayEnergy;
+layout (location = 3) in vec3 aNormal2; // second face of a wireframe edge (equal to aNormal for an outline edge)
 
 uniform mat4 uMvp;
 uniform mat4 uModel;
 uniform int uRayMode;
 uniform float uPointScale;
-uniform int uFaceCull; // 0 off; +1 / -1 keep what faces the eye if the counter-clockwise normal aNormal looks to / away from it (room wireframe)
+uniform int uFaceCull; // 0 off; +1 / -1 keep what faces the eye if the counter-clockwise normal aNormal or aNormal2 looks to / away from it (room wireframe)
 uniform vec3 uEye;
 
 out vec3 vNormal;
@@ -55,8 +56,14 @@ void main()
     vNormal = mat3(uModel) * aNormal;
     vRayEnergy = aRayEnergy;
     gl_Position = uMvp * vec4(aPosition, 1.0);
-    if (uFaceCull != 0 && dot(aNormal, uEye - aPosition) * float(uFaceCull) <= 0.0)
-        gl_Position = vec4(2.0, 2.0, 2.0, 1.0); // outside the clip volume: the whole segment is clipped
+    if (uFaceCull != 0)
+    {
+        // An edge shared by two faces is drawn once and shows while one of them faces the eye.
+        vec3 toEye = uEye - aPosition;
+        float side = float(uFaceCull);
+        if (dot(aNormal, toEye) * side <= 0.0 && dot(aNormal2, toEye) * side <= 0.0)
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0); // outside the clip volume: the whole segment is clipped
+    }
     if (uRayMode == 2 || uRayMode == 4)
         gl_PointSize = clamp(uPointScale / gl_Position.w, 2.0, 120.0);
 }
@@ -232,6 +239,15 @@ struct GLVertex
     float rayEnergy { 1.0f };
 };
 
+/** Vertex of the room wireframe: GLVertex plus the normal of the edge's second face (location 3). */
+struct WireGLVertex
+{
+    float px, py, pz;
+    float nx, ny, nz;
+    float rayEnergy { 1.0f };
+    float n2x, n2y, n2z;
+};
+
 /**
  * Compiles and links one program; on failure writes one log line (the driver's message, no paths)
  * and returns nullptr. Render thread, context active.
@@ -277,18 +293,26 @@ void setDrawVertexAttributes()
                           reinterpret_cast<const void*>(offsetof(DrawVertex, tint)));
 }
 
-/** Points the attributes 0..2 of the bound VAO at GLVertex (overlay shader). */
-void setGlVertexAttributes()
+/** Points the attributes 0..2 of the bound VAO at GLVertex (overlay shader); `stride` of a larger vertex type. */
+void setGlVertexAttributes(GLsizei stride = static_cast<GLsizei>(sizeof(GLVertex)))
 {
     using namespace juce::gl;
     glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GLVertex), nullptr);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, nullptr);
     glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(GLVertex),
-                          reinterpret_cast<const void*>(3 * sizeof(float)));
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(3 * sizeof(float)));
     glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(GLVertex),
-                          reinterpret_cast<const void*>(6 * sizeof(float)));
+    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void*>(6 * sizeof(float)));
+}
+
+/** Points the attributes 0..3 of the bound VAO at WireGLVertex (overlay shader with uFaceCull). */
+void setWireVertexAttributes()
+{
+    using namespace juce::gl;
+    setGlVertexAttributes(static_cast<GLsizei>(sizeof(WireGLVertex)));
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, sizeof(WireGLVertex),
+                          reinterpret_cast<const void*>(7 * sizeof(float)));
 }
 
 /** The parts of a setup that place models and lines; equal keys draw the same. */
@@ -571,6 +595,7 @@ void Viewport3DComponent::rebuildEmitters(const MultiSourceSetup& setup)
         colours.sourceGroups[g] = glm::vec4(palette::rgb(palette::argb::sourceGroups[g]), 1.0f);
     colours.receiver = glm::vec4(palette::rgb(palette::argb::receiver), 1.0f);
     scene->models = viewport::emitterDrawData(setup, shownFloorY, colours).vertices;
+    scene->hulls = viewport::emitterHulls(scene->models, viewport::emitterPlacements(setup, shownFloorY));
 
     // Direction lines from the engine's emitters (a speaker box or the ears have two).
     auto layout = std::make_shared<EmitterLayout>(makeSlottedEmitterLayout(setup));
@@ -1223,24 +1248,25 @@ void Viewport3DComponent::uploadPendingMeshIfNeeded()
     glBindVertexArray(0);
 
     // Wireframe: only the polygon edges of the same triangles, not the diagonals of a wall's
-    // triangulation (P4-07-E3). Each segment carries the normal of its triangle, the overlay
-    // shader culls it with that face (doll's house, like the surfaces).
+    // triangulation (P4-07-E3). Each segment carries the normals of its two faces (an edge between
+    // two planes is drawn once, P5-12); the overlay shader shows it while one of them faces the eye
+    // (doll's house, like the surfaces).
     const std::vector<viewport::WireVertex> wire = viewport::buildRoomWireframe(vertices);
     if (!wire.empty())
     {
-        std::vector<GLVertex> wireVertices;
+        std::vector<WireGLVertex> wireVertices;
         wireVertices.reserve(wire.size());
         for (const viewport::WireVertex& v : wire)
             wireVertices.push_back({ v.position.x, v.position.y, v.position.z, v.faceNormal.x, v.faceNormal.y,
-                                     v.faceNormal.z, 1.0f });
+                                     v.faceNormal.z, 1.0f, v.faceNormal2.x, v.faceNormal2.y, v.faceNormal2.z });
         wireVertexCount = static_cast<GLsizei>(wireVertices.size());
         glGenVertexArrays(1, &wireVao);
         glGenBuffers(1, &wireVbo);
         glBindVertexArray(wireVao);
         glBindBuffer(GL_ARRAY_BUFFER, wireVbo);
-        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(wireVertices.size() * sizeof(GLVertex)),
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(wireVertices.size() * sizeof(WireGLVertex)),
                      wireVertices.data(), GL_STATIC_DRAW);
-        setGlVertexAttributes();
+        setWireVertexAttributes();
         glBindVertexArray(0);
     }
 }
@@ -1283,6 +1309,7 @@ void Viewport3DComponent::uploadEmittersIfNeeded()
             lineColours.push_back(line.colour);
         }
     emitterVertexCount = scene != nullptr ? static_cast<GLsizei>(scene->models.size()) : 0;
+    emitterHulls = scene != nullptr ? scene->hulls : std::vector<viewport::EmitterHull> {};
 
     glBindBuffer(GL_ARRAY_BUFFER, emitterVbo);
     glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(emitterVertexCount) * static_cast<GLsizeiptr>(sizeof(viewport::DrawVertex)),
@@ -1609,6 +1636,7 @@ void Viewport3DComponent::destroyBuffers()
     wireVertexCount = 0;
     release(emitterVao, emitterVbo);
     emitterVertexCount = 0;
+    emitterHulls.clear();
     release(lineVao, lineVbo);
     lineColours.clear();
     release(outlineVao, outlineVbo);
@@ -1636,6 +1664,7 @@ void Viewport3DComponent::renderOpenGL()
     const float scale = static_cast<float>(openGLContext.getRenderingScale());
     const int width = std::max(1, static_cast<int>(static_cast<float>(getWidth()) * scale));
     const int height = std::max(1, static_cast<int>(static_cast<float>(getHeight()) * scale));
+    renderScale = scale;
     drawScene(width, height);
 }
 
@@ -1665,6 +1694,7 @@ juce::Image Viewport3DComponent::renderCapture(int width, int height)
     if (!frameBuffer.initialise(openGLContext, width, height))
         return {};
 
+    renderScale = 1.0f; // a capture has the size of the view in logical pixels
     juce::Image image;
     GLuint depthBuffer = 0;
     glBindFramebuffer(GL_FRAMEBUFFER, frameBuffer.getFrameBufferID());
@@ -1774,12 +1804,26 @@ void Viewport3DComponent::drawScene(int width, int height)
                     glDrawArrays(GL_TRIANGLES, 0, buffer->count);
                 }
 
-        // Sources and receivers (already in world space).
+        // Sources and receivers (already in world space). Each model grows about its acoustic point to
+        // at least kMinEmitterScreenPx on the screen, so it stays readable in the overview of a large
+        // room (P5-12); furniture is never enlarged. Without hulls (no consistent batch) one draw.
         if (emitterVao != 0 && emitterVertexCount > 0)
         {
-            setModel(identity);
             glBindVertexArray(emitterVao);
-            glDrawArrays(GL_TRIANGLES, 0, emitterVertexCount);
+            if (emitterHulls.empty())
+            {
+                setModel(identity);
+                glDrawArrays(GL_TRIANGLES, 0, emitterVertexCount);
+            }
+            else
+                for (const viewport::EmitterHull& hull : emitterHulls)
+                {
+                    const float grow = viewport::emitterScale(hull, pose.position, pose.fovDeg,
+                                                              static_cast<float>(height),
+                                                              viewport::kMinEmitterScreenPx * renderScale);
+                    setModel(viewport::emitterEnlargement(hull, grow));
+                    glDrawArrays(GL_TRIANGLES, static_cast<GLint>(hull.first), static_cast<GLsizei>(hull.count));
+                }
         }
         glDisable(GL_POLYGON_OFFSET_FILL);
         glBindVertexArray(0);

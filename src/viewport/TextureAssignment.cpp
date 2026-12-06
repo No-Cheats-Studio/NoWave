@@ -34,6 +34,16 @@ constexpr std::array<Fallback, 4> kFallbacks { {
     { "audience", "upholstery", 0.5f, { 1.0f, 1.0f, 1.0f, 1.0f } }, // seated audience: seat fabric
 } };
 
+/** Display gain per asset (P5-12, P4-09-E1 option A): the map stays as it is, the tint multiplies it. */
+struct DisplayGain
+{
+    std::string_view asset;
+    float gain;
+};
+constexpr std::array<DisplayGain, 1> kDisplayGains { {
+    { "Marble006", 4.5f }, // mean map 0.10: floor of the Glass Atrium at >= 3:1 against the background
+} };
+
 const Fallback* fallbackOf(std::string_view id) noexcept
 {
     for (const Fallback& fallback : kFallbacks)
@@ -121,7 +131,8 @@ SurfaceLook TextureAssignment::look(const AcousticMaterial& material)
     SurfaceLook textured;
     textured.layer = static_cast<float>(layer);
     textured.tileSizeM = tileSizeM;
-    textured.tint = glm::vec4(1.0f);
+    const float gain = displayGain(reference->asset);
+    textured.tint = glm::vec4(gain, gain, gain, 1.0f);
     return textured;
 }
 
@@ -135,6 +146,14 @@ std::string TextureAssignment::colourMapFile(std::string_view asset)
     std::string file(asset);
     file += "_color.jpg";
     return file;
+}
+
+float TextureAssignment::displayGain(std::string_view asset) noexcept
+{
+    for (const DisplayGain& entry : kDisplayGains)
+        if (entry.asset == asset)
+            return entry.gain;
+    return 1.0f;
 }
 
 glm::vec4 TextureAssignment::styleColour(SurfaceTexture style) noexcept

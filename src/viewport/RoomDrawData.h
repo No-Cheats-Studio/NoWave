@@ -45,11 +45,17 @@ enum class RoomFacing
  */
 RoomFacing roomFacing(const RoomMesh& mesh);
 
-/** End point of a wireframe line segment (two consecutive vertices form one segment). */
+/**
+ * End point of a wireframe line segment (two consecutive vertices form one segment). The segment
+ * is visible when at least one of its two faces is: faceNormal is the unit counter-clockwise
+ * normal of the face it was taken from, faceNormal2 that of the second face of the edge. An edge
+ * with one face only (outline, non-manifold) has faceNormal2 == faceNormal.
+ */
 struct WireVertex
 {
     glm::vec3 position { 0.0f };
-    glm::vec3 faceNormal { 0.0f, 1.0f, 0.0f }; // unit counter-clockwise normal of the triangle the edge belongs to
+    glm::vec3 faceNormal { 0.0f, 1.0f, 0.0f };
+    glm::vec3 faceNormal2 { 0.0f, 1.0f, 0.0f };
 };
 
 /**
@@ -57,11 +63,15 @@ struct WireVertex
  * triangle, as DrawBatch::vertices) without the inner edges of coplanar neighbours, i.e. the
  * diagonals the triangulation of a wall adds. An edge is dropped when exactly two triangles share
  * it (end points equal on a 0.1 mm grid) and they lie in one plane (normals within 0.5 degrees, same
- * side) with the same look (layer, tile size, tint). Kept: boundary and non-manifold edges, edges
- * between triangles of different planes (each owner emits it, so the viewport can cull it with its
- * face) and the shared edge of coplanar triangles of different look (emitted once).
- * Degenerate triangles give no edge. Above kMaxWireframeFilterTriangles triangles the matching is
- * skipped (memory) and every edge of every triangle is returned.
+ * side) with the same look (layer, tile size, tint). Kept: the outline (once), the shared edge of two
+ * triangles of different planes (a room corner: once, with the normals of both faces, P5-12; before,
+ * each face emitted it and a corner seen from inside drew twice, darker), the shared edge of
+ * coplanar triangles of different look (once) and an edge of more than two triangles (once per two
+ * distinct plane sides). T-junctions (P5-12): where the panels of a wall and the patches of the
+ * floor are cut differently, the edges are split at each other's end points first (within 0.2 mm),
+ * so the corner is still drawn once. Degenerate triangles give no edge. Above
+ * kMaxWireframeFilterTriangles triangles the matching is skipped (memory) and every edge of every
+ * triangle is returned.
  */
 inline constexpr std::size_t kMaxWireframeFilterTriangles = 200'000;
 std::vector<WireVertex> buildRoomWireframe(std::span<const DrawVertex> triangles);

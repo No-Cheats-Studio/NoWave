@@ -1,5 +1,8 @@
 #include "viewport/Picking.h"
 
+#include "viewport/ModelCatalog.h"
+
+#include <glm/ext/matrix_transform.hpp>
 #include <glm/geometric.hpp>
 #include <glm/trigonometric.hpp>
 
@@ -107,5 +110,82 @@ FurnitureTransform clampIntoRoom(const FurnitureInstance& piece, FurnitureTransf
     transform.position.x = clampInside(transform.position.x, room.min.x, room.max.x, reachX);
     transform.position.z = clampInside(transform.position.z, room.min.z, room.max.z, reachZ);
     return transform;
+}
+
+std::vector<EmitterHull> emitterHulls(std::span<const DrawVertex> models, std::span<const Placement> placements)
+{
+    std::vector<EmitterHull> hulls;
+    hulls.reserve(placements.size());
+    std::size_t next = 0;
+    for (const Placement& placement : placements)
+    {
+        const ModelMesh* mesh = modelForKey(placement.model);
+        if (mesh == nullptr || next + mesh->vertices.size() > models.size() || mesh->vertices.empty())
+            return {};
+        EmitterHull hull;
+        hull.first = next;
+        hull.count = mesh->vertices.size();
+        hull.anchor = glm::vec3(placement.transform * glm::vec4(mesh->anchor, 1.0f));
+        hull.min = glm::vec3(std::numeric_limits<float>::max());
+        hull.max = glm::vec3(std::numeric_limits<float>::lowest());
+        for (std::size_t i = next; i < next + hull.count; ++i)
+        {
+            hull.min = glm::min(hull.min, models[i].position);
+            hull.max = glm::max(hull.max, models[i].position);
+        }
+        hulls.push_back(hull);
+        next += hull.count;
+    }
+    if (next != models.size())
+        return {};
+    return hulls;
+}
+
+float emitterScale(const EmitterHull& hull, glm::vec3 eye, float fovDeg, float viewportHeightPx, float minPx) noexcept
+{
+    const glm::vec3 size = hull.max - hull.min;
+    const float edge = std::max({ size.x, size.y, size.z });
+    const glm::vec3 centre = 0.5f * (hull.min + hull.max);
+    const float distance = glm::length(eye - centre);
+    const float tanHalf = std::tan(glm::radians(fovDeg) * 0.5f);
+    if (!(edge > 0.0f) || !(distance > 0.0f) || !(tanHalf > 0.0f) || !(viewportHeightPx > 0.0f) || !(minPx > 0.0f)
+        || !std::isfinite(edge) || !std::isfinite(distance) || !std::isfinite(tanHalf))
+        return 1.0f;
+    const bool inside = eye.x >= hull.min.x && eye.x <= hull.max.x && eye.y >= hull.min.y && eye.y <= hull.max.y
+                        && eye.z >= hull.min.z && eye.z <= hull.max.z;
+    if (inside)
+        return 1.0f;
+    const float pixels = edge * (viewportHeightPx / (2.0f * tanHalf)) / distance;
+    return pixels >= minPx ? 1.0f : std::min(minPx / pixels, kMaxEmitterScale);
+}
+
+glm::mat4 emitterEnlargement(const EmitterHull& hull, float scale) noexcept
+{
+    return glm::translate(glm::mat4(1.0f), hull.anchor) * glm::scale(glm::mat4(1.0f), glm::vec3(scale))
+           * glm::translate(glm::mat4(1.0f), -hull.anchor);
+}
+
+std::optional<std::size_t> pickEmitter(const Ray& ray, std::span<const EmitterHull> hulls, const CameraPose& view,
+                                       float viewportHeightPx, float minPx)
+{
+    if (!finite(ray.origin) || !finite(ray.direction) || glm::dot(ray.direction, ray.direction) <= 0.0f)
+        return std::nullopt;
+    std::optional<std::size_t> best;
+    float bestT = std::numeric_limits<float>::max();
+    for (std::size_t i = 0; i < hulls.size(); ++i)
+    {
+        const EmitterHull& hull = hulls[i];
+        const float scale = emitterScale(hull, view.position, view.fovDeg, viewportHeightPx, minPx);
+        // The enlargement is a scale about the anchor, so the box scales the same way.
+        const glm::vec3 lo = hull.anchor + (hull.min - hull.anchor) * scale;
+        const glm::vec3 hi = hull.anchor + (hull.max - hull.anchor) * scale;
+        const std::optional<float> t = hitBox(ray, lo, hi);
+        if (t && *t < bestT)
+        {
+            bestT = *t;
+            best = i;
+        }
+    }
+    return best;
 }
 } // namespace nowave::viewport

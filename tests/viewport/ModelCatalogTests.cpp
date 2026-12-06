@@ -23,6 +23,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -377,6 +378,59 @@ TEST_CASE("Every emitter model is a real shape with a group-coloured part, a foo
             CHECK(mesh.footprintM.y == mesh.referenceSizeM.z);
             // At the default pose the point sits 1.5 m above the foot.
             CHECK(std::abs(mesh.anchor.y * mesh.referenceSizeM.y - 1.5f) < 0.02f);
+        }
+    }
+}
+
+namespace
+{
+double srgbToLinear(double c)
+{
+    return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+}
+
+/** WCAG relative luminance of an sRGB colour with each channel scaled by `shade` (the room shader's light). */
+double shadedLuminance(const glm::vec4& tint, double shade)
+{
+    return 0.2126 * srgbToLinear(std::min(1.0, tint.r * shade)) + 0.7152 * srgbToLinear(std::min(1.0, tint.g * shade))
+           + 0.0722 * srgbToLinear(std::min(1.0, tint.b * shade));
+}
+
+/** A wood tone: red over green over blue, green 60-85 % and blue 40-80 % of red (the tones of the catalogue). */
+bool isWoodTone(const glm::vec4& t)
+{
+    return t.r > t.g && t.g > t.b && t.g / t.r >= 0.60f && t.g / t.r <= 0.85f && t.b / t.r >= 0.40f && t.b / t.r <= 0.80f;
+}
+} // namespace
+
+TEST_CASE("The wooden feet of chairs, tables, sofas and the mixing console stand out from the parquet (P5-12)",
+          "[viewport][models]")
+{
+    // Parquet (WoodFloor043_color.jpg) as the room shader shows it on a floor (map times the light,
+    // shade 0.918): mean relative luminance 0.0643, measured over the whole map. A vertical face of a
+    // leg is lit with 0.54 (facing z) to 0.60 (facing x) of its colour; the average serves.
+    constexpr double kParquetLuminance = 0.0643;
+    constexpr double kLegShade = 0.57;
+    constexpr double kMinContrast = 1.5; // (L_leg + 0.05) / (L_floor + 0.05), the WCAG form
+    constexpr float kFoot = 1e-3f;       // hull units: a vertex on the floor
+
+    for (const std::string_view key : { "armchair", "bed", "bench", "chair", "coffee_table", "dining_table", "sofa",
+                                        "mixing_console" })
+    {
+        DYNAMIC_SECTION(std::string(key))
+        {
+            const ModelMesh* mesh = furnitureModel(key);
+            REQUIRE(mesh != nullptr);
+            std::size_t woodenFeet = 0;
+            for (const DrawVertex& v : mesh->vertices)
+            {
+                if (v.position.y > kFoot || !isWoodTone(v.tint))
+                    continue;
+                ++woodenFeet;
+                const double contrast = (shadedLuminance(v.tint, kLegShade) + 0.05) / (kParquetLuminance + 0.05);
+                CHECK(contrast >= kMinContrast);
+            }
+            CHECK(woodenFeet > 0); // the piece does stand on wood
         }
     }
 }

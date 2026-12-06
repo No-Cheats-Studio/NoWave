@@ -8,11 +8,13 @@
 #include <glm/trigonometric.hpp>
 
 #include <nowave/generator/RoomPresets.h>
+#include <nowave/generator/SceneBuilder.h>
 #include <nowave/material/MaterialLibrary.h>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -313,29 +315,37 @@ TEST_CASE("Wireframe: a flat wall of many triangles keeps only its outline", "[v
     CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 1, 0, 0 }) == 1); // boundary edges stay, once
     CHECK(segmentsBetween(lines, { 3, 2, 0 }, { 3, 3, 0 }) == 1);
     for (const WireVertex& v : lines)
+    {
         CHECK(v.faceNormal == glm::vec3(0.0f, 0.0f, 1.0f));
+        CHECK(v.faceNormal2 == v.faceNormal); // an outline edge has one face
+    }
 }
 
-TEST_CASE("Wireframe: edges between different planes stay once per face, coplanar ones with another look once", "[viewport][wireframe]")
+TEST_CASE("Wireframe: an edge between different planes is drawn once with both normals, coplanar ones with another look once", "[viewport][wireframe]")
 {
     using nowave::viewport::buildRoomWireframe;
-    SECTION("a cube: 12 edges for each of the two faces, no face diagonal, every segment with the normal of its face")
+    SECTION("a cube: its 12 edges once, no face diagonal, every segment with the normals of its two faces")
     {
         const RoomMesh mesh = cube({ true, true, true, true, true, true });
         TextureAssignment textures;
         const DrawBatch batch = nowave::viewport::buildRoomDrawData(mesh, {}, textures);
         const auto lines = buildRoomWireframe(batch.vertices);
-        CHECK(lines.size() == 2 * 24);
+        CHECK(lines.size() == 2 * 12); // P5-12: was 2 * 24, every corner edge once per face
         CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 0, 1, 1 }) == 0);
         CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 1, 1, 0 }) == 0);
-        CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 0, 0, 1 }) == 2); // the edge of the -x and the -y face
+        CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 0, 0, 1 }) == 1); // the edge of the -x and the -y face, once
         for (std::size_t i = 0; i < lines.size(); i += 2)
         {
             CHECK(glm::length(lines[i].faceNormal) == Catch::Approx(1.0f));
+            CHECK(glm::length(lines[i].faceNormal2) == Catch::Approx(1.0f));
             CHECK(lines[i].faceNormal == lines[i + 1].faceNormal);
-            // Inward faces: the normal looks at the centre of the cube from the middle of the segment.
+            CHECK(lines[i].faceNormal2 == lines[i + 1].faceNormal2);
+            // The faces of a cube meet at a right angle.
+            CHECK(glm::dot(lines[i].faceNormal, lines[i].faceNormal2) == Catch::Approx(0.0f).margin(1e-4));
+            // Inward faces: both normals look at the centre of the cube from the middle of the segment.
             const glm::vec3 middle = 0.5f * (lines[i].position + lines[i + 1].position);
             CHECK(glm::dot(lines[i].faceNormal, glm::vec3(0.5f) - middle) > 0.0f);
+            CHECK(glm::dot(lines[i].faceNormal2, glm::vec3(0.5f) - middle) > 0.0f);
         }
     }
     SECTION("two coplanar cells of different materials: the seam between them is drawn once")
@@ -357,7 +367,7 @@ TEST_CASE("Wireframe: edges between different planes stay once per face, coplana
         const DrawBatch batch = nowave::viewport::buildRoomDrawData(mesh, {}, textures);
         CHECK(buildRoomWireframe(batch.vertices).size() == 2 * 6);
     }
-    SECTION("a fold of 5 degrees keeps the shared edge for both faces, a fold of 0.1 degrees does not")
+    SECTION("a fold of 5 degrees keeps the shared edge once, a fold of 0.1 degrees does not")
     {
         const auto fold = [](float degrees)
         {
@@ -366,16 +376,87 @@ TEST_CASE("Wireframe: edges between different planes stay once per face, coplana
             return std::vector<DrawVertex> { vertexAt(-1, 0, 0), vertexAt(0, 0, 0), vertexAt(0, 1, 0),
                                              vertexAt(0, 0, 0), vertexAt(1, 0, rise), vertexAt(0, 1, 0) };
         };
-        CHECK(segmentsBetween(buildRoomWireframe(fold(5.0f)), { 0, 0, 0 }, { 0, 1, 0 }) == 2);
+        const auto folded = buildRoomWireframe(fold(5.0f));
+        CHECK(segmentsBetween(folded, { 0, 0, 0 }, { 0, 1, 0 }) == 1);
+        for (std::size_t i = 0; i + 1 < folded.size(); i += 2)
+            if (segmentsBetween({ folded[i], folded[i + 1] }, { 0, 0, 0 }, { 0, 1, 0 }) == 1)
+                CHECK(glm::dot(folded[i].faceNormal, folded[i].faceNormal2) < 0.999f); // two different faces, not one twice
         CHECK(segmentsBetween(buildRoomWireframe(fold(0.1f)), { 0, 0, 0 }, { 0, 1, 0 }) == 0);
     }
-    SECTION("neighbours with opposite windings (a double-sided wall) keep the shared edge")
+    SECTION("neighbours with opposite windings (a double-sided wall) keep the shared edge, once, with both normals")
     {
         const std::vector<DrawVertex> twin { vertexAt(0, 0, 0), vertexAt(1, 0, 0), vertexAt(0, 1, 0),
                                              vertexAt(0, 0, 0), vertexAt(-1, 1, 0), vertexAt(0, 1, 0) };
         // The triangles share (0,0,0)-(0,1,0) and turn their fronts to opposite sides.
-        CHECK(segmentsBetween(buildRoomWireframe(twin), { 0, 0, 0 }, { 0, 1, 0 }) == 2);
+        const auto lines = buildRoomWireframe(twin);
+        CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 0, 1, 0 }) == 1);
+        for (std::size_t i = 0; i + 1 < lines.size(); i += 2)
+            if (segmentsBetween({ lines[i], lines[i + 1] }, { 0, 0, 0 }, { 0, 1, 0 }) == 1)
+                CHECK(glm::dot(lines[i].faceNormal, lines[i].faceNormal2) < 0.0f); // the fronts turn to opposite sides
     }
+}
+
+TEST_CASE("Wireframe: a corner cut differently on its two sides (T-junction) is drawn once, with both normals", "[viewport][wireframe]")
+{
+    using nowave::viewport::buildRoomWireframe;
+    // The floor (y = 0, 0..2 x 0..2) has one edge along z = 0 from x = 0 to 2. The wall (z = 0, 0..2 x 0..1)
+    // is two panels, so its base edge has a vertex at x = 1 that the floor's edge does not have.
+    const std::vector<DrawVertex> scene {
+        // floor, normal +y: (0,0,0) (0,0,2) (2,0,2) and (0,0,0) (2,0,2) (2,0,0)
+        vertexAt(0, 0, 0), vertexAt(0, 0, 2), vertexAt(2, 0, 2), vertexAt(0, 0, 0), vertexAt(2, 0, 2), vertexAt(2, 0, 0),
+        // wall, normal +z: left panel x 0..1, right panel x 1..2
+        vertexAt(0, 0, 0), vertexAt(1, 0, 0), vertexAt(1, 1, 0), vertexAt(0, 0, 0), vertexAt(1, 1, 0), vertexAt(0, 1, 0),
+        vertexAt(1, 0, 0), vertexAt(2, 0, 0), vertexAt(2, 1, 0), vertexAt(1, 0, 0), vertexAt(2, 1, 0), vertexAt(1, 1, 0),
+    };
+    const auto lines = buildRoomWireframe(scene);
+    // The base is drawn as the two pieces, once each, and not as the floor's whole edge on top of them.
+    CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 1, 0, 0 }) == 1);
+    CHECK(segmentsBetween(lines, { 1, 0, 0 }, { 2, 0, 0 }) == 1);
+    CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 2, 0, 0 }) == 0);
+    for (std::size_t i = 0; i + 1 < lines.size(); i += 2)
+        if (lines[i].position.y == 0.0f && lines[i + 1].position.y == 0.0f && lines[i].position.z == 0.0f
+            && lines[i + 1].position.z == 0.0f)
+        {
+            // The floor and the wall meet here at a right angle: one normal each.
+            CHECK(glm::dot(lines[i].faceNormal, lines[i].faceNormal2) == Catch::Approx(0.0f).margin(1e-4));
+            CHECK(lines[i].faceNormal == lines[i + 1].faceNormal);
+        }
+    // The seam between the two panels (x = 1, up the wall) is an inner edge of one plane: gone.
+    CHECK(segmentsBetween(lines, { 1, 0, 0 }, { 1, 1, 0 }) == 0);
+    // Total: the base in 2 pieces, the wall's other outline (left side, top in 2 pieces, right side) and the
+    // floor's other outline (3 edges): 2 + 4 + 3 segments.
+    CHECK(lines.size() == 2 * 9);
+}
+
+TEST_CASE("Wireframe: an edge of three triangles is drawn once per two plane sides, a partial overlap is cut", "[viewport][wireframe]")
+{
+    using nowave::viewport::buildRoomWireframe;
+    // Three sheets on the edge (0,0,0)-(0,1,0), their fronts to +z, +x and -z (a T-wall: the two halves
+    // of the wall z = 0 face opposite sides, the partition x = 0 stands on it).
+    const std::vector<DrawVertex> tee {
+        vertexAt(0, 0, 0), vertexAt(1, 0, 0), vertexAt(0, 1, 0),  // normal +z
+        vertexAt(0, 0, 0), vertexAt(0, 1, 0), vertexAt(0, 0, 1),  // normal +x
+        vertexAt(0, 0, 0), vertexAt(-1, 0, 0), vertexAt(0, 1, 0), // normal -z
+    };
+    const auto lines = buildRoomWireframe(tee);
+    // Three distinct sides: two segments on the shared edge, not three.
+    CHECK(segmentsBetween(lines, { 0, 0, 0 }, { 0, 1, 0 }) == 2);
+
+    // A floor edge along x = 0..3 and a wall edge along x = 2..5 on the same line overlap by one metre:
+    // both are cut at each other's end points, the overlap is drawn once with both normals.
+    const std::vector<DrawVertex> partial {
+        vertexAt(0, 0, 0), vertexAt(0, 0, 1), vertexAt(3, 0, 0), // floor, normal +y, base (0,0,0)-(3,0,0)
+        vertexAt(2, 0, 0), vertexAt(5, 0, 0), vertexAt(5, 1, 0), // wall, normal +z, base (2,0,0)-(5,0,0)
+    };
+    const auto cut = buildRoomWireframe(partial);
+    CHECK(segmentsBetween(cut, { 0, 0, 0 }, { 2, 0, 0 }) == 1); // the floor alone
+    CHECK(segmentsBetween(cut, { 2, 0, 0 }, { 3, 0, 0 }) == 1); // both: once
+    CHECK(segmentsBetween(cut, { 3, 0, 0 }, { 5, 0, 0 }) == 1); // the wall alone
+    CHECK(segmentsBetween(cut, { 0, 0, 0 }, { 3, 0, 0 }) == 0);
+    CHECK(segmentsBetween(cut, { 2, 0, 0 }, { 5, 0, 0 }) == 0);
+    for (std::size_t i = 0; i + 1 < cut.size(); i += 2)
+        if (segmentsBetween({ cut[i], cut[i + 1] }, { 2, 0, 0 }, { 3, 0, 0 }) == 1)
+            CHECK(glm::dot(cut[i].faceNormal, cut[i].faceNormal2) == Catch::Approx(0.0f).margin(1e-4));
 }
 
 TEST_CASE("Wireframe: degenerate input, shared corners within 0.1 mm, very large rooms", "[viewport][wireframe]")
@@ -424,6 +505,52 @@ TEST_CASE("Wireframe: every preset loses the triangulation diagonals and keeps u
         // Unfiltered: three edges per triangle. The rooms are boxes of rectangles, so less than 2/3 remain.
         CHECK(lines.size() / 2 < 2 * mesh->triangles.size());
         for (const WireVertex& v : lines)
+        {
             CHECK(glm::length(v.faceNormal) == Catch::Approx(1.0f).margin(1e-4));
+            CHECK(glm::length(v.faceNormal2) == Catch::Approx(1.0f).margin(1e-4));
+        }
+    }
+}
+
+TEST_CASE("Wireframe: no segment of a preset lies on another one (a corner is drawn once)", "[viewport][wireframe]")
+{
+    // Alpha 0.45 per line: two lines on top of each other make a darker edge (P4-09 finding 5).
+    // A segment lies on another when it is collinear with it and the two overlap by more than 1 mm.
+    for (const auto& info : nowave::RoomPresets::getAll())
+    {
+        CAPTURE(info.key);
+        // As the viewport draws it: the furniture is hidden (its models are drawn instead).
+        const nowave::Result<nowave::SceneDocument> document = nowave::RoomPresets::sceneDocument(info.id);
+        REQUIRE(document.ok());
+        const nowave::Result<nowave::BuiltScene> built = nowave::buildScene(*document.value);
+        REQUIRE(built.ok());
+        TextureAssignment textures;
+        const DrawBatch batch = nowave::viewport::buildRoomDrawData(*built.value->mesh, built.value->furniture, textures);
+        const auto lines = nowave::viewport::buildRoomWireframe(batch.vertices);
+        const std::size_t count = lines.size() / 2;
+        std::size_t overlapping = 0;
+        for (std::size_t a = 0; a < count; ++a)
+        {
+            const glm::dvec3 p(lines[2 * a].position), q(lines[2 * a + 1].position);
+            const glm::dvec3 d = q - p;
+            const double length = glm::length(d);
+            if (length < 1e-6)
+                continue;
+            const glm::dvec3 u = d / length;
+            for (std::size_t b = a + 1; b < count; ++b)
+            {
+                const glm::dvec3 r(lines[2 * b].position), s(lines[2 * b + 1].position);
+                // Both end points of b on the line of a (0.1 mm), then the overlap of the two intervals.
+                const auto distance = [&](const glm::dvec3& x) { return glm::length(glm::cross(x - p, u)); };
+                if (distance(r) > 1e-4 || distance(s) > 1e-4)
+                    continue;
+                const double tr = glm::dot(r - p, u), ts = glm::dot(s - p, u);
+                const double overlap = std::min(length, std::max(tr, ts)) - std::max(0.0, std::min(tr, ts));
+                if (overlap > 1e-3)
+                    ++overlapping;
+            }
+        }
+        INFO("segments " << count << ", overlapping pairs " << overlapping);
+        CHECK(overlapping == 0);
     }
 }

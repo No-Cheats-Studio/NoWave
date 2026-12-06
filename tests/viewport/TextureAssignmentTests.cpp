@@ -72,7 +72,8 @@ TEST_CASE("Texture assignment: every built-in material with a reference gets the
         REQUIRE(layer < textures.layers().size());
         CHECK(textures.layers()[layer] == definition.texture->asset + "_color.jpg");
         CHECK(look.tileSizeM == definition.texture->tileSizeM); // taken over unchanged
-        CHECK(look.tint == glm::vec4(1.0f));                    // opaque, the map unchanged
+        const float gain = TextureAssignment::displayGain(definition.texture->asset);
+        CHECK(look.tint == glm::vec4(gain, gain, gain, 1.0f));  // opaque, the map times its display gain
     }
     CHECK(withTexture >= 15);
     // One layer per distinct asset, nothing else (the stand-in of audience shares upholstery's).
@@ -166,6 +167,45 @@ TEST_CASE("Texture assignment: fallback table of P4-03b for the materials withou
         CHECK(none.layers().empty());
     }
     // A user material cannot take a table id (built-in ids are reserved, MaterialLibrary::add).
+}
+
+TEST_CASE("Texture assignment: only Marble006 is shown brighter (P5-12), every other map keeps tint 1", "[viewport][textures]")
+{
+    const MaterialLibrary& library = MaterialLibrary::builtIn();
+    TextureAssignment textures(library);
+    std::size_t marble = 0, others = 0;
+    for (std::size_t i = 0; i < library.size(); ++i)
+    {
+        const MaterialDefinition& definition = library.at(i);
+        if (!definition.texture || definition.texture->asset.empty() || definition.toAcoustic().texture == SurfaceTexture::Glass)
+            continue;
+        CAPTURE(definition.id, definition.texture->asset);
+        const SurfaceLook look = textures.look(definition.toAcoustic());
+        REQUIRE(look.layer >= 0.0f);
+        if (definition.texture->asset == "Marble006")
+        {
+            ++marble;
+            CHECK(look.tint.r > 1.0f);
+            CHECK(look.tint == glm::vec4(look.tint.r, look.tint.r, look.tint.r, 1.0f)); // grey: the hue stays
+        }
+        else
+        {
+            ++others;
+            CHECK(look.tint == glm::vec4(1.0f));
+        }
+    }
+    CHECK(marble >= 1);
+    CHECK(others >= 10);
+
+    // The gain lifts the nearly black map (mean 0.10) to a floor that stands out from the background
+    // (>= 3:1 in the image 05 of the Glass Atrium, measured in docs/release-1-0/screens/phase-5/entwurf/bild-*),
+    // without washing the veins out entirely: between 3 and 5.
+    const float gain = TextureAssignment::displayGain("Marble006");
+    CHECK(gain >= 3.0f);
+    CHECK(gain <= 5.0f);
+    CHECK(TextureAssignment::displayGain("Wood066") == 1.0f);
+    CHECK(TextureAssignment::displayGain("marble006") == 1.0f); // asset names are exact
+    CHECK(TextureAssignment::displayGain("") == 1.0f);
 }
 
 TEST_CASE("Texture assignment: glass with a reference stays tinted, other materials get the flat style colour", "[viewport][textures]")
