@@ -766,5 +766,3 @@ repository are in `packaging/licenses/`.
 
 NoWave is a product of [No Cheats](https://no-cheats.de). Maintainer contact:
 contact@no-cheats.de.
-
-**Development:** The project was developed with the support of **ChatGPT Luna 6**.
