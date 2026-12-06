@@ -1,5 +1,6 @@
 #include "PluginEditor.h"
 #include "ui/Palette.h"
+#include "ui/Typography.h"
 
 #include <nowave/generator/GeneratorLimits.h>
 #include <nowave/generator/SceneJson.h>
@@ -7,13 +8,25 @@
 #include <nowave/scene/RoomPresets.h>
 #include <nowave/scene/SceneFileLoader.h>
 
+#include "ui/GeneratorPanel.h"
+#include "ui/MaterialEditorPanel.h"
+
+#include <algorithm>
 #include <filesystem>
 
 namespace
 {
-constexpr int kToolbarHeight = 32;
-constexpr int kHintLineHeight = 22;
 constexpr int kMaxHintCharacters = 300; // longer hints are cut here; the tooltip has them whole
+constexpr int kOpenButtonWidth = 88;
+constexpr int kBrandWidth = 96;
+constexpr int kFirstPresetMenuId = 10;
+constexpr int kRoomFileMenuId = 1;
+constexpr int kSceneFileMenuId = 2;
+
+juce::Colour colour(uint32_t argb)
+{
+    return juce::Colour(argb);
+}
 
 /** First error of a diagnostics list, English, without file system paths. */
 juce::String firstSceneError(const std::vector<nowave::Diagnostic>& diagnostics)
@@ -24,13 +37,23 @@ juce::String firstSceneError(const std::vector<nowave::Diagnostic>& diagnostics)
                    + (diagnostic.path.empty() ? juce::String() : " (" + juce::String::fromUTF8(diagnostic.path.c_str()) + ")");
     return "unknown error";
 }
+
+/** A loader message with the full path of `file` reduced to its name (messages show no paths). */
+juce::String withoutPath(const std::string& message, const juce::File& file)
+{
+    auto text = juce::String::fromUTF8(message.c_str());
+    if (file.getFullPathName().isNotEmpty())
+        text = text.replace(file.getFullPathName(), file.getFileName());
+    return text;
+}
 } // namespace
 
 NoWaveAudioProcessorEditor::NoWaveAudioProcessorEditor(NoWaveAudioProcessor& processor)
     : AudioProcessorEditor(&processor),
       audioProcessor(processor),
+      materialCatalog(nowave::MaterialCatalog::withDefaultUserDirectory()),
       startScreen(
-          [this](const juce::File& file) { loadRoomFromFile(file); },
+          [this](const juce::File& file) { openFile(file); },
           [this](nowave::RoomPresetId presetId) { loadRoomPreset(presetId); }),
       viewport3D(
           processor.getParameterPointers(),
@@ -59,55 +82,176 @@ NoWaveAudioProcessorEditor::NoWaveAudioProcessorEditor(NoWaveAudioProcessor& pro
                                   : 0;
                    })
 {
+    namespace token = nowave::token;
+
     addAndMakeVisible(startScreen);
     addChildComponent(viewport3D);
     addChildComponent(bottomControlBar);
     addChildComponent(sourcesPanel);
+    addAndMakeVisible(sidePanels);
 
-    openSceneButton.setColour(juce::TextButton::buttonColourId, nowave::palette::viewportButton);
-    openSceneButton.setColour(juce::TextButton::textColourOffId, nowave::palette::text);
-    openSceneButton.setTooltip("Open a room scene (.json) and use it as the room.");
-    openSceneButton.onClick = [this] { chooseSceneFile(); };
-    addAndMakeVisible(openSceneButton);
-    sceneStatusLabel.setFont(juce::FontOptions(12.5f));
-    sceneStatusLabel.setMinimumHorizontalScale(1.0f);
+    sidePanels.addPanel("generator", "Generator", nowave::icons::generator(),
+                        std::make_unique<nowave::GeneratorPanel>(processor, materialCatalog));
+    sidePanels.addPanel("materials", "Materials", nowave::icons::materials(),
+                        std::make_unique<nowave::MaterialEditorPanel>(processor, materialCatalog));
+    sidePanels.onOpenPanelChanged = [this] { layoutChanged(); };
+
+    brandLine.setText("NoWave", juce::dontSendNotification);
+    brandLine.setTextFont(nowave::typography::display(token::sizeTitle3, nowave::typography::Weight::bold));
+    brandLine.setColour(juce::Label::textColourId, colour(token::textPrimary));
+    brandLine.setInterceptsMouseClicks(false, false);
+    addAndMakeVisible(brandLine);
+
+    sceneStatusLabel.setTextFont(nowave::typography::text(token::sizeFootnote));
+    sceneStatusLabel.setColour(juce::Label::textColourId, colour(token::textDim));
+    sceneStatusLabel.setJustificationType(juce::Justification::centred);
     addAndMakeVisible(sceneStatusLabel);
-    roomHintLabel.setFont(juce::FontOptions(12.0f));
-    roomHintLabel.setMinimumHorizontalScale(1.0f); // too long: ellipsis, not squeezed
-    roomHintLabel.setColour(juce::Label::textColourId, nowave::palette::warning);
-    roomHintLabel.setColour(juce::Label::backgroundColourId, nowave::palette::panel);
+
+    roomHintLabel.setTextFont(nowave::typography::text(token::sizeFootnote));
+    roomHintLabel.setHorizontalPadding(token::space3);
+    roomHintLabel.setColour(juce::Label::textColourId, colour(token::warning));
+    roomHintLabel.setColour(juce::Label::backgroundColourId, colour(token::panel));
     addChildComponent(roomHintLabel);
+
+    openButton.setColour(juce::TextButton::buttonColourId, colour(token::fill2));
+    openButton.setTooltip("Open a room preset, a room file (.obj, .fbx) or a scene (.json).");
+    openButton.onClick = [this] { showOpenMenu(); };
+    addAndMakeVisible(openButton);
+
+    sourcesToggle.setClickingTogglesState(true);
+    sourcesToggle.onClick = [this] { toggleSources(); };
+    addChildComponent(sourcesToggle);
 
     viewport3D.onRoomEdit = [this](const nowave::RoomEdit& edit) { return applyRoomEdit(edit); };
     viewport3D.onRoomViewChanged = [this](const nowave::RoomView& view) { roomViewChanged(view); };
 
+    namespace layout = nowave::layout;
     setResizable(true, true);
-    setResizeLimits(880, 560, 1920, 1200);
-    setSize(1080, 680);
+    setResizeLimits(layout::kMinEditorWidth, layout::kMinEditorHeight, layout::kMaxEditorWidth, layout::kMaxEditorHeight);
+    const auto stored = processor.getEditorSize();
+    setSize(std::clamp(stored ? stored->first : layout::kDefaultEditorWidth, layout::kMinEditorWidth, layout::kMaxEditorWidth),
+            std::clamp(stored ? stored->second : layout::kDefaultEditorHeight, layout::kMinEditorHeight, layout::kMaxEditorHeight));
 
     // The room the processor already has (also one restored from a state) shows at once.
     viewport3D.refresh();
+
+    // After the children exist: a child made earlier would keep the value box of its old look.
+    setLookAndFeel(&lookAndFeel.get());
+    sizeTracking = true;
+}
+
+NoWaveAudioProcessorEditor::~NoWaveAudioProcessorEditor()
+{
+    setLookAndFeel(nullptr);
+}
+
+bool NoWaveAudioProcessorEditor::addExternalPanel(juce::String id, juce::String title, juce::Path icon,
+                                                  std::unique_ptr<juce::Component> content)
+{
+    if (!sidePanels.addPanel(std::move(id), std::move(title), std::move(icon), std::move(content)))
+        return false;
+    sidePanels.sendLookAndFeelChange(); // the new panel was built before it saw this editor's look
+    layoutChanged();
+    return true;
 }
 
 void NoWaveAudioProcessorEditor::paint(juce::Graphics& g)
 {
-    g.fillAll(nowave::palette::background);
+    namespace token = nowave::token;
+    g.fillAll(colour(token::bg));
+
+    auto topBar = layoutRects.topBar;
+    g.setColour(colour(token::panelDeep));
+    g.fillRect(topBar);
+    g.setColour(colour(token::borderSoft));
+    g.fillRect(topBar.removeFromBottom(1));
+
+    if (!layoutRects.sourcesRail.isEmpty())
+    {
+        auto column = layoutRects.sourcesRail;
+        g.setColour(colour(token::panelDeep));
+        g.fillRect(column);
+        g.setColour(colour(token::borderSoft));
+        g.fillRect(column.removeFromLeft(1));
+    }
+}
+
+void NoWaveAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
+{
+    if (!isFileDragOver)
+        return;
+    g.setColour(colour(nowave::token::accent));
+    g.drawRect(getLocalBounds(), static_cast<int>(nowave::token::focusRingWidth));
 }
 
 void NoWaveAudioProcessorEditor::resized()
 {
-    auto area = getLocalBounds();
-    auto toolbar = area.removeFromTop(kToolbarHeight).reduced(6, 3);
-    openSceneButton.setBounds(toolbar.removeFromLeft(130));
-    sceneStatusLabel.setBounds(toolbar.reduced(8, 0));
-    startScreen.setBounds(area);
-    if (roomHintLabel.isVisible())
-        roomHintLabel.setBounds(area.removeFromTop(kHintLineHeight).reduced(6, 0));
+    namespace token = nowave::token;
+    layoutRects = nowave::computeEditorLayout(getLocalBounds(), currentLayoutState(), bottomControlBar.getPreferredHeight());
+    // A request for the sources panel that does not fit (a side panel opened later) is dropped: the
+    // panel opened last wins. toggleSources() closes the side panel when the sources are asked for last.
+    if (sourcesExpanded && layoutRects.sourcesCollapsed)
+        sourcesExpanded = false;
 
-    const int bottomBarHeight = bottomControlBar.getPreferredHeight();
-    bottomControlBar.setBounds(area.removeFromBottom(bottomBarHeight));
-    sourcesPanel.setBounds(area.removeFromRight(nowave::SourcesPanel::getPreferredWidth()));
-    viewport3D.setBounds(area);
+    auto bar = layoutRects.topBar.reduced(token::space3, (layoutRects.topBar.getHeight() - token::controlHeightM) / 2);
+    brandLine.setBounds(bar.removeFromLeft(kBrandWidth));
+    openButton.setBounds(bar.removeFromRight(kOpenButtonWidth));
+    sceneStatusLabel.setBounds(bar.reduced(token::space3, 0));
+
+    sidePanels.setBounds(layoutRects.panel.isEmpty() ? layoutRects.rail : layoutRects.rail.getUnion(layoutRects.panel));
+    startScreen.setBounds(layoutRects.content);
+    roomHintLabel.setBounds(layoutRects.hint);
+    viewport3D.setBounds(layoutRects.viewport);
+    sourcesPanel.setBounds(layoutRects.sources.withTrimmedRight(layoutRects.sourcesRail.getWidth()));
+    sourcesToggle.setBounds(layoutRects.sourcesRail.isEmpty()
+                                ? juce::Rectangle<int>()
+                                : juce::Rectangle<int>(token::controlHeightM, token::controlHeightM)
+                                      .withCentre({ layoutRects.sourcesRail.getCentreX(),
+                                                    layoutRects.sourcesRail.getY() + token::space2 + token::controlHeightM / 2 }));
+    bottomControlBar.setBounds(layoutRects.bottomBar);
+
+    sourcesPanel.setVisible(isRoomLoaded && !layoutRects.sourcesCollapsed);
+    sourcesToggle.setVisible(isRoomLoaded && !layoutRects.sourcesRail.isEmpty());
+    sourcesToggle.setToggleState(!layoutRects.sourcesCollapsed, juce::dontSendNotification);
+    const juce::String sourcesText = layoutRects.sourcesCollapsed ? "Show sources" : "Hide sources";
+    sourcesToggle.setTooltip(sourcesText);
+    sourcesToggle.setTitle(sourcesText);
+
+    repaint();
+    if (sizeTracking)
+        audioProcessor.setEditorSize(getWidth(), getHeight());
+}
+
+nowave::LayoutState NoWaveAudioProcessorEditor::currentLayoutState() const
+{
+    nowave::LayoutState state;
+    state.panelOpen = sidePanels.isPanelOpen();
+    for (int i = 0; i < sidePanels.getNumPanels(); ++i)
+        if (sidePanels.getPanelId(i) == sidePanels.getOpenPanelId())
+            state.panelId = i;
+    state.startScreen = !isRoomLoaded;
+    state.hintVisible = roomHintLabel.isVisible();
+    state.sourcesExpanded = sourcesExpanded;
+    return state;
+}
+
+void NoWaveAudioProcessorEditor::layoutChanged()
+{
+    resized();
+}
+
+void NoWaveAudioProcessorEditor::toggleSources()
+{
+    const bool expand = layoutRects.sourcesCollapsed;
+    sourcesExpanded = expand;
+    if (expand && sidePanels.isPanelOpen())
+    {
+        // The sources were asked for last: if both do not fit, the side panel makes room.
+        const auto fitted = nowave::computeEditorLayout(getLocalBounds(), currentLayoutState(), bottomControlBar.getPreferredHeight());
+        if (fitted.sourcesCollapsed)
+            sidePanels.closePanel();
+    }
+    layoutChanged();
 }
 
 juce::Result NoWaveAudioProcessorEditor::loadSceneFile(NoWaveAudioProcessor& processor, const juce::File& file)
@@ -136,22 +280,73 @@ void NoWaveAudioProcessorEditor::openSceneFile(const juce::File& file)
     showRoomView();
 }
 
+void NoWaveAudioProcessorEditor::openFile(const juce::File& file)
+{
+    const auto path = file.getFullPathName();
+    if (nowave::StartScreenComponent::isSceneFile(path))
+        openSceneFile(file);
+    else if (nowave::StartScreenComponent::isSupportedFile(path))
+        loadRoomFromFile(file);
+    else
+        setSceneStatus(nowave::StartScreenComponent::unsupportedFileMessage(), true);
+}
+
+void NoWaveAudioProcessorEditor::showOpenMenu()
+{
+    juce::PopupMenu presets;
+    const auto& infos = nowave::RoomPresets::getAll();
+    for (std::size_t i = 0; i < infos.size(); ++i)
+        presets.addItem(kFirstPresetMenuId + static_cast<int>(i), infos[i].displayName);
+
+    juce::PopupMenu menu;
+    menu.addSubMenu("Room preset", presets);
+    menu.addItem(kRoomFileMenuId, "Room file (.obj, .fbx)...");
+    menu.addItem(kSceneFileMenuId, "Scene (.json)...");
+
+    juce::Component::SafePointer<NoWaveAudioProcessorEditor> safe(this);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&openButton).withMinimumWidth(openButton.getWidth()),
+                       [safe](int result)
+                       {
+                           if (safe == nullptr || result == 0)
+                               return;
+                           if (result == kRoomFileMenuId)
+                               safe->chooseRoomFile();
+                           else if (result == kSceneFileMenuId)
+                               safe->chooseSceneFile();
+                           else if (const auto index = static_cast<std::size_t>(result - kFirstPresetMenuId);
+                                    index < nowave::RoomPresets::getAll().size())
+                               safe->loadRoomPreset(nowave::RoomPresets::getAll()[index].id);
+                       });
+}
+
+void NoWaveAudioProcessorEditor::chooseRoomFile()
+{
+    chooseFile("Open a room file (.obj, .fbx)", "*.obj;*.fbx");
+}
+
 void NoWaveAudioProcessorEditor::chooseSceneFile()
 {
-    sceneChooser = std::make_unique<juce::FileChooser>(
-        "Open a scene (.json)", juce::File::getSpecialLocation(juce::File::userDocumentsDirectory), "*.json");
+    chooseFile("Open a scene (.json)", "*.json");
+}
+
+void NoWaveAudioProcessorEditor::chooseFile(const juce::String& title, const char* filter)
+{
+    fileChooser = std::make_unique<juce::FileChooser>(
+        title, juce::File::getSpecialLocation(juce::File::userDocumentsDirectory), filter);
     constexpr int chooserFlags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
-    sceneChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& chooser)
+    fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& chooser)
     {
         if (const auto file = chooser.getResult(); file != juce::File())
-            openSceneFile(file);
+            openFile(file);
     });
 }
 
 void NoWaveAudioProcessorEditor::setSceneStatus(const juce::String& message, bool isError)
 {
-    sceneStatusLabel.setColour(juce::Label::textColourId, isError ? nowave::palette::error : nowave::palette::textSubtle);
+    sceneStatusLabel.setColour(juce::Label::textColourId,
+                               colour(isError ? nowave::token::danger : nowave::token::textDim));
     sceneStatusLabel.setText(message, juce::dontSendNotification);
+    sceneStatusLabel.setTooltip(message);
     startScreen.setStatusMessage(message, isError);
 }
 
@@ -167,13 +362,12 @@ void NoWaveAudioProcessorEditor::loadRoomFromFile(const juce::File& file)
     const auto result = loadRoomFile(file);
     if (!result.success || result.mesh == nullptr)
     {
-        startScreen.setStatusMessage(
-            "Failed to load room: " + juce::String(result.errorMessage), true);
+        setSceneStatus("Failed to load room: " + withoutPath(result.errorMessage, file), true);
         return;
     }
 
     audioProcessor.setRoomMesh(result.mesh, "file", file.getFullPathName(), result.warnings);
-    startScreen.setStatusMessage("", false);
+    setSceneStatus("Room loaded: " + file.getFileName(), false);
     viewport3D.refresh();
     showRoomView();
 }
@@ -183,26 +377,64 @@ void NoWaveAudioProcessorEditor::loadRoomPreset(nowave::RoomPresetId presetId)
     // The processor builds the preset's scene, so its furniture can be edited (P4-05b).
     if (const auto loaded = audioProcessor.loadRoomPreset(presetId); loaded.failed())
     {
-        startScreen.setStatusMessage(loaded.getErrorMessage(), true);
+        setSceneStatus(loaded.getErrorMessage(), true);
         return;
     }
-    startScreen.setStatusMessage("", false);
+    setSceneStatus({}, false);
     viewport3D.refresh();
     showRoomView();
+}
+
+bool NoWaveAudioProcessorEditor::isInterestedInFileDrag(const juce::StringArray& files)
+{
+    // Every file: one that is not supported gets its message instead of a silent no-drop.
+    return files.size() > 0;
+}
+
+void NoWaveAudioProcessorEditor::fileDragEnter(const juce::StringArray& files, int, int)
+{
+    isFileDragOver = std::any_of(files.begin(), files.end(),
+                                 [](const juce::String& path) { return nowave::StartScreenComponent::isSupportedFile(path); });
+    repaint();
+}
+
+void NoWaveAudioProcessorEditor::fileDragExit(const juce::StringArray&)
+{
+    isFileDragOver = false;
+    repaint();
+}
+
+void NoWaveAudioProcessorEditor::filesDropped(const juce::StringArray& files, int, int)
+{
+    isFileDragOver = false;
+    repaint();
+
+    juce::String chosen;
+    for (const auto& path : files)
+        if (nowave::StartScreenComponent::isSupportedFile(path))
+        {
+            chosen = path;
+            break;
+        }
+    if (chosen.isEmpty() && files.size() > 0)
+        chosen = files[0];
+    if (chosen.isNotEmpty())
+        openFile(juce::File(chosen));
 }
 
 void NoWaveAudioProcessorEditor::showRoomView()
 {
     isRoomLoaded = true;
+    resized(); // the 3D view gets its bounds before it is shown
     startScreen.setVisible(false);
     viewport3D.setVisible(true);
     bottomControlBar.setVisible(true);
-    sourcesPanel.setVisible(true);
     showRoomHints(audioProcessor.getRoomView().hints);
 }
 
 void NoWaveAudioProcessorEditor::roomViewChanged(const nowave::RoomView& view)
 {
+    materialCatalog.setScene(view.scene);
     // A room the processor got without the editor (a state of the host, plan 2.2) replaces the
     // start screen; "Change Room" alone keeps the start screen (the generation stays).
     if (view.mesh != nullptr && !isRoomLoaded)
@@ -245,7 +477,6 @@ void NoWaveAudioProcessorEditor::showStartScreen()
     isRoomLoaded = false;
     viewport3D.setVisible(false);
     bottomControlBar.setVisible(false);
-    sourcesPanel.setVisible(false);
     roomHintLabel.setVisible(false);
     startScreen.setVisible(true);
     resized();

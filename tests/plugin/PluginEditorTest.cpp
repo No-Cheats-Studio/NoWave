@@ -1,15 +1,23 @@
 // Functional editor (phase-3 P3-12, label editor): the sources panel with the sidechain parameters,
 // the emitter snapshot the viewport draws, and "Open Scene...". The editor is created without a
 // window, so the OpenGL context of the viewport never starts; the drawing itself is not tested here.
+// P5-08a adds the layout of the real editor (rectangles, panels, sources), the files by drop and
+// by the start screen (.json, .obj, .fbx), the stored size and the look and feel.
 
 #include "PluginEditor.h"
 #include "PluginProcessor.h"
 #include "MessagePump.h"
 #include "PluginTestSupport.h"
+#include "ui/EditorLayout.h"
+#include "ui/NoCheatsLookAndFeel.h"
+#include "ui/StartScreenComponent.h"
+
+#include <nowave/generator/GeneratorLimits.h>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <memory>
@@ -275,4 +283,504 @@ TEST_CASE("Editor hint line: the MTL warning of an OBJ room, without its path, a
         CHECK(editor.getRoomHint() == warning + "  (+1 more)");
         CHECK(editor.getRoomHintTooltip() == warning + "\nA second note.");
     }
+}
+
+// === P5-08a: layout of the real editor, files, size, look and feel =====================================================
+
+namespace
+{
+
+/** Clicks a button the way a user does: the click goes through the message queue (Button::triggerClick is asynchronous). */
+void click(juce::Button& button)
+{
+#if NOWAVE_PLUGIN_TEST_CAN_PUMP
+    using namespace std::chrono_literals;
+    bool clicked = false;
+    const auto previous = button.onClick;
+    button.onClick = [&clicked, previous]
+    {
+        if (previous)
+            previous();
+        clicked = true;
+    };
+    button.triggerClick();
+    const bool arrived = nowave::plugintest::pumpMessagesUntil([&clicked] { return clicked; }, 2000ms);
+    button.onClick = previous;
+    REQUIRE(arrived);
+#else
+    static_cast<void>(button);
+    SKIP("no message pump for tests on this system");
+#endif
+}
+
+/** A processor on the CPU with the studio preset, as a room the editor shows at once. */
+void showStudio(NoWaveAudioProcessor& processor)
+{
+    processor.setDevice(nowave::DeviceId::cpu());
+    REQUIRE(processor.loadRoomPreset(nowave::RoomPresetId::Studio).wasOk());
+}
+
+juce::StringArray one(const juce::File& file)
+{
+    return juce::StringArray(file.getFullPathName());
+}
+
+/** The editor's children sit on the rectangles of the layout function. */
+void checkPlaced(NoWaveAudioProcessorEditor& editor)
+{
+    const auto& r = editor.getLayoutRects();
+    CHECK(r.rail.getBottom() == (editor.isRoomShown() && editor.getWidth() < nowave::layout::kPanelOverlayBelowWidth
+                                     ? r.bottomBar.getY()
+                                     : editor.getHeight()));
+
+    if (editor.isRoomShown())
+    {
+        CHECK(editor.getViewport3D().getBounds() == r.viewport);
+        CHECK(editor.getBottomBar().getBounds() == r.bottomBar);
+        CHECK(editor.getSourcesPanel().isVisible() == !r.sourcesCollapsed);
+        if (!r.sourcesCollapsed)
+        {
+            CHECK(editor.getSourcesPanel().getBounds().getX() == r.sources.getX());
+            CHECK(editor.getSourcesPanel().getWidth() == nowave::layout::kSourcesWidth);
+        }
+        CHECK(editor.getSourcesToggle().isVisible() == !r.sourcesRail.isEmpty());
+        if (!r.sourcesRail.isEmpty())
+        {
+            CHECK(r.sourcesRail.contains(editor.getSourcesToggle().getBounds()));
+            CHECK(editor.getSourcesToggle().getHeight() >= nowave::layout::kMinControlHeight);
+        }
+        CHECK(r.viewport.getWidth() >= nowave::layout::kMinViewportWidth);
+        CHECK(r.viewport.getHeight() >= nowave::layout::kMinViewportHeight);
+        CHECK_FALSE(editor.getStartScreen().isVisible());
+    }
+    else
+    {
+        CHECK(editor.getStartScreen().isVisible());
+        CHECK(editor.getStartScreen().getBounds() == r.content);
+        CHECK_FALSE(editor.getViewport3D().isVisible());
+        CHECK_FALSE(editor.getSourcesPanel().isVisible());
+    }
+    CHECK(editor.getSidePanels().getBounds().getX() == 0);
+    CHECK(editor.getSidePanels().getY() == nowave::layout::kTopBarHeight);
+    CHECK(editor.getOpenButton().getHeight() >= nowave::layout::kMinControlHeight);
+    CHECK(editor.getLocalBounds().contains(editor.getOpenButton().getBounds()));
+    CHECK(r.topBar.contains(editor.getOpenButton().getBounds()));
+}
+} // namespace
+
+TEST_CASE("Editor places its children on the layout rectangles at 880 x 560 to 3840 x 2160", "[plugin][editor][layout]")
+{
+    for (const bool room : { false, true })
+    {
+        NoWaveAudioProcessor processor;
+        processor.setDevice(nowave::DeviceId::cpu());
+        if (room)
+            showStudio(processor);
+        NoWaveAudioProcessorEditor editor(processor);
+        REQUIRE(editor.isRoomShown() == room);
+
+        for (const auto size : std::array<std::array<int, 2>, 5> { { { 880, 560 }, { 1000, 700 }, { 1280, 800 }, { 1920, 1200 }, { 3840, 2160 } } })
+            for (const bool panel : { false, true })
+            {
+                editor.setSize(size[0], size[1]);
+                if (panel)
+                    editor.getSidePanels().openPanel("generator");
+                else
+                    editor.getSidePanels().closePanel();
+                INFO(size[0] << " x " << size[1] << (panel ? " with panel" : "") << (room ? ", room" : ", start screen"));
+                checkPlaced(editor);
+                if (panel)
+                {
+                    CHECK(editor.getSidePanels().getWidth() == nowave::layout::kRailWidth + nowave::layout::kPanelWidth);
+                    if (room)
+                        CHECK(editor.getViewport3D().getX() == nowave::layout::kRailWidth + nowave::layout::kPanelWidth);
+                }
+                else
+                {
+                    CHECK(editor.getSidePanels().getWidth() == nowave::layout::kRailWidth);
+                }
+            }
+    }
+}
+
+TEST_CASE("Editor: the sources toggle and an open side panel make room for each other", "[plugin][editor][layout]")
+{
+    NoWaveAudioProcessor processor;
+    showStudio(processor);
+    NoWaveAudioProcessorEditor editor(processor);
+    editor.setSize(880, 560);
+    REQUIRE(editor.isRoomShown());
+    auto& sidePanels = editor.getSidePanels();
+    auto& toggle = editor.getSourcesToggle();
+    REQUIRE(editor.getLayoutRects().sourcesCollapsed);
+    CHECK(toggle.isVisible());
+    CHECK_FALSE(editor.getSourcesPanel().isVisible());
+
+    SECTION("the toggle shows the sources panel beside the 3D view and hides it again")
+    {
+        click(toggle);
+        CHECK_FALSE(editor.getLayoutRects().sourcesCollapsed);
+        CHECK(editor.getSourcesPanel().isVisible());
+        CHECK(editor.getSourcesPanel().getWidth() == nowave::layout::kSourcesWidth);
+        CHECK(toggle.getToggleState());
+        CHECK(editor.getViewport3D().getWidth() >= nowave::layout::kMinViewportWidth);
+        checkPlaced(editor);
+        click(toggle);
+        CHECK(editor.getLayoutRects().sourcesCollapsed);
+        CHECK_FALSE(editor.getSourcesPanel().isVisible());
+        CHECK_FALSE(toggle.getToggleState());
+    }
+
+    SECTION("asking for the sources while a side panel is open closes the side panel")
+    {
+        sidePanels.openPanel("materials");
+        REQUIRE(sidePanels.isPanelOpen());
+        click(toggle);
+        CHECK_FALSE(sidePanels.isPanelOpen());
+        CHECK(editor.getSourcesPanel().isVisible());
+        checkPlaced(editor);
+    }
+
+    SECTION("opening a side panel while the sources are shown folds the sources")
+    {
+        click(toggle);
+        REQUIRE(editor.getSourcesPanel().isVisible());
+        sidePanels.openPanel("generator");
+        CHECK(sidePanels.isPanelOpen());
+        CHECK_FALSE(editor.getSourcesPanel().isVisible());
+        CHECK(editor.getLayoutRects().sourcesCollapsed);
+        CHECK(editor.getViewport3D().getWidth() >= nowave::layout::kMinViewportWidth);
+        sidePanels.closePanel();
+        CHECK_FALSE(editor.getSourcesPanel().isVisible()); // the request was dropped, not postponed
+        checkPlaced(editor);
+    }
+
+    SECTION("a wide editor shows the sources panel by itself, without an icon column")
+    {
+        editor.setSize(1280, 800);
+        CHECK(editor.getSourcesPanel().isVisible());
+        CHECK_FALSE(toggle.isVisible());
+        sidePanels.openPanel("generator");
+        CHECK(editor.getSourcesPanel().isVisible());
+        checkPlaced(editor);
+        editor.setSize(1000, 700); // 1000 - 60 - 340 - 300 = 300 < 320: folds, the icon column appears
+        CHECK_FALSE(editor.getSourcesPanel().isVisible());
+        CHECK(toggle.isVisible());
+        click(toggle); // the sources asked for last: the side panel closes
+        CHECK_FALSE(sidePanels.isPanelOpen());
+        CHECK(editor.getSourcesPanel().isVisible());
+        checkPlaced(editor);
+    }
+}
+
+TEST_CASE("Start screen: file filter, supported kinds, presets as cards, controls of at least 24 px", "[plugin][editor]")
+{
+    using nowave::StartScreenComponent;
+    CHECK(std::string(StartScreenComponent::fileFilter()) == "*.obj;*.fbx;*.json");
+    CHECK(StartScreenComponent::unsupportedFileMessage() == "Unsupported file format. Please drop a .obj, .fbx or .json file.");
+    for (const char* name : { "room.obj", "ROOM.OBJ", "a.b.fbx", "scene.json", "Scene.JSON", "dir/with space/x.Fbx" })
+        CHECK(StartScreenComponent::isSupportedFile(name));
+    for (const char* name : { "room.obj.txt", "scene.jsonx", "room.mtl", "room", "", "json", ".gltf" })
+        CHECK_FALSE(StartScreenComponent::isSupportedFile(name));
+    CHECK(StartScreenComponent::isSceneFile("x.json"));
+    CHECK_FALSE(StartScreenComponent::isSceneFile("x.obj"));
+
+    NoWaveAudioProcessor processor;
+    processor.setDevice(nowave::DeviceId::cpu());
+    NoWaveAudioProcessorEditor editor(processor);
+    auto& start = editor.getStartScreen();
+    REQUIRE(start.isVisible());
+    CHECK(start.getNumPresetCards() == static_cast<int>(nowave::RoomPresets::getAll().size()));
+
+    for (const auto size : std::array<std::array<int, 2>, 4> { { { 880, 560 }, { 1280, 800 }, { 1920, 1200 }, { 3840, 2160 } } })
+        for (const bool panel : { false, true })
+        {
+            editor.setSize(size[0], size[1]);
+            if (panel)
+                editor.getSidePanels().openPanel("generator");
+            else
+                editor.getSidePanels().closePanel();
+            INFO(size[0] << " x " << size[1] << (panel ? " with panel" : ""));
+            const auto area = start.getLocalBounds();
+            std::vector<juce::Rectangle<int>> boxes { start.getBrowseButton().getBounds() };
+            for (int i = 0; i < start.getNumPresetCards(); ++i)
+                boxes.push_back(start.getPresetCard(i).getBounds());
+            for (std::size_t i = 0; i < boxes.size(); ++i)
+            {
+                CHECK(area.contains(boxes[i]));
+                CHECK(boxes[i].getHeight() >= nowave::layout::kMinControlHeight);
+                CHECK(boxes[i].getWidth() >= nowave::layout::kMinControlHeight);
+                for (std::size_t j = i + 1; j < boxes.size(); ++j)
+                    CHECK_FALSE(boxes[i].intersects(boxes[j]));
+            }
+            CHECK(start.getPresetCard(start.getNumPresetCards() - 1).getBottom() <= area.getHeight());
+        }
+
+    SECTION("a preset card loads its preset and shows the room")
+    {
+        editor.setSize(1280, 800);
+        click(start.getPresetCard(2));
+        CHECK(editor.isRoomShown());
+        CHECK(processor.getRoomView().scene != nullptr);
+        CHECK(editor.getSceneStatus().isEmpty());
+    }
+
+    SECTION("a card names the preset and keeps its description for the tooltip")
+    {
+        const auto& info = nowave::RoomPresets::getAll()[1];
+        auto& card = start.getPresetCard(1);
+        CHECK(card.getName() == juce::String(info.displayName));
+        CHECK(dynamic_cast<juce::SettableTooltipClient&>(card).getTooltip() == juce::String(info.description));
+    }
+}
+
+TEST_CASE("Files dropped on the editor: .json scenes, rooms, and the messages for the rest", "[plugin][editor][drop]")
+{
+    NoWaveAudioProcessor processor;
+    showStudio(processor);
+    const auto before = processor.getRoomMesh();
+    REQUIRE(before != nullptr);
+    NoWaveAudioProcessorEditor editor(processor);
+    editor.setSize(1280, 800);
+    const auto drop = [&editor](const juce::StringArray& files) { editor.filesDropped(files, 10, 10); };
+
+    SECTION("every drag is accepted, so that a foreign file gets its message")
+    {
+        CHECK(editor.isInterestedInFileDrag(juce::StringArray("a.json")));
+        CHECK(editor.isInterestedInFileDrag(juce::StringArray("a.png")));
+        CHECK_FALSE(editor.isInterestedInFileDrag(juce::StringArray()));
+    }
+
+    SECTION("a valid scene")
+    {
+        const TempFile scene(kSceneJson);
+        drop(one(scene.file));
+        CHECK(editor.getSceneStatus().startsWith("Scene loaded"));
+        CHECK(processor.getRoomMesh() != before);
+        CHECK(processor.getRoomView().scene != nullptr);
+        CHECK(processor.getRoomView().scene->name == "P3-12 test room");
+    }
+
+    SECTION("a broken scene keeps the room and names the problem without a path")
+    {
+        const TempFile scene("{ this is not json");
+        drop(one(scene.file));
+        CHECK(editor.getSceneStatus().startsWith("Not a valid scene"));
+        CHECK_FALSE(editor.getSceneStatus().containsIgnoreCase(scene.file.getParentDirectory().getFullPathName()));
+        CHECK(processor.getRoomMesh() == before);
+    }
+
+    SECTION("a scene over 4 MiB is refused before it is read")
+    {
+        const TempFile scene(juce::String::repeatedString(" ", static_cast<int>(nowave::kSceneJsonMaxBytes) + 1));
+        REQUIRE(scene.file.getSize() > static_cast<juce::int64>(nowave::kSceneJsonMaxBytes));
+        drop(one(scene.file));
+        CHECK(editor.getSceneStatus().startsWith("The scene file cannot be read"));
+        CHECK(editor.getSceneStatus().contains("4 MiB"));
+        CHECK_FALSE(editor.getSceneStatus().containsIgnoreCase(scene.file.getParentDirectory().getFullPathName()));
+        CHECK(processor.getRoomMesh() == before);
+    }
+
+    SECTION("exactly 4 MiB is read (and then fails as a scene, not as too large)")
+    {
+        const TempFile scene(juce::String::repeatedString(" ", static_cast<int>(nowave::kSceneJsonMaxBytes)));
+        drop(one(scene.file));
+        CHECK(editor.getSceneStatus().startsWith("Not a valid scene"));
+    }
+
+    SECTION("another kind of file: the message of the start screen, the room stays")
+    {
+        const auto folder = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("nowave_p508_drop");
+        REQUIRE(folder.createDirectory().wasOk());
+        struct Cleanup { juce::File f; ~Cleanup() { f.deleteRecursively(); } } cleanup { folder };
+        const auto text = folder.getChildFile("room.txt");
+        REQUIRE(text.replaceWithText("not a room"));
+        drop(one(text));
+        CHECK(editor.getSceneStatus() == nowave::StartScreenComponent::unsupportedFileMessage());
+        CHECK_FALSE(editor.getSceneStatus().containsIgnoreCase(folder.getFullPathName()));
+        CHECK(processor.getRoomMesh() == before);
+
+        // A folder named like a scene is no file either.
+        const auto fakeDir = folder.getChildFile("looks-like.json");
+        REQUIRE(fakeDir.createDirectory().wasOk());
+        drop(one(fakeDir));
+        CHECK(editor.getSceneStatus().startsWith("The scene file cannot be read"));
+        CHECK(processor.getRoomMesh() == before);
+
+        // The first supported file of several wins.
+        const auto scene = folder.getChildFile("room.json");
+        REQUIRE(scene.replaceWithText(kSceneJson));
+        drop(juce::StringArray(text.getFullPathName(), scene.getFullPathName()));
+        CHECK(editor.getSceneStatus().startsWith("Scene loaded"));
+        CHECK(processor.getRoomMesh() != before);
+    }
+
+    SECTION("an OBJ room")
+    {
+        const auto folder = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("nowave_p508_obj");
+        REQUIRE(folder.createDirectory().wasOk());
+        struct Cleanup { juce::File f; ~Cleanup() { f.deleteRecursively(); } } cleanup { folder };
+        const auto obj = folder.getChildFile("box.obj");
+        REQUIRE(obj.replaceWithText(kBoxObj));
+        drop(one(obj));
+        CHECK(editor.getSceneStatus().startsWith("Room loaded"));
+        CHECK(processor.getRoomMesh() != before);
+        CHECK(processor.getRoomView().scene == nullptr); // a room file has no scene document
+        CHECK(editor.isRoomShown());
+
+        const auto broken = folder.getChildFile("broken.obj");
+        REQUIRE(broken.replaceWithText("this is not an obj file\n"));
+        const auto afterObj = processor.getRoomMesh();
+        drop(one(broken));
+        CHECK(editor.getSceneStatus().startsWith("Failed to load room"));
+        CHECK_FALSE(editor.getSceneStatus().containsIgnoreCase(folder.getFullPathName()));
+        CHECK(processor.getRoomMesh() == afterObj);
+    }
+
+    SECTION("dropped on the start screen: the same")
+    {
+        NoWaveAudioProcessor empty;
+        empty.setDevice(nowave::DeviceId::cpu());
+        NoWaveAudioProcessorEditor start(empty);
+        start.setSize(1280, 800);
+        REQUIRE_FALSE(start.isRoomShown());
+        CHECK(start.getStartScreen().isInterestedInFileDrag(juce::StringArray("x.png")));
+
+        const TempFile scene(kSceneJson);
+        start.getStartScreen().filesDropped(one(scene.file), 5, 5);
+        CHECK(start.isRoomShown());
+        CHECK(start.getSceneStatus().startsWith("Scene loaded"));
+        CHECK(empty.getRoomView().scene != nullptr);
+    }
+
+    SECTION("an unsupported file dropped on the start screen shows the message there too")
+    {
+        NoWaveAudioProcessor empty;
+        empty.setDevice(nowave::DeviceId::cpu());
+        NoWaveAudioProcessorEditor start(empty);
+        start.getStartScreen().filesDropped(juce::StringArray("C:/somewhere/readme.md"), 5, 5);
+        CHECK_FALSE(start.isRoomShown());
+        CHECK(start.getStartScreen().getStatusMessage() == nowave::StartScreenComponent::unsupportedFileMessage());
+        CHECK(start.getSceneStatus() == nowave::StartScreenComponent::unsupportedFileMessage());
+    }
+}
+
+TEST_CASE("Editor size: stored in the state, restored, clamped, default 1280 x 800", "[plugin][editor][state]")
+{
+    using namespace nowave::layout;
+    juce::MemoryBlock state;
+
+    {
+        NoWaveAudioProcessor processor;
+        processor.setDevice(nowave::DeviceId::cpu());
+        NoWaveAudioProcessorEditor editor(processor);
+        CHECK(editor.getWidth() == kDefaultEditorWidth);
+        CHECK(editor.getHeight() == kDefaultEditorHeight);
+        CHECK_FALSE(processor.getEditorSize().has_value()); // opening writes nothing, only a resize does
+        CHECK(editor.getConstrainer() != nullptr);
+
+        editor.setSize(1100, 700);
+        REQUIRE(processor.getEditorSize().has_value());
+        CHECK(*processor.getEditorSize() == std::pair<int, int>(1100, 700));
+        processor.getStateInformation(state);
+    }
+
+    SECTION("the next editor of the same processor opens at that size")
+    {
+        NoWaveAudioProcessor processor;
+        processor.setDevice(nowave::DeviceId::cpu());
+        processor.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        NoWaveAudioProcessorEditor editor(processor);
+        CHECK(editor.getWidth() == 1100);
+        CHECK(editor.getHeight() == 700);
+    }
+
+    SECTION("resizing the window is not a new state: the bytes after a load stay the same")
+    {
+        NoWaveAudioProcessor processor;
+        processor.setDevice(nowave::DeviceId::cpu());
+        processor.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        juce::MemoryBlock again;
+        processor.getStateInformation(again);
+        CHECK(again == state);
+        NoWaveAudioProcessorEditor editor(processor);
+        juce::MemoryBlock withEditor;
+        processor.getStateInformation(withEditor);
+        CHECK(withEditor == state); // opening the editor at the stored size writes the same size
+    }
+
+    SECTION("stored sizes outside the limits give the nearest limit")
+    {
+        NoWaveAudioProcessor processor;
+        processor.setDevice(nowave::DeviceId::cpu());
+        processor.setEditorSize(100000, 100);
+        NoWaveAudioProcessorEditor editor(processor);
+        CHECK(editor.getWidth() == kMaxEditorWidth);
+        CHECK(editor.getHeight() == kMinEditorHeight);
+    }
+
+    SECTION("the corner resizer cannot go below or above the limits")
+    {
+        NoWaveAudioProcessor processor;
+        processor.setDevice(nowave::DeviceId::cpu());
+        NoWaveAudioProcessorEditor editor(processor);
+        auto* constrainer = editor.getConstrainer();
+        REQUIRE(constrainer != nullptr);
+        CHECK(constrainer->getMinimumWidth() == kMinEditorWidth);
+        CHECK(constrainer->getMinimumHeight() == kMinEditorHeight);
+        CHECK(constrainer->getMaximumWidth() == kMaxEditorWidth);
+        CHECK(constrainer->getMaximumHeight() == kMaxEditorHeight);
+    }
+}
+
+TEST_CASE("Editor uses the No Cheats look and feel on itself and its children and lets go of it", "[plugin][editor][lookandfeel]")
+{
+    NoWaveAudioProcessor processor;
+    showStudio(processor);
+    {
+        NoWaveAudioProcessorEditor editor(processor);
+        CHECK(dynamic_cast<nowave::NoCheatsLookAndFeel*>(&editor.getLookAndFeel()) != nullptr);
+        CHECK(dynamic_cast<nowave::NoCheatsLookAndFeel*>(&editor.getOpenButton().getLookAndFeel()) != nullptr);
+        CHECK(dynamic_cast<nowave::NoCheatsLookAndFeel*>(&editor.getSourcesPanel().getLookAndFeel()) != nullptr);
+        CHECK(dynamic_cast<nowave::NoCheatsLookAndFeel*>(&editor.getBottomBar().getLookAndFeel()) != nullptr);
+        CHECK(dynamic_cast<nowave::NoCheatsLookAndFeel*>(&editor.getSidePanels().getLookAndFeel()) != nullptr);
+
+        // A second editor shares it; closing one does not take it from the other.
+        {
+            NoWaveAudioProcessor other;
+            other.setDevice(nowave::DeviceId::cpu());
+            NoWaveAudioProcessorEditor second(other);
+            CHECK(&second.getLookAndFeel() == &editor.getLookAndFeel());
+        }
+        CHECK(dynamic_cast<nowave::NoCheatsLookAndFeel*>(&editor.getLookAndFeel()) != nullptr);
+        editor.setSize(1500, 900); // painting a snapshot goes through the look and feel
+        CHECK(editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.0f).isValid());
+    }
+    // The default look and feel of JUCE is back for everything else.
+    CHECK(dynamic_cast<nowave::NoCheatsLookAndFeel*>(&juce::LookAndFeel::getDefaultLookAndFeel()) == nullptr);
+}
+
+TEST_CASE("Editor seam for the standalone: an external panel joins the dock", "[plugin][editor]")
+{
+    NoWaveAudioProcessor processor;
+    showStudio(processor);
+    NoWaveAudioProcessorEditor editor(processor);
+    editor.setSize(1280, 800);
+    REQUIRE(editor.getSidePanels().getNumPanels() == 2);
+    CHECK(editor.getSidePanels().getPanelId(0) == "generator");
+    CHECK(editor.getSidePanels().getPanelId(1) == "materials");
+
+    auto panel = std::make_unique<juce::Component>();
+    auto* panelPointer = panel.get();
+    CHECK(editor.addExternalPanel("routing", "Routing", juce::Path(), std::move(panel)));
+    CHECK(editor.getSidePanels().getNumPanels() == 3);
+    CHECK(editor.getSidePanels().getPanel("routing") == panelPointer);
+    CHECK_FALSE(editor.addExternalPanel("routing", "Again", juce::Path(), std::make_unique<juce::Component>()));
+    CHECK_FALSE(editor.addExternalPanel("", "No id", juce::Path(), std::make_unique<juce::Component>()));
+    CHECK_FALSE(editor.addExternalPanel("x", "No component", juce::Path(), nullptr));
+
+    editor.getSidePanels().openPanel("routing");
+    CHECK(panelPointer->isVisible());
+    CHECK(panelPointer->getWidth() == nowave::layout::kPanelWidth - 1); // the border line
+    checkPlaced(editor);
 }
