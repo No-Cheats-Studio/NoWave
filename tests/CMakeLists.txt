@@ -106,3 +106,8 @@ set_tests_properties(packaging/consistency-selftest PROPERTIES LABELS packaging)
 add_test(NAME packaging/textures
          COMMAND "${CMAKE_COMMAND}" -P "${NoWave_SOURCE_DIR}/packaging/check_textures.cmake")
 set_tests_properties(packaging/textures PROPERTIES LABELS packaging)
+# Font check (phase-5 plan P5-03): manifest, pins, sizes, OFL texts and binary attribute of
+# resources/fonts. A script test like packaging/textures (P5-01 registers it).
+add_test(NAME packaging/fonts
+         COMMAND "${CMAKE_COMMAND}" -P "${NoWave_SOURCE_DIR}/packaging/check_fonts.cmake")
+set_tests_properties(packaging/fonts PROPERTIES LABELS packaging)

@@ -13,9 +13,9 @@ add_executable(NoWaveCli
     tools/cli/CliOptions.cpp
     tools/cli/CliOptions.h
 )
-# Texture seam (P4-Q1, cmake/NoWavePlugin.cmake): the CLI never shows the editor, so it gets the
-# stub and carries no texture data.
-target_link_libraries(NoWaveCli PRIVATE NoWave nowave_texture_stub nowave_compile_options)
+# Texture and font seams (P4-Q1, P5-01; cmake/NoWavePlugin.cmake): the CLI never shows the editor,
+# so it gets both stubs and carries no texture and no font data.
+target_link_libraries(NoWaveCli PRIVATE NoWave nowave_texture_stub nowave_font_stub nowave_compile_options)
 target_include_directories(NoWaveCli PRIVATE "$<TARGET_PROPERTY:NoWave,INCLUDE_DIRECTORIES>")
 target_compile_definitions(NoWaveCli PRIVATE "$<TARGET_PROPERTY:NoWave,COMPILE_DEFINITIONS>")
 set_target_properties(NoWaveCli PROPERTIES

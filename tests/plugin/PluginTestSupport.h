@@ -1,10 +1,13 @@
-// Helpers shared by the plugin tests: parameters, bus layouts, waiting for the simulation and
-// deterministic noise. Plugin tests force the device "cpu" (phase-1 A13).
+// Helpers shared by the plugin tests: parameters, bus layouts, waiting for the simulation,
+// deterministic noise and PNG snapshots for the picture tests. Plugin tests force the device "cpu"
+// (phase-1 A13).
 #pragma once
 
 #include "PluginProcessor.h"
 
 #include <nowave/scene/RoomPresets.h>
+
+#include <juce_gui_basics/juce_gui_basics.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -105,4 +108,58 @@ private:
     std::mt19937 random;
     std::uniform_real_distribution<float> distribution { -std::sqrt(3.0f), std::sqrt(3.0f) };
 };
+
+// --- Picture tests ([.screenshot], [.ui-screenshot], [.ui-gallery]; phase-5 plan 3.4) ----------
+// Frozen after P5-01: the UI harness and the galleries of the panel and LookAndFeel tests write
+// their PNGs through these helpers, so every picture set is written the same way. Message thread.
+
+/** $NOWAVE_SCREENSHOT_DIR, else <temp>/nowave-screenshots; created if missing. */
+inline juce::File snapshotDirectory()
+{
+    const auto variable = juce::SystemStats::getEnvironmentVariable("NOWAVE_SCREENSHOT_DIR", {});
+    const auto folder = variable.isNotEmpty()
+                            ? juce::File(variable)
+                            : juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("nowave-screenshots");
+    static_cast<void>(folder.createDirectory());
+    return folder;
+}
+
+/**
+ * Writes `image` as <snapshotDirectory()>/<name>.png (an existing file is replaced) and returns the
+ * file. juce::File() if the image is invalid, `name` is empty or not a plain file name (path
+ * separators, "..", ':'), or writing fails. JUCE's PNG writer is deterministic: the same image
+ * gives the same bytes.
+ */
+inline juce::File writeSnapshot(const juce::Image& image, const juce::String& name)
+{
+    if (!image.isValid() || name.isEmpty() || name.containsAnyOf("/\\:") || name.contains(".."))
+        return {};
+    const auto file = snapshotDirectory().getChildFile(name + ".png");
+    if (file.exists() && !file.deleteFile())
+        return {};
+    {
+        juce::FileOutputStream stream(file);
+        if (!stream.openedOk())
+            return {};
+        juce::PNGImageFormat png;
+        if (!png.writeImageToStream(image, stream))
+            return {};
+        stream.flush();
+        if (stream.getStatus().failed())
+            return {};
+    }
+    return file;
+}
+
+/**
+ * Software snapshot of `component` over its local bounds at `scale` (children included; an OpenGL
+ * area stays empty, the screenshot harness composes the capture itself), written by
+ * writeSnapshot(image, name). The component needs a size > 0; it need not be on screen.
+ */
+inline juce::File writeSnapshot(juce::Component& component, const juce::String& name, float scale = 1.0f)
+{
+    if (component.getWidth() <= 0 || component.getHeight() <= 0 || !(scale > 0.0f))
+        return {};
+    return writeSnapshot(component.createComponentSnapshot(component.getLocalBounds(), true, scale), name);
+}
 } // namespace nowave::plugintest

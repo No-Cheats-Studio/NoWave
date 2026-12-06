@@ -11,11 +11,16 @@ nowave_add_test(nowave_tests_plugin
         MallocCounter.h
         PluginAdapterTest.cpp
         PluginBusTest.cpp
+        PluginControlsTest.cpp          # P5-08b
         PluginDeviceTest.cpp
         PluginEditorTest.cpp
         PluginEngineTest.cpp
         PluginFurnitureTest.cpp
+        PluginGeneratorPanelTest.cpp    # P5-09
+        PluginLayoutTest.cpp            # P5-08a
         PluginLevelTest.cpp
+        PluginLookAndFeelTest.cpp       # P5-05
+        PluginMaterialEditorTest.cpp    # P5-10
         PluginOfflineTest.cpp
         PluginPathPolicyTest.cpp
         PluginRealtimeTest.cpp
@@ -24,11 +29,14 @@ nowave_add_test(nowave_tests_plugin
         PluginSmokeTest.cpp
         PluginStateTest.cpp
         PluginTestSupport.h
+        PluginUiScreenshotTest.cpp      # [.ui-screenshot], P5-01/P5-14
+        PluginViewportBenchTest.cpp     # [.gl-bench], P5-06
         PluginViewportTest.cpp
         MessagePump.h
     LIBS
         NoWave
         nowave_texture_data   # texture seam: the data adapter, like the plugin formats (P4-Q1)
+        nowave_font_data      # font seam: the data adapter, like the plugin formats (P5-01)
 )
 target_include_directories(nowave_tests_plugin PRIVATE "$<TARGET_PROPERTY:NoWave,INCLUDE_DIRECTORIES>")
 target_compile_definitions(nowave_tests_plugin PRIVATE "$<TARGET_PROPERTY:NoWave,COMPILE_DEFINITIONS>")

@@ -11,6 +11,7 @@ nowave_add_test(nowave_tests_engine ALLOC_COUNTER
         EngineTests.cpp
         LevelNeutralityTests.cpp
         Q10Rt60Test.cpp
+        Rt60DiagnosisTest.cpp   # [.rt60diag], P5-07
     LIBS
         NoWave::core
         nowave_core_internal

@@ -8,6 +8,7 @@ nowave_add_test(nowave_tests_cli
     LIBS
         NoWave
         nowave_texture_stub   # texture seam: the stub, like nowave-cli (P4-Q1)
+        nowave_font_stub      # font seam: the stub, like nowave-cli (P5-01)
 )
 target_include_directories(nowave_tests_cli PRIVATE "$<TARGET_PROPERTY:NoWave,INCLUDE_DIRECTORIES>")
 target_compile_definitions(nowave_tests_cli

@@ -76,6 +76,25 @@ target_sources(NoWave
         src/ui/BottomControlBar.h
         src/ui/SourcesPanel.cpp
         src/ui/SourcesPanel.h
+        # Phase 5 (P5-01): design system, layout, dock and panels; stubs first, the packages of
+        # plan 10.2 fill them. Only the declaration of the font seam, like TextureData.h.
+        src/ui/FontData.h
+        src/ui/Typography.cpp
+        src/ui/Typography.h
+        src/ui/NoCheatsLookAndFeel.cpp
+        src/ui/NoCheatsLookAndFeel.h
+        src/ui/EditorLayout.cpp
+        src/ui/EditorLayout.h
+        src/ui/SidePanelHost.cpp
+        src/ui/SidePanelHost.h
+        src/ui/GeneratorPanel.cpp
+        src/ui/GeneratorPanel.h
+        src/ui/MaterialCatalog.cpp
+        src/ui/MaterialCatalog.h
+        src/ui/MaterialEditorPanel.cpp
+        src/ui/MaterialEditorPanel.h
+        src/ui/FurniturePicker.cpp
+        src/ui/FurniturePicker.h
         src/audio/ChannelEQ.cpp
         src/audio/ChannelEQ.h
         src/audio/ReverbEngine.cpp
@@ -96,6 +115,10 @@ target_sources(NoWave
         src/standalone/LevelMeter.h
         src/standalone/StandaloneWindow.cpp
         src/standalone/StandaloneWindow.h
+        src/standalone/RoutingPanel.cpp
+        src/standalone/RoutingPanel.h
+        src/standalone/InputMutedBanner.cpp
+        src/standalone/InputMutedBanner.h
 )
 
 target_include_directories(NoWave
@@ -158,4 +181,41 @@ endforeach()
 
 foreach(_nowave_format IN LISTS _nowave_plugin_formats)
     target_link_libraries(NoWave_${_nowave_format} PRIVATE nowave_texture_data)
+endforeach()
+
+# Font data seam (phase-5 plan 3.1, P5-01; src/ui/FontData.h): the texture seam above, mirrored.
+# The bundled TTF files in resources/fonts/*.ttf (P5-03) go into the standalone app, VST3 and AU
+# only, never into nowave-cli (plan 8.4 greps the CLI for them). Every program that links NoWave
+# links exactly one adapter object library:
+#   nowave_font_data  - plugin formats (below), tests/plugin, tests/standalone
+#   nowave_font_stub  - nowave-cli (cmake/NoWaveCli.cmake), tests/cli
+# While there is no TTF, NoWaveFontData is an empty interface target and the data adapter is built
+# from the stub source (the UI then uses the system font, P5-Q1). The adapters are NoWave's own
+# code and get nowave_warnings; the generated NoWaveFontData does not.
+file(GLOB _nowave_font_files CONFIGURE_DEPENDS "${NoWave_SOURCE_DIR}/resources/fonts/*.ttf")
+list(SORT _nowave_font_files)
+if(_nowave_font_files)
+    juce_add_binary_data(NoWaveFontData
+        NAMESPACE NoWaveFontData
+        HEADER_NAME NoWaveFontData.h
+        SOURCES ${_nowave_font_files})
+    set_target_properties(NoWaveFontData PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    set(_nowave_font_data_source src/ui/FontData.cpp)
+else()
+    add_library(NoWaveFontData INTERFACE)
+    set(_nowave_font_data_source src/ui/FontDataStub.cpp)
+endif()
+
+add_library(nowave_font_data OBJECT ${_nowave_font_data_source} src/ui/FontData.h)
+target_link_libraries(nowave_font_data PUBLIC NoWaveFontData PRIVATE nowave_compile_options $<BUILD_INTERFACE:nowave_warnings>)
+add_library(nowave_font_stub OBJECT src/ui/FontDataStub.cpp src/ui/FontData.h)
+target_link_libraries(nowave_font_stub PRIVATE nowave_compile_options $<BUILD_INTERFACE:nowave_warnings>)
+foreach(_nowave_font_adapter IN ITEMS nowave_font_data nowave_font_stub)
+    target_include_directories(${_nowave_font_adapter} PRIVATE "${NoWave_SOURCE_DIR}/src")
+    target_compile_features(${_nowave_font_adapter} PRIVATE cxx_std_20)
+    set_target_properties(${_nowave_font_adapter} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endforeach()
+
+foreach(_nowave_format IN LISTS _nowave_plugin_formats)
+    target_link_libraries(NoWave_${_nowave_format} PRIVATE nowave_font_data)
 endforeach()

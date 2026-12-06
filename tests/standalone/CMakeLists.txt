@@ -10,13 +10,18 @@ nowave_add_test(nowave_tests_standalone
         main.cpp
         ../plugin/MallocCounter.cpp
         ../plugin/MallocCounter.h
+        ../plugin/MessagePump.h
+        ../plugin/PluginTestSupport.h
         LevelMeterTest.cpp
         RoutingMatrixTest.cpp
         StandaloneAppTest.cpp
         StandaloneHostTest.cpp
+        StandaloneScreenshotTest.cpp   # [.ui-screenshot], P5-01/P5-14
+        StandaloneUiTest.cpp           # P5-13
     LIBS
         NoWave
         nowave_texture_data   # texture seam: the data adapter, like the standalone app (P4-Q1)
+        nowave_font_data      # font seam: the data adapter, like the standalone app (P5-01)
 )
 target_include_directories(nowave_tests_standalone
     PRIVATE "$<TARGET_PROPERTY:NoWave,INCLUDE_DIRECTORIES>")
