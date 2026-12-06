@@ -437,7 +437,8 @@ TEST_CASE("Furniture: Reset brings every piece back as generated", "[plugin][fur
         CHECK((*view.furniture)[i].transform.yawDegrees == (*original.furniture)[i].transform.yawDegrees);
     }
     checkSameMesh(*view.mesh, *original.mesh);
-    // The room stays a scene (it was changed); the scene has no override left.
+    // The room stays a scene: the reset ran with the furnishing off, so its document was not the
+    // preset's (P5-Q8 compares at a reset only); the scene has no override left.
     const auto scene = savedScene(processor);
     CHECK(scene.overrides.empty());
     CHECK(scene.added.empty());
@@ -787,5 +788,347 @@ TEST_CASE("Furniture: edit time per preset (message thread, buildScene)", "[plug
                   << " ms, next change " << nextMs << " ms (" << processor.getRoomMesh()->triangles.size()
                   << " triangles, " << (view.furniture != nullptr ? view.furniture->size() : 0) << " pieces)\n";
         CHECK(processor.getRoomView().generation == view.generation + 2);
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// P5-04: RoomView carries the room's document and why it cannot be edited (RoomEditBlock), pieces
+// can be added (RoomEdit::Kind::Add), and a reset scene that is a preset's document again is that
+// preset (P5-Q8).
+// ---------------------------------------------------------------------------------------------
+
+namespace
+{
+RoomEdit addition(const std::string& item, const nowave::FurnitureTransform& transform)
+{
+    RoomEdit edit;
+    edit.kind = RoomEdit::Kind::Add;
+    edit.item = item;
+    edit.transform = transform;
+    return edit;
+}
+
+/** A place inside the studio (8 x 6 m): 0.5 m right, 0.4 m to the front, turned 30 degrees. */
+nowave::FurnitureTransform studioPlace()
+{
+    nowave::FurnitureTransform place;
+    place.position = { 0.5f, 0.0f, -0.4f };
+    place.yawDegrees = 30.0f;
+    return place;
+}
+
+std::string presetJson(RoomPresetId preset)
+{
+    const auto document = RoomPresets::sceneDocument(preset);
+    REQUIRE(document.ok());
+    return nowave::writeSceneJson(*document.value);
+}
+} // namespace
+
+TEST_CASE("Furniture: RoomView names the room's document and why it cannot be edited (P5-04)", "[plugin][furniture]")
+{
+    using Block = nowave::RoomEditBlock;
+    CHECK(nowave::RoomView {}.block == Block::noRoom); // a default view is no room
+
+    SECTION("a preset and a scene: their document, editable")
+    {
+        NoWaveAudioProcessor processor;
+        loadPreset(processor);
+        auto view = processor.getRoomView();
+        CHECK(view.block == Block::none);
+        CHECK(view.editable);
+        REQUIRE(view.scene != nullptr);
+        CHECK(nowave::writeSceneJson(*view.scene) == presetJson(RoomPresetId::Studio));
+
+        const auto piece = firstPiece(view);
+        REQUIRE(processor.editRoom(moveTo(piece.id, nudged(piece))).wasOk());
+        view = processor.getRoomView();
+        CHECK(view.block == Block::none);
+        REQUIRE(view.scene != nullptr);
+        CHECK(nowave::writeSceneJson(*view.scene) == savedRoom(processor).sceneJson); // the scene of the state
+        REQUIRE(view.scene->overrides.size() == 1);
+        CHECK(view.scene->overrides[0].id == piece.id);
+
+        NoWaveAudioProcessor restored; // from a state as well
+        load(restored, stateOf(processor));
+        const auto restoredView = restored.getRoomView();
+        CHECK(restoredView.block == Block::none);
+        REQUIRE(restoredView.scene != nullptr);
+        CHECK(nowave::writeSceneJson(*restoredView.scene) == nowave::writeSceneJson(*view.scene));
+    }
+    SECTION("a room file: no document")
+    {
+        nowave::test::Scratch scratch;
+        const auto path = scratch.room();
+        const auto loaded = nowave::SceneFileLoader::loadFromFile(path);
+        REQUIRE(loaded.success);
+        NoWaveAudioProcessor processor;
+        processor.setRoomMesh(loaded.mesh, "file", utf8(path), loaded.warnings);
+        const auto view = processor.getRoomView();
+        CHECK(view.block == Block::roomFile);
+        CHECK(view.scene == nullptr);
+        CHECK_FALSE(view.editable);
+        NoWaveAudioProcessor restored;
+        load(restored, stateOf(processor));
+        REQUIRE(restored.getRoomMesh() != nullptr);
+        CHECK(restored.getRoomView().block == Block::roomFile);
+        CHECK(restored.getRoomView().scene == nullptr);
+    }
+    SECTION("a mesh without a document (setRoomMesh with a preset mesh)")
+    {
+        NoWaveAudioProcessor processor;
+        nowave::plugintest::setUpStudio(processor);
+        const auto view = processor.getRoomView();
+        CHECK(view.block == Block::notEditableSource);
+        CHECK(view.scene == nullptr);
+        CHECK_FALSE(view.editable);
+    }
+    SECTION("no room, and the room of a state that could not be loaded")
+    {
+        NoWaveAudioProcessor processor;
+        CHECK(processor.getRoomView().block == Block::noRoom);
+        CHECK(processor.getRoomView().scene == nullptr);
+        NoWaveAudioProcessor source;
+        source.setRoomMesh(nullptr, "preset", "no_such_preset");
+        load(processor, stateOf(source));
+        CHECK(processor.getRoomView().block == Block::noRoom);
+        CHECK(processor.getRoomView().scene == nullptr);
+    }
+}
+
+TEST_CASE("Furniture: Add puts a new piece into the room, the view and the state; it can be moved and removed (P5-04)",
+          "[plugin][furniture][state]")
+{
+    NoWaveAudioProcessor processor;
+    loadPreset(processor);
+    setAllParameters(processor, 0.37f);
+    const auto values = parameterValues(processor);
+    const auto before = processor.getRoomView();
+    const auto place = studioPlace();
+    HostListener host(processor);
+
+    std::string id = "stale";
+    const auto added = processor.editRoom(addition("chair", place), &id);
+    INFO(added.getErrorMessage());
+    REQUIRE(added.wasOk());
+    CHECK(id == "chair-added-1");
+    const auto after = processor.getRoomView();
+    const auto* piece = pieceOf(after, id);
+    checkAt(piece, place, 1e-6);
+    CHECK(piece->item == "chair");
+    CHECK(piece->manual);
+    CHECK(piece->triangleCount > 0);
+    CHECK(after.furniture->size() == before.furniture->size() + 1);
+    CHECK(after.mesh->triangles.size() == before.mesh->triangles.size() + piece->triangleCount);
+    CHECK(after.generation == before.generation + 1);
+    CHECK(host.stateChanges == 1);
+    CHECK(host.parameterChanges == 0);
+    CHECK(parameterValues(processor) == values);
+    // The preset became a scene with the piece in its document (P4-Q4).
+    const auto scene = savedScene(processor);
+    REQUIRE(scene.added.size() == 1);
+    CHECK(scene.added[0].id == id);
+    CHECK(scene.added[0].item == "chair");
+    REQUIRE(after.scene != nullptr);
+    CHECK(after.scene->added.size() == 1);
+
+    // Saved and loaded, the piece stands where it was put (the scene JSON keeps four decimals).
+    NoWaveAudioProcessor restored;
+    load(restored, stateOf(processor));
+    checkAt(pieceOf(restored.getRoomView(), id), place, 1e-4);
+    checkSameValues(parameterValues(restored), values, 1e-4);
+
+    // The next piece of the item gets the next id; an added piece moves and goes like any other.
+    std::string second;
+    REQUIRE(restored.editRoom(addition("chair", place), &second).wasOk());
+    CHECK(second == "chair-added-2");
+    auto moved = place;
+    moved.position.x = -0.5f;
+    REQUIRE(restored.editRoom(moveTo(id, moved)).wasOk());
+    checkAt(pieceOf(restored.getRoomView(), id), moved, 1e-6);
+    REQUIRE(restored.editRoom(removal(id)).wasOk());
+    CHECK(pieceOf(restored.getRoomView(), id) == nullptr);
+    CHECK(pieceOf(restored.getRoomView(), second) != nullptr);
+    const auto restoredScene = savedScene(restored);
+    REQUIRE(restoredScene.added.size() == 1);
+    CHECK(restoredScene.added[0].id == second);
+}
+
+TEST_CASE("Furniture: a refused Add changes nothing and says why, without a path (P5-04)", "[plugin][furniture]")
+{
+    const auto place = studioPlace();
+    SECTION("an unknown or empty item, a place out of range, a yaw out of range")
+    {
+        NoWaveAudioProcessor processor;
+        loadPreset(processor);
+        const auto before = processor.getRoomView();
+        HostListener host(processor);
+        auto notFinite = place;
+        notFinite.position.x = std::numeric_limits<float>::quiet_NaN();
+        auto outside = place;
+        outside.position.z = 2000.0f;
+        auto turned = place;
+        turned.yawDegrees = 400.0f;
+        for (const auto& edit : { addition("spaceship", place), addition("", place), addition("chair", notFinite),
+                                  addition("chair", outside), addition("chair", turned) })
+        {
+            INFO("item '" << edit.item << "'");
+            std::string id = "stale";
+            const auto result = processor.editRoom(edit, &id);
+            CHECK(result.failed());
+            CHECK(result.getErrorMessage().startsWith("The furniture cannot be added: "));
+            CHECK_FALSE(result.getErrorMessage().containsChar('\\'));
+            CHECK(id.empty());
+        }
+        const auto after = processor.getRoomView();
+        CHECK(after.generation == before.generation);
+        CHECK(after.mesh == before.mesh);
+        CHECK(host.stateChanges == 0);
+        CHECK(savedRoom(processor).type == RoomType::Preset); // still the preset (invariant 2)
+    }
+    SECTION("the furnishing is off: the piece would not be in the room")
+    {
+        NoWaveAudioProcessor processor;
+        loadPreset(processor);
+        REQUIRE(processor.editRoom(furnishing(false)).wasOk());
+        const auto before = processor.getRoomView();
+        const auto json = savedRoom(processor).sceneJson;
+        const auto result = processor.editRoom(addition("chair", place));
+        CHECK(result.failed());
+        CHECK(result.getErrorMessage().contains("furnishing is off"));
+        CHECK(processor.getRoomView().generation == before.generation);
+        CHECK(savedRoom(processor).sceneJson == json);
+    }
+    SECTION("a room file and no room")
+    {
+        nowave::test::Scratch scratch;
+        const auto path = scratch.room();
+        const auto loaded = nowave::SceneFileLoader::loadFromFile(path);
+        REQUIRE(loaded.success);
+        NoWaveAudioProcessor file;
+        file.setRoomMesh(loaded.mesh, "file", utf8(path), loaded.warnings);
+        const auto fileResult = file.editRoom(addition("chair", place));
+        CHECK(fileResult.failed());
+        CHECK(fileResult.getErrorMessage().contains("not that of a room file"));
+        NoWaveAudioProcessor none;
+        std::string id = "stale";
+        CHECK(none.editRoom(addition("chair", place), &id).getErrorMessage() == "The room has no scene to change.");
+        CHECK(id.empty());
+    }
+    SECTION("at most 200 added pieces")
+    {
+        NoWaveAudioProcessor processor;
+        loadPreset(processor);
+        for (int n = 0; n < 200; ++n)
+        {
+            auto spot = place;
+            spot.position.x = -3.0f + 0.03f * static_cast<float>(n);
+            const auto result = processor.editRoom(addition("chair", spot));
+            INFO("piece " << n << ": " << result.getErrorMessage());
+            REQUIRE(result.wasOk());
+        }
+        const auto before = processor.getRoomView();
+        const auto result = processor.editRoom(addition("chair", place));
+        CHECK(result.failed());
+        CHECK(result.getErrorMessage().contains("maximum number of added pieces"));
+        CHECK(processor.getRoomView().generation == before.generation);
+        CHECK(savedScene(processor).added.size() == 200);
+    }
+}
+
+TEST_CASE("Furniture: Reset of a changed preset makes it the preset again (P5-Q8)", "[plugin][furniture][state]")
+{
+    SECTION("type preset with its key, the same parameters, the preset's mesh, the host told once")
+    {
+        NoWaveAudioProcessor processor;
+        loadPreset(processor);
+        const auto original = processor.getRoomView();
+        const auto piece = firstPiece(original);
+        REQUIRE(processor.editRoom(moveTo(piece.id, nudged(piece))).wasOk());
+        REQUIRE(processor.editRoom(addition("chair", studioPlace())).wasOk());
+        REQUIRE(savedRoom(processor).type == RoomType::Scene);
+        setAllParameters(processor, 0.53f);
+        const auto values = parameterValues(processor);
+        const auto generation = processor.getRoomView().generation;
+        HostListener host(processor);
+
+        REQUIRE(processor.editRoom(resetAll()).wasOk());
+        const auto saved = savedRoom(processor);
+        CHECK(saved.type == RoomType::Preset);
+        CHECK(saved.identifier == "studio");
+        CHECK(saved.sceneJson.empty()); // the state no longer embeds the scene
+        const auto view = processor.getRoomView();
+        CHECK(view.block == nowave::RoomEditBlock::none);
+        CHECK(view.generation == generation + 1);
+        REQUIRE(view.scene != nullptr);
+        CHECK(nowave::writeSceneJson(*view.scene) == presetJson(RoomPresetId::Studio));
+        checkSameMesh(*view.mesh, *original.mesh);
+        CHECK(parameterValues(processor) == values);
+        CHECK(host.parameterChanges == 0);
+        CHECK(host.stateChanges == 1);
+
+        // Its room settings moved to the preset's key: loaded elsewhere, the values are there.
+        NoWaveAudioProcessor restored;
+        load(restored, stateOf(processor));
+        checkSameValues(parameterValues(restored), values, 1e-4);
+        // The next change makes it a scene again.
+        REQUIRE(processor.editRoom(removal(piece.id)).wasOk());
+        CHECK(savedRoom(processor).type == RoomType::Scene);
+        CHECK(savedRoom(processor).identifier == "Treated Studio");
+    }
+    SECTION("every preset with furniture, also after a state")
+    {
+        for (const auto& info : RoomPresets::getAll())
+        {
+            INFO(info.key);
+            NoWaveAudioProcessor source;
+            loadPreset(source, info.id);
+            const auto view = source.getRoomView();
+            if (view.furniture == nullptr || view.furniture->empty())
+                continue;
+            const auto piece = view.furniture->front();
+            REQUIRE(source.editRoom(moveTo(piece.id, nudged(piece))).wasOk());
+            NoWaveAudioProcessor restored;
+            load(restored, stateOf(source));
+            REQUIRE(savedRoom(restored).type == RoomType::Scene);
+            REQUIRE(restored.editRoom(resetAll()).wasOk());
+            const auto saved = savedRoom(restored);
+            CHECK(saved.type == RoomType::Preset);
+            CHECK(saved.identifier == info.key);
+        }
+    }
+    SECTION("a scene that equals a preset's document is the preset after a reset, also without a change")
+    {
+        auto document = RoomPresets::sceneDocument(RoomPresetId::Classroom);
+        REQUIRE(document.ok());
+        NoWaveAudioProcessor processor;
+        processor.setDevice(nowave::DeviceId::cpu());
+        REQUIRE(processor.setRoomScene(*document.value).wasOk());
+        REQUIRE(savedRoom(processor).type == RoomType::Scene);
+        REQUIRE(processor.editRoom(resetAll()).wasOk());
+        CHECK(savedRoom(processor).type == RoomType::Preset);
+        CHECK(savedRoom(processor).identifier == "classroom");
+    }
+    SECTION("a scene that is no preset stays a scene; so does a preset reset with the furnishing off")
+    {
+        auto document = RoomPresets::sceneDocument(RoomPresetId::Studio);
+        REQUIRE(document.ok());
+        document.value->name = "My studio";
+        NoWaveAudioProcessor processor;
+        processor.setDevice(nowave::DeviceId::cpu());
+        REQUIRE(processor.setRoomScene(*document.value).wasOk());
+        const auto piece = firstPiece(processor.getRoomView());
+        REQUIRE(processor.editRoom(moveTo(piece.id, nudged(piece))).wasOk());
+        REQUIRE(processor.editRoom(resetAll()).wasOk());
+        CHECK(savedRoom(processor).type == RoomType::Scene);
+        CHECK(savedRoom(processor).identifier == "My studio");
+        CHECK(savedScene(processor).overrides.empty());
+
+        NoWaveAudioProcessor off;
+        loadPreset(off);
+        REQUIRE(off.editRoom(furnishing(false)).wasOk());
+        REQUIRE(off.editRoom(resetAll()).wasOk());
+        CHECK(savedRoom(off).type == RoomType::Scene);
     }
 }

@@ -24,10 +24,20 @@
 
 namespace nowave
 {
+/** Why the furniture of the room cannot be changed (P5-04; the toolbar's reason, P4-11-E1). */
+enum class RoomEditBlock
+{
+    none,             // a preset or a scene with its document: editRoom works
+    noRoom,           // no room, or the room of a state could not be loaded or built
+    roomFile,         // a room file (OBJ/FBX): only a mesh, no scene document
+    notEditableSource // a mesh without a document from another source (setRoomMesh, e.g. a preset mesh of the CLI)
+};
+
 /**
  * The room as the editor shows it (P4-05b): one consistent snapshot, taken under one lock.
  * `generation` grows with every change of the room (another room, an applied state, a furniture
- * edit), so a viewport that polls it uploads only after a change.
+ * edit), so a viewport that polls it uploads only after a change. `editable` is
+ * `block == RoomEditBlock::none`.
  */
 struct RoomView
 {
@@ -38,9 +48,16 @@ struct RoomView
     std::uint64_t generation = 0;
     /** Short English notes for the hint line (F13a): loader and build warnings, the room problem. No paths. */
     std::vector<juce::String> hints;
+    /**
+     * The document of the preset or scene the room was built from (P5-04, for the generator and
+     * material panels); nullptr for room files, meshes without a document and no room. Immutable:
+     * a change of the room makes a new document.
+     */
+    std::shared_ptr<const SceneDocument> scene;
+    RoomEditBlock block = RoomEditBlock::noRoom; // a default view is no room
 };
 
-/** One furniture change from the editor (P4-05b; adding pieces comes in phase 5). */
+/** One furniture change from the editor (P4-05b; Add since P5-04). */
 struct RoomEdit
 {
     enum class Kind
@@ -48,12 +65,14 @@ struct RoomEdit
         Move,          // id, transform
         Remove,        // id
         SetFurnishing, // enabled: the furnishing switch; overrides stay in the scene while it is off
-        Reset          // drops every override (moved and removed pieces are back as generated)
+        Reset,         // drops every override and added piece (moved and removed pieces are back as generated)
+        Add            // item, transform: a new piece of a catalogue item (furnitureItemKeys()), placed as given
     };
 
     Kind kind = Kind::Move;
-    std::string id; // a piece of RoomView::furniture (Move, Remove)
-    FurnitureTransform transform;
+    std::string id;   // a piece of RoomView::furniture (Move, Remove)
+    std::string item; // Add: the catalogue key of the piece (e.g. "chair")
+    FurnitureTransform transform; // Move: the new place; Add: the place of the new piece
     bool enabled = true;
 };
 } // namespace nowave
@@ -216,8 +235,31 @@ public:
      * is not in RoomView::furniture, an argument out of range or a room that cannot be built. An
      * edit that leaves the scene as it was succeeds without any change (a preset stays a preset).
      * Runs buildScene on the calling thread (measured: see the furniture tests).
+     *
+     * Add (P5-04): SceneEdit::addFurniture with `item` and `transform` (its ranges: a catalogue key,
+     * x/z within +-1000 m, yaw within +-360 degrees, at most 200 added pieces); it fails while the
+     * furnishing is off (buildScene would ignore the piece). On success `addedId` (may be nullptr)
+     * receives the new piece's id, as in RoomView::furniture; it is cleared first, so it is empty
+     * after any failure.
+     *
+     * Reset (P5-Q8): if the scene's document then equals the document of a built-in preset
+     * (RoomPresets::sceneDocument, compared as canonical JSON), the room is that preset again (type
+     * "preset", its key; the room settings move to the preset's key unchanged, as at the first
+     * change). Otherwise it stays a scene.
      */
-    juce::Result editRoom(const nowave::RoomEdit& edit);
+    juce::Result editRoom(const nowave::RoomEdit& edit, std::string* addedId = nullptr);
+
+    /**
+     * Message thread (the editor). The editor's size, stored in the state as attributes of the
+     * root (not a parameter, so no automation and no notice to the host); clamped to
+     * 880..3840 x 560..2160 (nowave::state::clampEditorSize).
+     */
+    void setEditorSize(int width, int height);
+    /**
+     * Any thread: the size set last or loaded with a state, {width, height}; nothing before either.
+     * A state without a size, or with an invalid one, leaves the size as it was.
+     */
+    std::optional<std::pair<int, int>> getEditorSize() const;
 
 private:
     using Setup = nowave::juce_adapter::ParameterBridge::Setup;
@@ -229,6 +271,7 @@ private:
         std::shared_ptr<const nowave::SceneDocument> scene; // nullptr: not editable
         std::shared_ptr<const std::vector<nowave::FurnitureInstance>> furniture;
         std::vector<juce::String> hints;
+        bool roomFile = false; // the mesh of a room file (RoomView::block)
     };
 
     /** buildScene of `scene` into `room`; the first error (English, no path) on failure. */
@@ -255,9 +298,15 @@ private:
     void restoreRoomFromState();
     /** Room type and identifier of apvts.state, read under stateTreeMutex. */
     std::pair<juce::String, juce::String> roomKeyOfState() const;
-    /** Stores the room parameters' current values under the room key `tree` names (apvts.state
-        under stateTreeMutex, or getStateInformation's copy). */
+    /** Stores the room parameters' current values (canonical, see canonicalValue) under the room key
+        `tree` names (apvts.state under stateTreeMutex, or getStateInformation's copy). */
     void storeRoomAudioSettings(juce::ValueTree& tree) const;
+    /**
+     * Any thread, lock-free: `value` as the JUCE fixed point of the parameter,
+     * convertFrom0to1(convertTo0to1(value)), i.e. the value that loading it gives the parameter
+     * (P5-04: the state is byte-stable from its first save on).
+     */
+    static float canonicalValue(const juce::RangedAudioParameter& parameter, float value) noexcept;
     /** Message thread: the values stored for the key, read under stateTreeMutex, set after it. */
     void restoreRoomAudioSettings(const juce::String& sourceType,
                                   const juce::String& identifier);
@@ -298,6 +347,9 @@ private:
     std::vector<juce::String> roomHints;
     std::uint64_t roomGeneration = 0;
     nowave::DeviceId deviceWish = nowave::DeviceId::automatic(); // message thread
+    bool roomIsFile = false; // roomMeshMutex: the room is a room file (RoomView::block)
+    // The editor's size of the state (stateTreeMutex, like the tree): set by the editor or a state.
+    std::optional<std::pair<int, int>> editorSize;
 
     // Host widths of the sidechain buses 1..3 (prepareToPlay, processorLayoutsChanged), read by
     // the setup provider on the parameter thread.

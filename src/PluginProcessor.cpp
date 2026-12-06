@@ -162,6 +162,19 @@ std::vector<juce::String> loaderHints(const std::vector<std::string>& warnings)
     return hints;
 }
 
+/**
+ * The built-in preset whose scene document has the canonical JSON `json` (P5-Q8: a reset scene that
+ * is a preset again); nothing if none has.
+ */
+std::optional<nowave::RoomPresetId> presetWithDocument(const std::string& json)
+{
+    for (const auto& preset : nowave::RoomPresets::getAll())
+        if (const auto document = nowave::RoomPresets::sceneDocument(preset.id);
+            document.ok() && nowave::writeSceneJson(*document.value) == json)
+            return preset.id;
+    return std::nullopt;
+}
+
 bool hasPiece(const std::vector<nowave::FurnitureInstance>* furniture, const std::string& id)
 {
     return furniture != nullptr
@@ -196,6 +209,9 @@ NoWaveAudioProcessor::NoWaveAudioProcessor()
                                                                               [this] { return currentSetup(); });
     apvts.state.setProperty(nowave::StateProps::roomSourceType, "none", nullptr);
     apvts.state.setProperty(nowave::StateProps::roomIdentifier, "", nullptr);
+    // The device wish from the start (P5-04): setStateInformation always stores one, so a fresh
+    // state without it would not be byte-stable over its first load.
+    apvts.state.setProperty(nowave::StateProps::gpuDevice, juce::String(deviceWish.str()), nullptr);
     setLatencySamples(0);
 }
 
@@ -459,17 +475,40 @@ void NoWaveAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
         {
             const std::lock_guard<std::recursive_mutex> lock(stateTreeMutex);
             content.parameters = apvts.copyState();
+            content.editorSize = editorSize;
             const std::lock_guard<std::mutex> meshLock(roomMeshMutex);
             sceneJson = roomSceneJson;
         }
         storeRoomAudioSettings(content.parameters);
-        // Every parameter with its value: the APVTS leaves a PARAM without value until the
-        // parameter changes, and a state without the value would load the default of a later
-        // version instead of this one.
+        // Byte-stable from the first save on (P5-04): every value is written as the fixed point of
+        // its parameter, the value a load gives the parameter back. Before its first change the
+        // APVTS holds a value that is not (e.g. 999.99994 for a skewed 1000 Hz default), and a load
+        // that restores the room settings would turn it into 1000 for the next save.
         for (auto child : content.parameters)
-            if (child.hasType("PARAM") && !child.hasProperty("value"))
-                if (const auto* raw = apvts.getRawParameterValue(child.getProperty("id").toString()))
-                    child.setProperty("value", raw->load(), nullptr);
+        {
+            if (!child.hasType("PARAM"))
+                continue;
+            // Every parameter with its value: the APVTS leaves a PARAM without value until the
+            // parameter changes, and a state without the value would load the default of a later
+            // version instead of this one.
+            const auto id = child.getProperty("id").toString();
+            const auto* parameter = apvts.getParameter(id);
+            if (parameter == nullptr)
+                continue;
+            const float value = child.hasProperty("value") ? static_cast<float>(child.getProperty("value"))
+                                                           : apvts.getRawParameterValue(id)->load();
+            child.setProperty("value", canonicalValue(*parameter, value), nullptr);
+        }
+        // The stored settings of the other rooms as well (the current room's are canonical already):
+        // the value a switch to that room would restore. Other attributes stay as they are.
+        for (auto room : content.parameters.getChildWithName(kRoomSettingsRoot))
+            for (const auto* parameterId : kRoomAudioParameterIds)
+            {
+                const juce::Identifier property(parameterId);
+                if (const auto* parameter = apvts.getParameter(parameterId); parameter != nullptr && room.hasProperty(property))
+                    room.setProperty(property, canonicalValue(*parameter, static_cast<float>(room.getProperty(property))),
+                                     nullptr);
+            }
         content.gpuDevice = content.parameters.getProperty(nowave::StateProps::gpuDevice).toString();
         content.room.type = nowave::state::roomTypeFromKey(
                                 content.parameters.getProperty(nowave::StateProps::roomSourceType).toString())
@@ -527,6 +566,9 @@ void NoWaveAudioProcessor::setStateInformation(const void* data, int sizeInBytes
                 const std::lock_guard<std::mutex> meshLock(roomMeshMutex);
                 roomSceneJson = std::move(sceneJson);
             }
+            // A state without a (valid) editor size leaves the size as it is (P5-04).
+            if (read.content.editorSize)
+                editorSize = read.content.editorSize;
             apvts.replaceState(state);
         }
         // Stores the id again, so a legacy device name becomes a DeviceId.
@@ -564,6 +606,18 @@ nowave::DeviceId NoWaveAudioProcessor::getDevice() const
         return nowave::deviceIdFromSetting(stored, {});
     // Legacy state (before P06) stored the GPU name: mapped by name, otherwise automatic.
     return nowave::deviceIdFromSetting(stored, nowave::Engine::listDevices());
+}
+
+void NoWaveAudioProcessor::setEditorSize(int width, int height)
+{
+    const std::lock_guard<std::recursive_mutex> lock(stateTreeMutex);
+    editorSize = nowave::state::clampEditorSize(width, height);
+}
+
+std::optional<std::pair<int, int>> NoWaveAudioProcessor::getEditorSize() const
+{
+    const std::lock_guard<std::recursive_mutex> lock(stateTreeMutex);
+    return editorSize;
 }
 
 nowave::EngineStatus NoWaveAudioProcessor::getEngineStatus() const
@@ -622,6 +676,7 @@ void NoWaveAudioProcessor::switchRoom(PreparedRoom room, const juce::String& sou
     }
     if (!keepRoomSettings)
         restoreRoomAudioSettings(sourceType, identifier);
+    room.roomFile = room.mesh != nullptr && sourceType == nowave::state::roomTypeKey(RoomType::File);
     applyRoom(std::move(room), {});
 
     // Only the room changed (no parameter, unless room settings were restored): without this the
@@ -642,6 +697,7 @@ void NoWaveAudioProcessor::applyRoom(PreparedRoom room, const juce::String& prob
         roomScene = std::move(room.scene);
         roomFurniture = std::move(room.furniture);
         roomHints = std::move(room.hints);
+        roomIsFile = room.roomFile;
         roomProblem = problem;
         ++roomGeneration;
     }
@@ -703,13 +759,20 @@ void NoWaveAudioProcessor::storeRoomAudioSettings(juce::ValueTree& tree) const
         settingsRoot.addChild(roomSettings, -1, nullptr);
     }
 
+    // As the fixed point of each parameter (P5-04): the value a restore of this room gives back.
     for (const auto* parameterId : kRoomAudioParameterIds)
     {
-        if (const auto* value = apvts.getRawParameterValue(parameterId))
+        const auto* parameter = apvts.getParameter(parameterId);
+        const auto* value = apvts.getRawParameterValue(parameterId);
+        if (parameter != nullptr && value != nullptr)
             roomSettings.setProperty(juce::Identifier(parameterId),
-                                    value->load(std::memory_order_relaxed),
-                                    nullptr);
+                                     canonicalValue(*parameter, value->load(std::memory_order_relaxed)), nullptr);
     }
+}
+
+float NoWaveAudioProcessor::canonicalValue(const juce::RangedAudioParameter& parameter, float value) noexcept
+{
+    return parameter.convertFrom0to1(parameter.convertTo0to1(value));
 }
 
 void NoWaveAudioProcessor::restoreRoomAudioSettings(
@@ -802,11 +865,20 @@ nowave::RoomView NoWaveAudioProcessor::getRoomView() const
     view.hints = roomHints;
     if (roomProblem.isNotEmpty())
         view.hints.push_back(roomProblem + ".");
+    view.scene = roomScene;
+    if (activeRoomMesh == nullptr)
+        view.block = nowave::RoomEditBlock::noRoom;
+    else if (roomScene != nullptr)
+        view.block = nowave::RoomEditBlock::none;
+    else
+        view.block = roomIsFile ? nowave::RoomEditBlock::roomFile : nowave::RoomEditBlock::notEditableSource;
     return view;
 }
 
-juce::Result NoWaveAudioProcessor::editRoom(const nowave::RoomEdit& edit)
+juce::Result NoWaveAudioProcessor::editRoom(const nowave::RoomEdit& edit, std::string* addedId)
 {
+    if (addedId != nullptr)
+        addedId->clear();
     try
     {
         std::shared_ptr<const nowave::SceneDocument> current;
@@ -826,6 +898,7 @@ juce::Result NoWaveAudioProcessor::editRoom(const nowave::RoomEdit& edit)
             return juce::Result::fail("The room has no scene to change.");
 
         nowave::SceneDocument document = *current;
+        std::string newPiece; // Add: the id of the new piece
         switch (edit.kind)
         {
             case nowave::RoomEdit::Kind::Move:
@@ -847,12 +920,29 @@ juce::Result NoWaveAudioProcessor::editRoom(const nowave::RoomEdit& edit)
             case nowave::RoomEdit::Kind::Reset:
                 nowave::resetFurniture(document);
                 break;
+            case nowave::RoomEdit::Kind::Add:
+            {
+                // buildScene ignores added pieces while the furnishing is off: the piece would not
+                // be in the room.
+                if (!document.furnishing.enabled)
+                    return juce::Result::fail("The furnishing is off: switch it on to add furniture.");
+                auto added = nowave::addFurniture(document, edit.item, edit.transform);
+                if (!added.ok() || !added.value)
+                    return juce::Result::fail("The furniture cannot be added: " + firstError(added.diagnostics));
+                newPiece = std::move(*added.value);
+                break;
+            }
         }
 
         // The canonical JSON is what the state stores: equal JSON means nothing to change (a
-        // preset stays a preset, invariant 2), and its size is the limit of the state.
+        // preset stays a preset, invariant 2), and its size is the limit of the state. A reset
+        // scene that is a preset's document again becomes that preset (P5-Q8), also when the reset
+        // changed nothing in the document.
         auto json = std::make_shared<const std::string>(nowave::writeSceneJson(document));
-        if (*json == nowave::writeSceneJson(*current))
+        const auto preset = edit.kind == nowave::RoomEdit::Kind::Reset && type == RoomType::Scene
+                                ? presetWithDocument(*json)
+                                : std::optional<nowave::RoomPresetId> {};
+        if (!preset && *json == nowave::writeSceneJson(*current))
             return juce::Result::ok();
         if (json->size() > nowave::kSceneJsonMaxBytes)
             return juce::Result::fail("The changed scene would be larger than 4 MiB and cannot be stored in the plugin "
@@ -861,21 +951,33 @@ juce::Result NoWaveAudioProcessor::editRoom(const nowave::RoomEdit& edit)
         if (const auto built = buildRoom(document, room); built.failed())
             return juce::Result::fail("The changed room cannot be built: " + built.getErrorMessage());
 
+        if (preset)
+        {
+            // P5-Q8: the preset again (type "preset", its key), the room settings go with it as at
+            // the first change; the state no longer embeds the scene.
+            switchRoom(std::move(room), nowave::state::roomTypeKey(RoomType::Preset), nowave::RoomPresets::toKey(*preset),
+                       true);
+            return juce::Result::ok();
+        }
         if (type == RoomType::Preset)
         {
             // The first change of a preset: it becomes a scene, the room settings go with it.
             switchRoom(std::move(room), nowave::state::roomTypeKey(RoomType::Scene), sceneIdentifier(document), true,
                        std::move(json));
-            return juce::Result::ok();
         }
+        else
         {
-            const std::lock_guard<std::mutex> lock(roomMeshMutex);
-            roomSceneJson = std::move(json);
+            {
+                const std::lock_guard<std::mutex> lock(roomMeshMutex);
+                roomSceneJson = std::move(json);
+            }
+            // A scene: only the mesh changes; no room setting is saved or restored, so no parameter
+            // reaches the host, only the notice that the state changed.
+            applyRoom(std::move(room), {});
+            updateHostDisplay(juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged(true));
         }
-        // A scene: only the mesh changes; no room setting is saved or restored, so no parameter
-        // reaches the host, only the notice that the state changed.
-        applyRoom(std::move(room), {});
-        updateHostDisplay(juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged(true));
+        if (addedId != nullptr)
+            *addedId = std::move(newPiece);
         return juce::Result::ok();
     }
     catch (...)
@@ -939,6 +1041,7 @@ void NoWaveAudioProcessor::restoreRoomFromState()
                 {
                     restored.mesh = result.mesh;
                     restored.hints = loaderHints(result.warnings);
+                    restored.roomFile = true;
                 }
                 else
                     problem = "The room file of the state could not be read";

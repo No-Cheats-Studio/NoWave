@@ -37,6 +37,8 @@ const juce::Identifier kIdAttribute { "id" };
 const juce::Identifier kValueAttribute { "value" };
 const juce::Identifier kRoomKeyAttribute { "roomKey" };
 const juce::Identifier kTypeAttribute { "type" };
+const juce::Identifier kEditorWidthAttribute { "editorWidth" };
+const juce::Identifier kEditorHeightAttribute { "editorHeight" };
 
 /** Collects warnings; stops after kMaxWarnings so a hostile blob cannot flood the log. */
 class Warnings
@@ -448,19 +450,26 @@ std::optional<double> finiteNumber(const juce::var& value)
     return std::nullopt;
 }
 
-std::optional<int> positiveVersion(const juce::String& value)
+/** A decimal integer of 1 to 9 digits and nothing else (no sign, space, point or exponent). */
+std::optional<int> decimalInteger(const juce::String& value)
 {
     const auto bytes = value.getNumBytesAsUTF8();
     if (bytes == 0 || bytes > 9)
         return std::nullopt;
-    int version = 0;
+    int number = 0;
     for (const char* p = value.toRawUTF8(); *p != 0; ++p)
     {
         if (*p < '0' || *p > '9')
             return std::nullopt;
-        version = version * 10 + (*p - '0');
+        number = number * 10 + (*p - '0');
     }
-    return version >= 1 ? std::optional<int>(version) : std::nullopt;
+    return number;
+}
+
+std::optional<int> positiveVersion(const juce::String& value)
+{
+    const auto version = decimalInteger(value);
+    return version && *version >= 1 ? version : std::nullopt;
 }
 
 juce::String shortName(const juce::String& name)
@@ -491,7 +500,9 @@ public:
             const auto nowaveVersion = root.getStringAttribute(kVersionAttribute);
             if (nowaveVersion.getNumBytesAsUTF8() <= kMaxVersionBytes)
                 result.nowaveVersion = nowaveVersion;
-            warnUnknownAttributes(root, { kStateFormatAttribute, kVersionAttribute, kDeviceAttribute });
+            readEditorSize(root);
+            warnUnknownAttributes(root, { kStateFormatAttribute, kVersionAttribute, kDeviceAttribute,
+                                          kEditorWidthAttribute, kEditorHeightAttribute });
         }
         else if (root.hasTagName(kParametersType))
         {
@@ -553,6 +564,23 @@ private:
             warnings.add("Ignored an over-long device id.");
         else
             result.content.gpuDevice = device;
+    }
+
+    /** Both attributes decimal integers, clamped; one of them missing or anything else: ignored. */
+    void readEditorSize(const juce::XmlElement& root)
+    {
+        const bool hasWidth = root.hasAttribute(kEditorWidthAttribute.toString());
+        const bool hasHeight = root.hasAttribute(kEditorHeightAttribute.toString());
+        if (!hasWidth && !hasHeight)
+            return;
+        const auto width = hasWidth ? decimalInteger(root.getStringAttribute(kEditorWidthAttribute)) : std::nullopt;
+        const auto height = hasHeight ? decimalInteger(root.getStringAttribute(kEditorHeightAttribute)) : std::nullopt;
+        if (!width || !height)
+        {
+            warnings.add("Ignored an invalid editor size.");
+            return;
+        }
+        result.content.editorSize = clampEditorSize(*width, *height);
     }
 
     bool takeIdentifier(const juce::String& identifier)
@@ -824,6 +852,12 @@ juce::MemoryBlock serialise(const StateContent& content, bool withRoomSettings, 
     root.setAttribute(kVersionAttribute, juce::String(NOWAVE_VERSION_STRING));
     if (content.gpuDevice.isNotEmpty() && content.gpuDevice.getNumBytesAsUTF8() <= kStateMaxDeviceBytes)
         root.setAttribute(kDeviceAttribute, content.gpuDevice);
+    if (content.editorSize)
+    {
+        const auto [width, height] = clampEditorSize(content.editorSize->first, content.editorSize->second);
+        root.setAttribute(kEditorWidthAttribute, width);
+        root.setAttribute(kEditorHeightAttribute, height);
+    }
     addParameterElements(root, content.parameters, withRoomSettings);
 
     auto type = content.room.type;
@@ -868,6 +902,11 @@ juce::MemoryBlock serialise(const StateContent& content, bool withRoomSettings, 
     return block;
 }
 } // namespace
+
+std::pair<int, int> clampEditorSize(int width, int height) noexcept
+{
+    return { std::clamp(width, kEditorMinWidth, kEditorMaxWidth), std::clamp(height, kEditorMinHeight, kEditorMaxHeight) };
+}
 
 const char* roomTypeKey(RoomRef::Type type) noexcept
 {

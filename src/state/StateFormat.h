@@ -6,6 +6,7 @@
 //
 // Format 1:
 //   <NOWAVE_STATE stateFormat="1" nowaveVersion="0.9.4" gpuDevice="auto">
+//                 optional on the root (P5-04, additive): editorWidth="1280" editorHeight="800"
 //     <PARAM id="gain" value="-6.0"/> ...            the parameter children of the APVTS state
 //     <RoomAudioSettings><Room roomKey="preset|studio" src_x="1.5" .../></RoomAudioSettings>
 //     <ROOM type="none|preset|file|scene" id="..."><![CDATA[scene JSON]]></ROOM>
@@ -17,6 +18,10 @@
 // checks size, UTF-8, nesting depth, element and attribute counts, entities (no DTD) and
 // well-formedness. Values are taken over only if they are finite numbers; unknown elements and
 // attributes are ignored with a warning. Neither function throws or crashes for any input.
+//
+// The writer does not canonicalise: the processor hands over each parameter value as the JUCE
+// fixed point of its parameter (PluginProcessor, P5-04), and numbers are written so that reading
+// them gives the same double back, so a state is byte-stable from its first save on.
 #pragma once
 
 #include <juce_core/juce_core.h>
@@ -25,6 +30,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace nowave::state
 {
@@ -51,6 +57,14 @@ inline constexpr std::size_t kStateMaxRoomIdentifierBytes = 64 * 1024;
 inline constexpr std::size_t kStateMaxDeviceBytes = 256;
 /** The type of the parameter tree in StateContent (the APVTS state type of the plugin). */
 inline constexpr const char* kParametersType = "Parameters";
+/** Editor size in logical pixels (P5-Q3): what the state holds is clamped into these limits. */
+inline constexpr int kEditorMinWidth = 880;
+inline constexpr int kEditorMaxWidth = 3840;
+inline constexpr int kEditorMinHeight = 560;
+inline constexpr int kEditorMaxHeight = 2160;
+
+/** {width, height} clamped into kEditorMin/Max*. */
+std::pair<int, int> clampEditorSize(int width, int height) noexcept;
 
 /** The room a state refers to. */
 struct RoomRef
@@ -82,6 +96,12 @@ struct StateContent
     juce::ValueTree parameters;
     RoomRef room;
     juce::String gpuDevice; // empty = not stored
+    /**
+     * {width, height} of the editor (P5-04), not a parameter; nothing = not stored. Written and read
+     * clamped (clampEditorSize); read only from a format-1 root where both attributes are decimal
+     * integers of at most 9 digits, otherwise ignored with a warning.
+     */
+    std::optional<std::pair<int, int>> editorSize;
 };
 
 struct StateReadResult
@@ -100,7 +120,7 @@ struct StateReadResult
 /**
  * Format 1 blob of `content`. Writes the PARAM children with finite values and the last
  * kStateMaxRoomSettings room entries of content.parameters; the room as ROOM, an embedded scene
- * as CDATA. The result is always within the limits readState() enforces: if it would exceed
+ * as CDATA; the editor size, if any, as root attributes. The result is always within the limits readState() enforces: if it would exceed
  * kStateMaxBytes, the room entries are left out, then the scene (written as room type "none").
  * A scene that is not valid UTF-8, contains NUL or exceeds kSceneJsonMaxBytes is written as room
  * type "none" too. What was left out is added to `warnings` (may be nullptr). Never throws except

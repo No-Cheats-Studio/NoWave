@@ -1,9 +1,15 @@
 // Plugin state format v1 (stateFormat="1", embedded scene, migration of 0.9.2 states, hostile
-// blobs; phase-3 plan 3.2 "State-Format", P3-11, label state).
+// blobs; phase-3 plan 3.2 "State-Format", P3-11, label state). From the first save on a state is
+// byte-stable: save(load(save(x))) == save(x) (P5-04).
 //
 // The fixture tests/plugin/data/state-0.9.2.bin is the unversioned state of NoWave 0.9.2: the APVTS
 // tree written by juce::AudioProcessor::copyXmlToBinary with the 0.9.2 parameter set (no sc*
 // parameters). It was written by the hidden test "[.p311-fixture]" below.
+// The fixture tests/plugin/data/state-0.9.4.bin is a format-1 state written by NoWave 0.9.4 (base
+// 0cbbabf, before the P5-04 canonical values): the studio preset (CPU) whose first piece was moved
+// 20 cm in x and z (so a scene "Treated Studio" with one override), gain -6.5 dB, dry/wet 35 %,
+// source x 1.25 m and yaw 37.1 degrees, receiver EQ mid 2.3 dB; the receiver's EQ mid frequency
+// keeps its default.
 
 #include "PluginProcessor.h"
 #include "PluginTestSupport.h"
@@ -105,58 +111,24 @@ nowave::state::StateReadResult read(const juce::MemoryBlock& block)
     return readState(block.getData(), block.getSize());
 }
 
-/** Empty if both trees are equal (numbers within 1e-6 relative), otherwise where they differ. */
-std::string treeDifference(const juce::ValueTree& actual, const juce::ValueTree& expected, const std::string& path)
+/** The stored room settings for `roomKey` in a parameter tree of readState(); invalid if none. */
+juce::ValueTree roomEntry(const juce::ValueTree& parameters, const std::string& roomKey)
 {
-    const auto where = path + "/" + expected.getType().toString().toStdString();
-    if (actual.getType() != expected.getType())
-        return where + ": type " + actual.getType().toString().toStdString();
-    if (actual.getNumProperties() != expected.getNumProperties())
-        return where + ": " + std::to_string(actual.getNumProperties()) + " properties instead of "
-               + std::to_string(expected.getNumProperties());
-    for (int i = 0; i < expected.getNumProperties(); ++i)
-    {
-        const auto name = expected.getPropertyName(i);
-        const auto& e = expected.getProperty(name);
-        if (!actual.hasProperty(name))
-            return where + ": no " + name.toString().toStdString();
-        const auto& a = actual.getProperty(name);
-        const bool same = e.isDouble() && a.isDouble()
-                              ? std::abs(static_cast<double>(a) - static_cast<double>(e))
-                                    <= 1e-6 * std::max(1.0, std::abs(static_cast<double>(e)))
-                              : a.toString() == e.toString();
-        if (!same)
-            return where + "@" + name.toString().toStdString() + ": " + a.toString().toStdString() + " instead of "
-                   + e.toString().toStdString();
-    }
-    if (actual.getNumChildren() != expected.getNumChildren())
-        return where + ": " + std::to_string(actual.getNumChildren()) + " children instead of "
-               + std::to_string(expected.getNumChildren());
-    for (int i = 0; i < expected.getNumChildren(); ++i)
-        if (auto why = treeDifference(actual.getChild(i), expected.getChild(i), where + "[" + std::to_string(i) + "]");
-            !why.empty())
-            return why;
-    return {};
+    return parameters.getChildWithName("RoomAudioSettings").getChildWithProperty("roomKey", juce::String(roomKey));
 }
 
-/**
- * Empty if both blobs hold the same state: room, device and parameter tree (numbers within 1e-6
- * relative). Not byte equality: restoring the per-room settings re-quantises skewed parameters
- * (e.g. 999.99994 Hz <-> 1000 Hz), as it did before format 1.
- */
-std::string contentDifference(const juce::MemoryBlock& actual, const juce::MemoryBlock& expected)
+/** save(load(blob)): what a fresh processor that loads `blob` saves. */
+juce::MemoryBlock resaved(const juce::MemoryBlock& blob)
 {
-    const auto a = read(actual);
-    const auto e = read(expected);
-    if (!a.ok || !e.ok)
-        return "not readable";
-    if (a.content.room.type != e.content.room.type || a.content.room.identifier != e.content.room.identifier)
-        return "room " + a.content.room.identifier.toStdString() + " instead of " + e.content.room.identifier.toStdString();
-    if (a.content.room.sceneJson != e.content.room.sceneJson)
-        return "scene JSON";
-    if (a.content.gpuDevice != e.content.gpuDevice)
-        return "device " + a.content.gpuDevice.toStdString() + " instead of " + e.content.gpuDevice.toStdString();
-    return treeDifference(a.content.parameters, e.content.parameters, {});
+    NoWaveAudioProcessor fresh;
+    fresh.setStateInformation(blob.getData(), static_cast<int>(blob.getSize()));
+    return stateOf(fresh);
+}
+
+/** Empty if a fresh processor that loads `blob` saves exactly `blob` again (P5-04), otherwise where. */
+std::string reloadDifference(const juce::MemoryBlock& blob)
+{
+    return difference(resaved(blob), blob);
 }
 
 /** The XML text of a blob (between the 8-byte header and the closing NUL). */
@@ -234,14 +206,14 @@ nowave::SceneDocument testScene()
     return *parsed.value;
 }
 
-std::filesystem::path fixturePath()
+std::filesystem::path fixturePath(const char* name = "state-0.9.2.bin")
 {
-    return std::filesystem::path(__FILE__).parent_path() / "data" / "state-0.9.2.bin";
+    return std::filesystem::path(__FILE__).parent_path() / "data" / name;
 }
 
-juce::MemoryBlock readFixture()
+juce::MemoryBlock readFixture(const char* name = "state-0.9.2.bin")
 {
-    const auto path = fixturePath();
+    const auto path = fixturePath(name);
     INFO(path.string());
     std::ifstream in(path, std::ios::binary);
     REQUIRE(in.good());
@@ -312,7 +284,7 @@ TEST_CASE("State format 1: round trip with a preset, a file and a scene", "[plug
         CHECK(roomType(restored) == "preset");
         CHECK(roomId(restored) == "living_room");
         CHECK(restored.getRoomMesh() != nullptr);
-        CHECK(contentDifference(stateOf(restored), blob) == "");
+        CHECK(difference(stateOf(restored), blob) == ""); // byte-identical (P5-04)
     }
     SECTION("file")
     {
@@ -339,7 +311,7 @@ TEST_CASE("State format 1: round trip with a preset, a file and a scene", "[plug
         CHECK(roomId(restored) == path);
         REQUIRE(restored.getRoomMesh() != nullptr);
         CHECK(restored.getRoomMesh()->triangles.size() == loaded.mesh->triangles.size());
-        CHECK(contentDifference(stateOf(restored), blob) == "");
+        CHECK(difference(stateOf(restored), blob) == ""); // byte-identical (P5-04)
     }
     SECTION("scene")
     {
@@ -368,7 +340,7 @@ TEST_CASE("State format 1: round trip with a preset, a file and a scene", "[plug
         CHECK(roomId(restored) == "P3-11 test room");
         REQUIRE(restored.getRoomMesh() != nullptr);
         CHECK(restored.getRoomMesh()->triangles.size() == source.getRoomMesh()->triangles.size());
-        CHECK(contentDifference(stateOf(restored), blob) == "");
+        CHECK(difference(stateOf(restored), blob) == ""); // byte-identical (P5-04)
     }
     SECTION("a scene whose JSON contains ]]> survives the CDATA split")
     {
@@ -385,7 +357,7 @@ TEST_CASE("State format 1: round trip with a preset, a file and a scene", "[plug
         NoWaveAudioProcessor restored;
         load(restored, blob);
         CHECK(restored.getRoomMesh() != nullptr);
-        CHECK(contentDifference(stateOf(restored), blob) == "");
+        CHECK(difference(stateOf(restored), blob) == ""); // byte-identical (P5-04)
     }
     SECTION("every parameter is stored with its value, also after a state that left most of them out")
     {
@@ -1076,6 +1048,310 @@ TEST_CASE("getStateInformation on a host thread while the message thread switche
     }
     INFO("first: " << firstForeign);
     CHECK(foreign == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Byte-exact round trip (P5-04): the writer stores each parameter value as the parameter's JUCE
+// fixed point convertFrom0to1(convertTo0to1(v)), the value a load gives the parameter back, so from
+// the first save on save(load(save(x))) == save(x), memcmp of the blobs.
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("save -> load -> save is byte-identical (P5-04)", "[plugin][state]")
+{
+    using namespace nowave;
+
+    SECTION("a) the defaults, without and with a preset room")
+    {
+        NoWaveAudioProcessor processor;
+        CHECK(reloadDifference(stateOf(processor)) == "");
+        processor.setDevice(DeviceId::cpu());
+        REQUIRE(processor.loadRoomPreset(RoomPresetId::Studio).wasOk());
+        CHECK(reloadDifference(stateOf(processor)) == "");
+    }
+    SECTION("b) values off the parameters' grid in their own units, with a room")
+    {
+        // The receiver's EQ mid frequency keeps its default 1000 Hz (skewed range): the value the
+        // APVTS holds before the first change is not the one a load gives it back.
+        NoWaveAudioProcessor processor;
+        processor.setDevice(DeviceId::cpu());
+        REQUIRE(processor.loadRoomPreset(RoomPresetId::Studio).wasOk());
+        setParameter(processor, ParamIDs::srcEqMidFreq, 1000.0f);
+        setParameter(processor, ParamIDs::srcX, 1.25f);
+        setParameter(processor, ParamIDs::srcY, -3.7f);
+        setParameter(processor, ParamIDs::srcZ, 0.01f);
+        setParameter(processor, ParamIDs::srcEqMidGain, 2.3f);
+        setParameter(processor, ParamIDs::srcYaw, 37.1f);
+        CHECK(reloadDifference(stateOf(processor)) == "");
+
+        // Another room and back: the stored settings of both rooms round-trip as well.
+        REQUIRE(processor.loadRoomPreset(RoomPresetId::LivingRoom).wasOk());
+        setParameter(processor, ParamIDs::srcX, -3.7f);
+        REQUIRE(processor.loadRoomPreset(RoomPresetId::Studio).wasOk());
+        CHECK(valueOf(processor, ParamIDs::srcX) == Approx(1.25f).margin(1e-4));
+        CHECK(reloadDifference(stateOf(processor)) == "");
+    }
+    SECTION("c) a scene with a moved, a removed and an added piece")
+    {
+        NoWaveAudioProcessor processor;
+        processor.setDevice(DeviceId::cpu());
+        REQUIRE(processor.loadRoomPreset(RoomPresetId::Studio).wasOk());
+        const auto view = processor.getRoomView();
+        REQUIRE(view.furniture != nullptr);
+        REQUIRE(view.furniture->size() >= 2);
+        RoomEdit move;
+        move.kind = RoomEdit::Kind::Move;
+        move.id = (*view.furniture)[0].id;
+        move.transform = (*view.furniture)[0].transform;
+        move.transform.position.x += move.transform.position.x > 0.0f ? -0.123456f : 0.123456f;
+        move.transform.yawDegrees = 12.345678f;
+        REQUIRE(processor.editRoom(move).wasOk());
+        RoomEdit removal;
+        removal.kind = RoomEdit::Kind::Remove;
+        removal.id = (*view.furniture)[1].id;
+        REQUIRE(processor.editRoom(removal).wasOk());
+        RoomEdit addition;
+        addition.kind = RoomEdit::Kind::Add;
+        addition.item = "chair";
+        addition.transform.position = { 0.5f, 0.0f, -0.4f };
+        addition.transform.yawDegrees = 33.333333f;
+        std::string id;
+        REQUIRE(processor.editRoom(addition, &id).wasOk());
+        REQUIRE_FALSE(id.empty());
+        setParameter(processor, ParamIDs::srcY, -3.7f);
+        const auto blob = stateOf(processor);
+        REQUIRE(read(blob).content.room.type == RoomRef::Type::Scene);
+        CHECK(reloadDifference(blob) == "");
+    }
+    SECTION("d) the editor size")
+    {
+        NoWaveAudioProcessor processor;
+        processor.setEditorSize(1234, 777);
+        const auto blob = stateOf(processor);
+        CHECK(xmlOf(blob).find(" editorWidth=\"1234\" editorHeight=\"777\"") != std::string::npos);
+        CHECK(reloadDifference(blob) == "");
+        NoWaveAudioProcessor restored;
+        load(restored, blob);
+        CHECK(restored.getEditorSize() == std::optional<std::pair<int, int>>(std::pair { 1234, 777 }));
+    }
+    SECTION("e) the 0.9.2 and 0.9.4 states of tests/plugin/data are stable from their first save on")
+    {
+        for (const char* name : { "state-0.9.2.bin", "state-0.9.4.bin" })
+        {
+            INFO(name);
+            const auto once = resaved(readFixture(name));
+            REQUIRE(read(once).ok);
+            CHECK(difference(resaved(once), once) == "");
+        }
+    }
+}
+
+TEST_CASE("save -> load -> save is byte-identical with every parameter at random values (P5-04)", "[plugin][state]")
+{
+    // Each round sets every parameter of a processor with a preset room (so the room settings are
+    // stored and restored): from the host (a random normalised value), and from a state written by
+    // hand (a random value in the parameter's own units, off its grid, also as the room's setting).
+    using namespace nowave;
+    std::mt19937 random(0x0504u); // the raw engine output is the same on every platform
+    const auto unit = [&random] { return static_cast<float>(random() % 1000001u) / 1000000.0f; };
+    const auto& presets = RoomPresets::getAll();
+    for (int round = 0; round < 12; ++round)
+    {
+        const auto& preset = presets[static_cast<std::size_t>(round) % presets.size()];
+        INFO("round " << round << ", " << preset.key);
+
+        NoWaveAudioProcessor source;
+        source.setDevice(DeviceId::cpu());
+        REQUIRE(source.loadRoomPreset(preset.id).wasOk());
+        for (auto* parameter : source.getParameters())
+            parameter->setValueNotifyingHost(unit());
+        CHECK(reloadDifference(stateOf(source)) == "");
+
+        const auto randomValue = [&](const juce::String& id) {
+            const auto* ranged = source.getAPVTS().getParameter(id);
+            REQUIRE(ranged != nullptr);
+            const auto& range = ranged->getNormalisableRange();
+            const double value = range.start + (range.end - range.start) * static_cast<double>(unit());
+            return juce::var(value).toString().toStdString();
+        };
+        std::string params, settings;
+        for (auto* parameter : source.getParameters())
+        {
+            const auto* ranged = dynamic_cast<const juce::RangedAudioParameter*>(parameter);
+            REQUIRE(ranged != nullptr);
+            const auto text = randomValue(ranged->paramID);
+            params += "<PARAM id=\"" + ranged->paramID.toStdString() + "\" value=\"" + text + "\"/>";
+            settings += " " + ranged->paramID.toStdString() + "=\"" + text + "\"";
+        }
+        // Another preset's stored settings with the room parameters a save writes (their names
+        // taken from the source's own entry), at other random values.
+        const auto& other = presets[static_cast<std::size_t>(round + 1) % presets.size()];
+        const auto ownEntry = roomEntry(read(stateOf(source)).content.parameters, std::string("preset|") + preset.key);
+        REQUIRE(ownEntry.isValid());
+        std::vector<juce::String> roomIds;
+        std::string otherSettings;
+        for (int i = 0; i < ownEntry.getNumProperties(); ++i)
+        {
+            const auto id = ownEntry.getPropertyName(i).toString();
+            if (id == "roomKey")
+                continue;
+            roomIds.push_back(id);
+            otherSettings += " " + id.toStdString() + "=\"" + randomValue(id) + "\"";
+        }
+        REQUIRE(roomIds.size() > 20);
+        const auto byHand = envelope("<NOWAVE_STATE stateFormat=\"1\" gpuDevice=\"cpu\">" + params
+                                     + "<RoomAudioSettings><Room roomKey=\"preset|" + preset.key + "\"" + settings
+                                     + "/><Room roomKey=\"preset|" + other.key + "\"" + otherSettings
+                                     + "/></RoomAudioSettings><ROOM type=\"preset\" id=\"" + preset.key
+                                     + "\"/></NOWAVE_STATE>");
+        REQUIRE(read(byHand).ok);
+        const auto once = resaved(byHand);
+        CHECK(difference(resaved(once), once) == "");
+
+        // The other room's entry holds what a switch to that room gives the parameters (P5-04).
+        NoWaveAudioProcessor switched;
+        load(switched, once);
+        REQUIRE(switched.loadRoomPreset(other.id).wasOk());
+        const auto otherEntry = roomEntry(read(once).content.parameters, std::string("preset|") + other.key);
+        REQUIRE(otherEntry.isValid());
+        for (const auto& id : roomIds)
+        {
+            INFO(id << ", other room " << other.key);
+            REQUIRE(otherEntry.hasProperty(id));
+            CHECK(static_cast<float>(static_cast<double>(otherEntry.getProperty(id))) == valueOf(switched, id.toRawUTF8()));
+        }
+    }
+}
+
+TEST_CASE("The 0.9.4 fixture loads without loss: parameters, the edited scene and the device", "[plugin][state]")
+{
+    using namespace nowave;
+    const auto blob = readFixture("state-0.9.4.bin");
+    const auto result = read(blob);
+    REQUIRE(result.ok);
+    CHECK(result.formatVersion == 1);
+    CHECK(result.nowaveVersion == "0.9.4");
+    CHECK(result.warnings.isEmpty());
+    REQUIRE(result.content.room.type == RoomRef::Type::Scene);
+    CHECK(result.content.room.identifier == "Treated Studio");
+    const auto scene = parseSceneJson(result.content.room.sceneJson);
+    REQUIRE(scene.ok());
+    REQUIRE(scene.value->overrides.size() == 1);
+
+    NoWaveAudioProcessor restored;
+    load(restored, blob);
+    CHECK(valueOf(restored, ParamIDs::gain) == Approx(-6.5f));
+    CHECK(valueOf(restored, ParamIDs::dryWet) == Approx(35.0f));
+    CHECK(valueOf(restored, ParamIDs::srcX) == Approx(1.25f).margin(1e-4));
+    CHECK(valueOf(restored, ParamIDs::srcYaw) == Approx(37.1f).margin(1e-4));
+    CHECK(valueOf(restored, ParamIDs::dstEqMidGain) == Approx(2.3f).margin(1e-4));
+    CHECK(valueOf(restored, ParamIDs::dstEqMidFreq) == Approx(1000.0f).margin(1e-3));
+    CHECK(restored.getDevice() == DeviceId::cpu());
+    CHECK(roomType(restored) == "scene");
+    CHECK(roomId(restored) == "Treated Studio");
+    const auto view = restored.getRoomView();
+    REQUIRE(view.furniture != nullptr);
+    const auto& moved = scene.value->overrides.front();
+    const auto piece = std::find_if(view.furniture->begin(), view.furniture->end(),
+                                    [&](const auto& p) { return p.id == moved.id; });
+    REQUIRE(piece != view.furniture->end());
+    REQUIRE(moved.transform.has_value());
+    CHECK(piece->transform.position.x == Approx(moved.transform->position.x).margin(1e-4));
+    CHECK(piece->transform.position.z == Approx(moved.transform->position.z).margin(1e-4));
+
+    // The parameters are those of 0.9.4 (P5-04 adds none; the editor size is no parameter).
+    std::vector<juce::String> fixtureIds, ids;
+    for (const auto& child : result.content.parameters)
+        if (child.hasType("PARAM"))
+            fixtureIds.push_back(child.getProperty("id").toString());
+    for (auto* parameter : restored.getParameters())
+    {
+        const auto* withId = dynamic_cast<const juce::AudioProcessorParameterWithID*>(parameter);
+        REQUIRE(withId != nullptr);
+        ids.push_back(withId->paramID);
+    }
+    std::sort(fixtureIds.begin(), fixtureIds.end());
+    std::sort(ids.begin(), ids.end());
+    CHECK(fixtureIds.size() > 40);
+    CHECK(ids == fixtureIds);
+}
+
+TEST_CASE("The editor size is stored, clamped, and an invalid one is ignored (P5-04)", "[plugin][state][editor]")
+{
+    using namespace nowave;
+    using Size = std::optional<std::pair<int, int>>;
+    const auto stateWith = [](const std::string& rootAttributes) {
+        return envelope("<NOWAVE_STATE stateFormat=\"1\"" + rootAttributes
+                        + "><PARAM id=\"gain\" value=\"-3.0\"/></NOWAVE_STATE>");
+    };
+
+    SECTION("not stored by default, not a parameter; set, it is stored and restored")
+    {
+        NoWaveAudioProcessor processor;
+        const auto parameterCount = processor.getParameters().size();
+        CHECK(processor.getEditorSize() == Size {});
+        CHECK(xmlOf(stateOf(processor)).find("editor") == std::string::npos);
+        processor.setEditorSize(1500, 900);
+        CHECK(processor.getEditorSize() == Size(std::pair { 1500, 900 }));
+        CHECK(processor.getParameters().size() == parameterCount);
+        NoWaveAudioProcessor restored;
+        load(restored, stateOf(processor));
+        CHECK(restored.getEditorSize() == Size(std::pair { 1500, 900 }));
+    }
+    SECTION("clamped into 880..3840 x 560..2160, through the processor and from a state")
+    {
+        NoWaveAudioProcessor processor;
+        processor.setEditorSize(100, 100000);
+        CHECK(processor.getEditorSize() == Size(std::pair { 880, 2160 }));
+        processor.setEditorSize(-5, 0);
+        CHECK(processor.getEditorSize() == Size(std::pair { 880, 560 }));
+        processor.setEditorSize(99999, 300);
+        CHECK(processor.getEditorSize() == Size(std::pair { 3840, 560 }));
+        processor.setEditorSize(880, 2160);
+        CHECK(processor.getEditorSize() == Size(std::pair { 880, 2160 }));
+
+        load(processor, stateWith(" editorWidth=\"5000\" editorHeight=\"100\""));
+        CHECK(processor.getEditorSize() == Size(std::pair { 3840, 560 }));
+        CHECK(valueOf(processor, ParamIDs::gain) == Approx(-3.0f));
+        CHECK(xmlOf(stateOf(processor)).find(" editorWidth=\"3840\" editorHeight=\"560\"") != std::string::npos);
+        load(processor, stateWith(" editorWidth=\"0\" editorHeight=\"000000123\""));
+        CHECK(processor.getEditorSize() == Size(std::pair { 880, 560 }));
+    }
+    SECTION("hostile, partial or odd values are ignored with a warning; the size stays, the rest loads")
+    {
+        const std::vector<std::string> attributes {
+            " editorWidth=\"1e309\" editorHeight=\"800\"",  " editorWidth=\"abc\" editorHeight=\"800\"",
+            " editorWidth=\"\" editorHeight=\"800\"",       " editorWidth=\"1200.5\" editorHeight=\"800\"",
+            " editorWidth=\"-1200\" editorHeight=\"800\"",  " editorWidth=\" 1200\" editorHeight=\"800\"",
+            " editorWidth=\"0x500\" editorHeight=\"800\"",  " editorWidth=\"1234567890\" editorHeight=\"800\"",
+            " editorWidth=\"+1200\" editorHeight=\"800\"",  " editorWidth=\"1200\" editorHeight=\"1e309\"",
+            " editorWidth=\"1200\" editorHeight=\"abc\"",   " editorWidth=\"1200\" editorHeight=\"800px\"",
+            " editorWidth=\"1200\"",                        " editorHeight=\"800\"",
+        };
+        for (const auto& attribute : attributes)
+        {
+            INFO(attribute);
+            const auto blob = stateWith(attribute);
+            const auto result = read(blob);
+            REQUIRE(result.ok);
+            CHECK(result.content.editorSize == Size {});
+            CHECK(result.warnings.contains("Ignored an invalid editor size."));
+            NoWaveAudioProcessor processor;
+            processor.setEditorSize(1111, 666);
+            load(processor, blob);
+            CHECK(processor.getEditorSize() == Size(std::pair { 1111, 666 }));
+            CHECK(valueOf(processor, ParamIDs::gain) == Approx(-3.0f));
+        }
+    }
+    SECTION("a valid size of a state replaces the current one; a state without one keeps it")
+    {
+        NoWaveAudioProcessor processor;
+        processor.setEditorSize(1111, 666);
+        load(processor, stateWith(" editorWidth=\"1300\" editorHeight=\"850\""));
+        CHECK(processor.getEditorSize() == Size(std::pair { 1300, 850 }));
+        load(processor, stateWith(""));
+        CHECK(processor.getEditorSize() == Size(std::pair { 1300, 850 }));
+        CHECK(read(stateWith("")).warnings.isEmpty());
+    }
 }
 
 // Writes tests/plugin/data/state-0.9.2.bin the way NoWave 0.9.2 wrote its state: the APVTS tree
