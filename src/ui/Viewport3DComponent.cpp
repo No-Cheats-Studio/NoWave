@@ -355,6 +355,32 @@ glm::vec2 grabOffsetOf(const viewport::Ray& ray, const FurnitureInstance& piece)
     const glm::vec3 hit = ray.origin + t * ray.direction;
     return { hit.x - centre.x, hit.z - centre.z };
 }
+
+/**
+ * Where "Add..." puts a new piece of `item` (P5-11): the point where `centreRay` (through the middle
+ * of the view) meets the floor plane of `room`, else the room centre; turned 0 degrees and clamped
+ * into the room box with the item's footprint (its model has the size of buildScene's stand-in, see
+ * viewport/ModelCatalog.h; an item without a model is clamped as a point).
+ */
+FurnitureTransform placementOf(std::string_view item, const viewport::Ray& centreRay, const BoundingBox& room)
+{
+    const glm::vec3 centre = room.center();
+    glm::vec2 floorPoint(centre.x, centre.z);
+    if (std::abs(centreRay.direction.y) >= 1.0e-6f)
+    {
+        const float t = (room.min.y - centreRay.origin.y) / centreRay.direction.y;
+        const glm::vec3 hit = centreRay.origin + t * centreRay.direction;
+        if (t > 0.0f && std::isfinite(hit.x) && std::isfinite(hit.z))
+            floorPoint = { hit.x, hit.z };
+    }
+    FurnitureInstance probe;
+    probe.item = std::string(item);
+    if (const viewport::ModelMesh* model = viewport::furnitureModel(item))
+        probe.footprintHalfSize = 0.5f * glm::vec2(model->referenceSizeM.x, model->referenceSizeM.z);
+    FurnitureTransform transform;
+    transform.position = { floorPoint.x, 0.0f, floorPoint.y }; // y: on the floor (FurnitureTransform)
+    return viewport::clampIntoRoom(probe, transform, room);
+}
 } // namespace
 
 Viewport3DComponent::Viewport3DComponent(const ParameterPointers& paramPointers,
@@ -401,6 +427,7 @@ Viewport3DComponent::Viewport3DComponent(const ParameterPointers& paramPointers,
         clearSelection();
         updateHint();
     };
+    toolbar.onAddFurniture = [this](const std::string& item) { addFurniture(item); };
     addAndMakeVisible(toolbar);
 
     changeRoomButton.setColour(juce::TextButton::buttonColourId, palette::viewportButton);
@@ -457,7 +484,7 @@ void Viewport3DComponent::takeOverRoomView(RoomView view)
                            && (shownMesh == nullptr || !shownMesh->isValid() || !sameBounds(shownMesh->bounds, view.mesh->bounds));
     draggingPiece = false;
     previewActive = false;
-    toolbar.setRoom(view.editable, view.furnishingEnabled);
+    toolbar.setRoom(view.block, view.furnishingEnabled);
     showMesh(view.mesh, view.editable ? view.furniture : nullptr, otherRoom);
     if (selectedPiece() == nullptr)
         selectedId.clear();
@@ -471,7 +498,7 @@ void Viewport3DComponent::setRoomMesh(std::shared_ptr<const RoomMesh> mesh)
     // The camera starts in the room centre. Done here on the message thread (until P4-01 at the
     // upload on the render thread), so a setCameraPose() after setRoomMesh() is never overwritten.
     const bool valid = mesh != nullptr && mesh->isValid();
-    toolbar.setRoom(false, false);
+    toolbar.setRoom(mesh != nullptr ? RoomEditBlock::notEditableSource : RoomEditBlock::noRoom, false);
     selectedId.clear();
     draggingPiece = false;
     previewActive = false;
@@ -606,7 +633,7 @@ void Viewport3DComponent::clearSelection()
     rebuildFurnitureScene();
 }
 
-void Viewport3DComponent::submitEdit(const RoomEdit& edit)
+juce::Result Viewport3DComponent::submitEdit(const RoomEdit& edit)
 {
     const juce::Result result = onRoomEdit ? onRoomEdit(edit) : juce::Result::fail("The furniture cannot be changed here.");
     if (result.failed())
@@ -618,6 +645,46 @@ void Viewport3DComponent::submitEdit(const RoomEdit& edit)
     // a failure): the preview ends and the toolbar shows the processor's furniture switch.
     hasShownView = false;
     refresh();
+    return result;
+}
+
+juce::Result Viewport3DComponent::addFurniture(const std::string& item)
+{
+    if (!toolbar.canChangeFurniture() || shownMesh == nullptr || !shownMesh->isValid())
+        return juce::Result::fail(toolbar.isRoomEditable() ? juce::String("Switch the furniture on to add furniture.")
+                                                           : toolbarTooltip(toolbar.getRoomBlock()));
+    std::vector<std::string> before;
+    if (shownFurniture != nullptr)
+        for (const FurnitureInstance& piece : *shownFurniture)
+            before.push_back(piece.id);
+
+    RoomEdit edit;
+    edit.kind = RoomEdit::Kind::Add;
+    edit.item = item;
+    const juce::Point<float> middle(0.5f * static_cast<float>(getWidth()), 0.5f * static_cast<float>(getHeight()));
+    edit.transform = placementOf(item, rayAt(middle), shownMesh->bounds);
+    const juce::Result result = submitEdit(edit);
+    if (result.failed())
+        return result;
+
+    // The new piece: the added piece of that item that was not in the room before.
+    std::string added;
+    if (shownFurniture != nullptr)
+        for (const FurnitureInstance& piece : *shownFurniture)
+            if (piece.manual && piece.item == item && std::find(before.begin(), before.end(), piece.id) == before.end())
+            {
+                added = piece.id;
+                break;
+            }
+    setEditMode(true); // clears the selection when it turns edit mode on
+    if (!added.empty())
+    {
+        selectedId = added;
+        rebuildFurnitureScene();
+    }
+    if (isShowing()) // R and Del act on the new piece at once
+        grabKeyboardFocus();
+    return result;
 }
 
 void Viewport3DComponent::updateHint()
@@ -693,15 +760,31 @@ void Viewport3DComponent::paint(juce::Graphics& g)
 
 void Viewport3DComponent::resized()
 {
-    auto topBar = getLocalBounds().reduced(12).removeFromTop(28);
-    changeRoomButton.setBounds(topBar.removeFromRight(120));
-    topBar.removeFromRight(8);
-    roomNameLabel.setBounds(topBar.removeFromLeft(juce::jmin(280, juce::jmax(120, topBar.getWidth() - ViewportToolbar::kPreferredWidth - 8))));
-    topBar.removeFromLeft(8);
-    toolbar.setBounds(topBar.removeFromLeft(ViewportToolbar::kPreferredWidth));
-    cameraHintLabel.setBounds(getLocalBounds().reduced(12).removeFromBottom(24).removeFromLeft(520));
-    levelLegend.setBounds(getLocalBounds().reduced(12).removeFromRight(92).withTrimmedTop(40)
-                              .withHeight(juce::jmin(220, getHeight() - 100)));
+    // Top: room name, toolbar, "Change Room" in one row; a narrow view (P5-08a: down to 320 px) puts
+    // the toolbar into a second row, so no control is cut or covered.
+    constexpr int kMargin = 12, kRowHeight = 28, kGap = 8, kRowGap = 4;
+    constexpr int kChangeRoomWidth = 120, kMinNameWidth = 120, kMaxNameWidth = 280;
+    const auto inner = getLocalBounds().reduced(kMargin);
+    auto topBar = inner.withHeight(kRowHeight);
+    changeRoomButton.setBounds(topBar.removeFromRight(kChangeRoomWidth));
+    topBar.removeFromRight(kGap);
+    const int toolbarWidth = juce::jmin(ViewportToolbar::kPreferredWidth, inner.getWidth());
+    int belowTopBar = kRowHeight;
+    if (topBar.getWidth() >= kMinNameWidth + kGap + toolbarWidth)
+    {
+        roomNameLabel.setBounds(topBar.removeFromLeft(juce::jmin(kMaxNameWidth, topBar.getWidth() - toolbarWidth - kGap)));
+        topBar.removeFromLeft(kGap);
+        toolbar.setBounds(topBar.removeFromLeft(toolbarWidth));
+    }
+    else
+    {
+        roomNameLabel.setBounds(topBar.removeFromLeft(juce::jmin(kMaxNameWidth, topBar.getWidth())));
+        toolbar.setBounds(inner.getX(), inner.getY() + kRowHeight + kRowGap, toolbarWidth, kRowHeight);
+        belowTopBar += kRowGap + kRowHeight;
+    }
+    cameraHintLabel.setBounds(inner.withTrimmedTop(inner.getHeight() - 24).removeFromLeft(520));
+    levelLegend.setBounds(inner.withTrimmedLeft(juce::jmax(0, inner.getWidth() - 92)).withTrimmedTop(belowTopBar + 12)
+                              .withHeight(juce::jmin(220, getHeight() - 100 - (belowTopBar - kRowHeight))));
 }
 
 void Viewport3DComponent::mouseDown(const juce::MouseEvent& event)

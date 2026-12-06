@@ -52,6 +52,15 @@ namespace nowave
  * piece with its matrix. Sources and receivers: viewport::emitterDrawData (only stands and legs follow
  * the height of the point), plus a thin line along the emitter direction.
  *
+ * Adding (P5-11, toolbar "Add..." and its FurniturePicker, or addFurniture): the new piece stands
+ * where the ray through the middle of the view meets the floor of the room box (the room centre if
+ * that ray does not go down to the floor), turned 0 degrees, its footprint (the item's model size,
+ * the stand-in of buildScene) clamped into the room box like R does (viewport::clampIntoRoom; only
+ * the box: an L-shaped floor plan or other furniture are not avoided, buildScene warns about a piece
+ * outside the room). RoomEdit::Add goes to onRoomEdit; then edit mode is on with the new piece
+ * selected (R, Del and dragging act on it at once). The new id is the piece of that item that was
+ * not in the room before (onRoomEdit does not return it).
+ *
  * Edit mode (toolbar "Edit", only rooms with RoomView::editable): a click on a piece selects it
  * (outlined), dragging moves a local preview along the floor (viewport::dragOnFloor, clamped into
  * the room box), releasing hands RoomEdit::Move to onRoomEdit; R turns the selection by 15
@@ -108,6 +117,12 @@ public:
     /** Edit mode (the toolbar's "Edit" does the same); only possible in an editable, furnished room. */
     void setEditMode(bool editing);
     bool isEditMode() const noexcept { return toolbar.isEditMode(); }
+    /**
+     * Adds a piece of the catalogue item `item` (furnitureItemKeys()) as "Add..." does (see the class
+     * comment). Returns the result of onRoomEdit; fails without an edit (the reason as text, the
+     * toolbar's tooltip) in a room whose furniture cannot be changed or with the furniture off.
+     */
+    juce::Result addFurniture(const std::string& item);
     /** Id of the selected piece of furniture, empty if none. */
     std::string getSelectedFurniture() const { return selectedId; }
     ViewportToolbar& getToolbar() noexcept { return toolbar; }
@@ -233,7 +248,7 @@ private:
     std::shared_ptr<const FurnitureScene> currentFurniture() const;
     viewport::Ray rayAt(juce::Point<float> position) const;
     const FurnitureInstance* selectedPiece() const;
-    void submitEdit(const RoomEdit& edit);
+    juce::Result submitEdit(const RoomEdit& edit);
     void clearSelection();
     void updateHint();
 
