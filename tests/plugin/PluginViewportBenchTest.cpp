@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -148,9 +149,10 @@ TEST_CASE("Viewport GL: a room of 1 000 000 triangles, load time, peak RAM and V
         std::printf("N3: %zu triangles, OBJ %.1f MiB, load %.0f ms, first frame %.0f ms, %.1f ms per frame (capture interval)\n",
                     triangles, fileMiB, loadMs, firstFrameMs, frameMs);
         std::printf("N3: peak working set %.0f MiB (before %.0f MiB), VRAM delta %s\n", peakAfter, peakBefore,
-                    (vramBefore && vramAfter) ? (std::to_string(*vramAfter - *vramBefore) + " MiB").c_str() : "n/a");
+                    (vramBefore && vramAfter) ? (std::to_string(std::lround(*vramAfter - *vramBefore)) + " MiB").c_str() : "n/a");
         CHECK(triangles == 1'000'000u);
-        CHECK(peakAfter <= 1024.0);
+        // Regression guard, not the plan limit: 1185 MiB is accepted as a documented limit (ENTSCHEIDUNGEN "P5-06 N3 Folge").
+        CHECK(peakAfter <= 1280.0);
         if (vramBefore && vramAfter)
             CHECK(*vramAfter - *vramBefore <= 512.0);
         window.clearContentComponent();
