@@ -10,7 +10,8 @@ name: CI
 # The test step runs every label except bench, among them (P3-14): cli and golden (nowave-cli, golden
 # files, start without a display, CPU fallback when no Vulkan library loads, phase-3 F8), packaging,
 # paths (P3-11b/c), standalone;smoke (P3-13), install and install-fetch (SDK, P3-06); a step before
-# it fails if one of these labels has no test. Linux runs ctest under xvfb-run.
+# it fails if one of these labels has no test. Linux runs ctest under xvfb-run with openbox as the
+# window manager.
 # macOS also installs the SDK and checks it with packaging/macos/check_sdk.sh (MoltenVK, P3-14b).
 # The job "packaging" checks licences, release.yml, NoWave.iss and pins without building.
 # Security: read-only token, no secrets, pull_request (never pull_request_target), actions pinned by
@@ -95,7 +96,8 @@ jobs:
         with:
           persist-credentials: false
 
-      # Same package list as release.yml, plus xvfb for the JUCE plugin tests.
+      # Same package list as release.yml (xvfb included), plus openbox and x11-utils (xprop) for the
+      # window manager of the test step.
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -106,7 +108,7 @@ jobs:
             libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
             libxinerama-dev libxrandr-dev libxrender-dev \
             libglu1-mesa-dev mesa-common-dev \
-            xvfb
+            xvfb openbox x11-utils
 
       - name: Configure
         run: |
@@ -130,8 +132,27 @@ jobs:
             fi
           done
 
+      # The tests run under a window manager, as on a Linux desktop. JUCE looks WM_PROTOCOLS,
+      # _NET_WM_STATE and other atoms of the window manager up without creating them and uses them
+      # unchecked (juce_XWindowSystem_linux.cpp, JUCE 8.0.6); on a bare Xvfb they do not exist, and
+      # the first desktop window ends a test program with BadAtom, because Xlib's default error
+      # handler exits (JUCE installs its own only in a JUCEApplication, such as the standalone app).
+      # openbox creates these atoms; ctest starts once it manages the screen.
       - name: Test
-        run: xvfb-run -a ctest --preset ci-linux
+        run: |
+          xvfb-run -a sh -ec '
+            openbox --sm-disable &
+            tries=0
+            until xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id"; do
+              tries=$((tries + 1))
+              if [ "$tries" -ge 100 ]; then
+                echo "::error::openbox did not start under Xvfb within 10 s"
+                exit 1
+              fi
+              sleep 0.1
+            done
+            ctest --preset ci-linux
+          '
 
       - name: Upload test logs
         if: failure()
