@@ -296,14 +296,19 @@ Signal crossfadeSignal(const Signal& y1, const Signal& y2, std::int64_t start, i
 
 // Old IR h1 plays, h2 is submitted at the current position; checks the warm-up bound, h1 before
 // the crossfade, the compensated mix of y1 and y2 during it (crossfadeReference()) and h2 after it.
-void checkCrossfade(double rate, int irLength, double maxIrSeconds, int block)
+// expectedFade: the crossfade length in samples; crossfadeSeconds 0 keeps the default limits.
+void checkCrossfade(double rate, int irLength, double maxIrSeconds, int block, int expectedFade,
+                    double crossfadeSeconds = 0.0)
 {
     const auto h1 = makeImpulseResponse(irLength, 11);
     const auto h2 = makeImpulseResponse(irLength, 12);
     Convolver conv;
-    REQUIRE(conv.prepare({ rate, 1, 1, maxIrSeconds }));
+    ConvolverLimits limits { rate, 1, 1, maxIrSeconds };
+    if (crossfadeSeconds > 0.0)
+        limits.crossfadeSeconds = crossfadeSeconds;
+    REQUIRE(conv.prepare(limits));
     const int fade = conv.crossfadeLength();
-    REQUIRE(fade == static_cast<int>(std::lround(0.025 * rate)));
+    REQUIRE(fade == expectedFade);
 
     REQUIRE(conv.submit(conv.makeKernels(makeSet(rate, h1))));
     NoiseStream stream(conv, 5);
@@ -574,12 +579,152 @@ TEST_CASE("Zero latency: an impulse returns the impulse response from its first 
 TEST_CASE("Crossfade switches to new impulse responses within 25 ms (linear weights, level-compensated)",
           "[convolution]")
 {
-    checkCrossfade(48000.0, 5000, 0.25, 333);
+    checkCrossfade(48000.0, 5000, 0.25, 333, 1200); // 25 ms by default
 }
 
 TEST_CASE("Crossfade with the largest FFT stage waits for its warm-up", "[convolution]")
 {
-    checkCrossfade(96000.0, 40000, 1.0, 512);
+    checkCrossfade(96000.0, 40000, 1.0, 512, 2400);
+}
+
+// P5-06d: the JUCE adapter blends its input routing along with the kernel switch and needs 200 ms.
+TEST_CASE("Crossfade length follows ConvolverLimits::crossfadeSeconds (P5-06d)", "[convolution]")
+{
+    checkCrossfade(48000.0, 5000, 0.25, 333, 9600, 0.2);
+    checkCrossfade(44100.0, 3000, 0.25, 1000, 44100, 1.0); // the longest
+
+    const auto lengthFor = [](double rate, double seconds)
+    {
+        Convolver conv;
+        ConvolverLimits limits { rate, 1, 1, 0.1 };
+        limits.crossfadeSeconds = seconds;
+        return conv.prepare(limits) ? conv.crossfadeLength() : -1;
+    };
+    CHECK(lengthFor(96000.0, 0.2) == 19200);
+    CHECK(lengthFor(48000.0, 1e-6) == 1); // at least one sample
+    CHECK(lengthFor(48000.0, 0.0) == -1);
+    CHECK(lengthFor(48000.0, -0.025) == -1);
+    CHECK(lengthFor(48000.0, std::nan("")) == -1);
+    CHECK(lengthFor(48000.0, 1.5) == -1);
+    CHECK(lengthFor(48000.0, HUGE_VAL) == -1);
+}
+
+// P5-06d: a caller that maps the receivers differently for the old and the new set (the JUCE
+// adapter) reads the two sets apart and crossfades after its mapping. Two convolvers with the same
+// sets, input and host blocks (random sizes 1..8192, so crossfades end inside a block): one mixes,
+// one splits. Before and after the crossfade the split output is the mixed one and the incoming
+// channels are silent with weight kNoCrossfade; during it out is the old set, incoming the new one,
+// the weight rises linearly from 0, and CrossfadeLaw on the pair gives the mixed output. A reset()
+// in the middle of a crossfade ends it at once also for the split output.
+TEST_CASE("Split output: playing set, incoming set and weight; CrossfadeLaw on them equals process() (P5-06d)",
+          "[convolution]")
+{
+    const double rate = 48000.0;
+    constexpr int kSources = 2, kReceivers = 2, kLength = 1000;
+    const auto setA = makeSet(rate, kReceivers, kSources, kLength, 91);
+    const auto setB = makeSet(rate, kReceivers, kSources, kLength, 92);
+    ConvolverLimits limits { rate, kSources, kReceivers, 0.1 };
+    limits.crossfadeSeconds = 0.1;
+    Convolver mixed, split;
+    REQUIRE(mixed.prepare(limits));
+    REQUIRE(split.prepare(limits));
+    const int fade = split.crossfadeLength();
+    REQUIRE(fade == 4800);
+
+    constexpr int kTotal = 30000;
+    Channels in(kSources, std::vector<float>(kTotal));
+    for (int s = 0; s < kSources; ++s)
+        for (int n = 0; n < kTotal; ++n)
+            in[s][n] = noiseAt(95 + s, n);
+    Channels outMixed(kReceivers, std::vector<float>(kTotal)), outSplit = outMixed, incoming = outMixed;
+    std::vector<float> weight(kTotal, 0.5f);
+    BlockSizes sizes = BlockSizes::random(96);
+    std::int64_t pos = 0;
+    const auto run = [&](std::int64_t until)
+    {
+        while (pos < until)
+        {
+            const int n = static_cast<int>(std::min<std::int64_t>(sizes.next(), until - pos));
+            const float* ip[kSources] = { in[0].data() + pos, in[1].data() + pos };
+            float* om[kReceivers] = { outMixed[0].data() + pos, outMixed[1].data() + pos };
+            float* os[kReceivers] = { outSplit[0].data() + pos, outSplit[1].data() + pos };
+            float* inc[kReceivers] = { incoming[0].data() + pos, incoming[1].data() + pos };
+            mixed.process(ip, om, n);
+            split.process(ip, os, n, ConvolverSwitchOutput { inc, weight.data() + pos });
+            pos += n;
+        }
+    };
+
+    REQUIRE(mixed.submit(mixed.makeKernels(setA)));
+    REQUIRE(split.submit(split.makeKernels(setA)));
+    run(8000);
+    REQUIRE(mixed.submit(mixed.makeKernels(setB)));
+    REQUIRE(split.submit(split.makeKernels(setB)));
+    run(22000);
+    REQUIRE(fadeFinished(split));
+    const std::int64_t start = split.crossfadeStart();
+    REQUIRE(mixed.crossfadeStart() == start);
+    REQUIRE(start + fade <= 20000);
+    INFO("crossfade " << start << " .. " << start + fade);
+
+    const auto refA = directConvolution(setA, in);
+    const auto refB = directConvolution(setB, in);
+    const auto window = [](const std::vector<double>& y, std::int64_t from, std::int64_t to)
+    { return std::vector<double>(y.begin() + from, y.begin() + to); };
+    const auto part = [](const std::vector<float>& x, std::int64_t from, std::int64_t to)
+    { return std::vector<float>(x.begin() + from, x.begin() + to); };
+    std::size_t outsideMismatches = 0, outsideNotSilent = 0, weightOff = 0;
+    for (std::int64_t n = 0; n < 22000; ++n)
+    {
+        const bool fading = n >= start && n < start + fade;
+        const float w = static_cast<float>(n - start) / static_cast<float>(fade);
+        if (fading ? std::abs(weight[n] - w) > 1e-6f : weight[n] != ConvolverSwitchOutput::kNoCrossfade)
+            ++weightOff;
+        if (!fading)
+            for (int r = 0; r < kReceivers; ++r)
+            {
+                outsideMismatches += outSplit[r][n] != outMixed[r][n] ? 1u : 0u;
+                outsideNotSilent += incoming[r][n] != 0.0f ? 1u : 0u;
+            }
+    }
+    CHECK(weightOff == 0);
+    CHECK(outsideMismatches == 0);
+    CHECK(outsideNotSilent == 0);
+    for (int r = 0; r < kReceivers; ++r)
+    {
+        INFO("receiver " << r);
+        const std::size_t a = static_cast<std::size_t>(start), b = static_cast<std::size_t>(start + fade);
+        CHECK(errorDb(part(outSplit[r], start, start + fade), window(refA[r], start, start + fade), 0, b - a)
+              <= -80.0);
+        CHECK(errorDb(part(incoming[r], start, start + fade), window(refB[r], start, start + fade), 0, b - a)
+              <= -80.0);
+        CrossfadeLaw law;
+        std::vector<float> remixed(b - a);
+        for (std::size_t i = 0; i < b - a; ++i)
+            remixed[i] = law.next(weight[a + i], outSplit[r][a + i], incoming[r][a + i]);
+        std::vector<double> expected(outMixed[r].begin() + start, outMixed[r].begin() + start + fade);
+        CHECK(errorDb(remixed, expected, 0, b - a) <= -120.0);
+        CHECK(errorDb(outSplit[r], refB[r], b, 22000) <= -80.0);
+    }
+
+    // reset() in the middle of the next crossfade: no crossfade any more, the new set plays.
+    REQUIRE(split.submit(split.makeKernels(setA)));
+    while (split.phase() != ConvolverPhase::Crossfading && pos < kTotal - 2000)
+        run(pos + 64);
+    REQUIRE(split.phase() == ConvolverPhase::Crossfading);
+    split.reset();
+    const std::int64_t afterReset = pos;
+    run(afterReset + 1500);
+    std::size_t notSilent = 0, weightAfterReset = 0;
+    for (std::int64_t n = afterReset; n < pos; ++n)
+    {
+        weightAfterReset += weight[n] != ConvolverSwitchOutput::kNoCrossfade ? 1u : 0u;
+        for (int r = 0; r < kReceivers; ++r)
+            notSilent += incoming[r][n] != 0.0f ? 1u : 0u;
+    }
+    CHECK(split.phase() == ConvolverPhase::Idle);
+    CHECK(weightAfterReset == 0);
+    CHECK(notSilent == 0);
 }
 
 TEST_CASE("Crossfade between identical impulse responses keeps the level", "[convolution]")
@@ -936,6 +1081,10 @@ TEST_CASE("The audio thread neither allocates nor frees", "[convolution]")
     std::vector<float> inData(2 * kMaxBlock), outData(2 * kMaxBlock);
     const float* in[2] = { inData.data(), inData.data() + kMaxBlock };
     float* out[2] = { outData.data(), outData.data() + kMaxBlock };
+    // Every other block with the split output (P5-06d), which must not allocate either.
+    std::vector<float> incomingData(2 * kMaxBlock), weightData(kMaxBlock);
+    float* incoming[2] = { incomingData.data(), incomingData.data() + kMaxBlock };
+    const ConvolverSwitchOutput split { incoming, weightData.data() };
     const int pattern[] = { 1, 64, 333, 8192, 5, 512, 2048 };
     std::int64_t inputIndex = 0, lastStart = -1;
     std::size_t allocations = 0, deallocations = 0;
@@ -954,7 +1103,10 @@ TEST_CASE("The audio thread neither allocates nor frees", "[convolution]")
             for (int s = 0; s < 2; ++s)
                 for (int i = 0; i < n; ++i)
                     inData[s * kMaxBlock + i] = noiseAt(70 + s, inputIndex + i);
-            conv.process(in, out, n);
+            if (k % 2 == 0)
+                conv.process(in, out, n, split);
+            else
+                conv.process(in, out, n);
             for (int r = 0; r < 2; ++r)
                 for (int i = 0; i < n; ++i)
                     energy += static_cast<double>(out[r][i]) * out[r][i];

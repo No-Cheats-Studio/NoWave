@@ -255,6 +255,14 @@ int windowOf(double rate) { return static_cast<int>(std::lround(0.005 * rate)); 
 constexpr int kTones = 100;       // 200 Hz ... 20 kHz
 constexpr int kLevelWindows = 20; // 100 ms for the steady old and new levels
 constexpr double kMaxDipDb = 1.0;
+// P5-06d: every transition keeps this reserve against kMaxDipDb (the package goal).
+constexpr double kMinReserveDb = 0.3;
+// P5-06d: each kernel set plays with its own receiver mapping and the input routing blends along
+// with the kernel crossfade. A transition that leaves the input of the slots alone (mono feed,
+// stereo L = R, same output type) is then the plain level-compensated kernel crossfade. Before,
+// the new set played with the old receiver mapping until after the crossfade (96 kHz, mono, 1 out,
+// Microphone -> Ears: -0.98 dB).
+constexpr double kMaxDipSameInputDb = 0.2;
 
 // One period (5 ms) of a sum of constant sines at k x 200 Hz with fixed random phases. Every 5-ms
 // window holds whole periods of every tone, so a steady output has the same RMS in each window;
@@ -380,11 +388,11 @@ public:
     EngineAudioBridge& audioBridge() noexcept { return bridge; }
 
 private:
-    // From the crossfade start until the output is steady: the routing blend of a group follows
-    // the kernel crossfade (P5-06c), then the room response of the new routing rings in.
+    // From the crossfade start until the output is steady: the kernel crossfade with the routing
+    // blend of a group along with it (P5-06d), then the room response of the new routing rings in.
     int steadySamples() const
     {
-        return static_cast<int>((bridge.engine().tailSeconds() + 0.3 + EngineAudioBridge::kRoutingBlendSeconds) * rate);
+        return static_cast<int>((bridge.engine().tailSeconds() + 0.3 + EngineAudioBridge::kCrossfadeSeconds) * rate);
     }
 
     void block()
@@ -527,7 +535,7 @@ void runSwitchCases(double rate, const char* tag)
     };
 
     int failures = 0;
-    double worstOverall = 0.0;
+    double worstOverall = 0.0, worstSameInput = 0.0;
     for (const Case& c : cases)
     {
         SwitchRig rig(c.feed, c.outputs, setupOf(c.steps[0].output, c.steps[0].input), rate);
@@ -540,6 +548,8 @@ void runSwitchCases(double rate, const char* tag)
             const TransitionResult result = rig.switchTo(setupOf(to.output, to.input));
             REQUIRE(result.published);
             REQUIRE(result.audible);
+            // Vocal <-> SpeakerBox with L != R changes the input of the first slot (sum <-> L).
+            const bool sameInput = c.feed != Feed::StereoDifferent || from.output == to.output;
             for (int ch = 0; ch < c.outputs; ++ch)
             {
                 const auto k = static_cast<std::size_t>(ch);
@@ -554,13 +564,19 @@ void runSwitchCases(double rate, const char* tag)
                 CHECK(result.worstDb[k] >= -kMaxDipDb);
                 if (!(result.worstDb[k] >= -kMaxDipDb))
                     ++failures;
+                CHECK(result.worstDb[k] >= kMinReserveDb - kMaxDipDb);
+                if (sameInput)
+                {
+                    CHECK(result.worstDb[k] >= -kMaxDipSameInputDb);
+                    worstSameInput = std::min(worstSameInput, result.worstDb[k]);
+                }
                 worstOverall = std::min(worstOverall, result.worstDb[k]);
             }
         }
     }
     std::printf("%s %.0f Hz: %d channel transitions with a dip below -%.1f dB, lowest window %+.2f dB "
-                "(reserve %+.2f dB)\n",
-                tag, rate, failures, kMaxDipDb, worstOverall, worstOverall + kMaxDipDb);
+                "(reserve %+.2f dB), without an input change %+.2f dB\n",
+                tag, rate, failures, kMaxDipDb, worstOverall, worstOverall + kMaxDipDb, worstSameInput);
 }
 } // namespace
 
@@ -574,7 +590,8 @@ TEST_CASE("Switching Vocal <-> SpeakerBox and Microphone <-> Ears: no 5-ms windo
 // P5-06 (R4a L3): the same transitions at 44.1 and 96 kHz (window = round(0.005 x rate) samples; 48 kHz is the
 // R2-5a case above). Red at 44.1 kHz before P5-06b (-1.08 dB: the linear kernel crossfade of weakly correlated
 // old and new outputs); since the level-compensated crossfade part of the normal suite. The stereo routing
-// blend (downmix <-> L) is level-compensated as well since P5-06c.
+// blend (downmix <-> L) is level-compensated as well since P5-06c; since P5-06d it runs along with a 200-ms
+// kernel crossfade and each kernel set has its own receiver mapping (96 kHz before: -0.98 dB, mono Microphone -> Ears).
 TEST_CASE("Switch jump at other sample rates (R4a L3)", "[l3][plugin][serial]")
 {
     for (const double rate : { 44100.0, 96000.0 })
@@ -1009,9 +1026,10 @@ TEST_CASE("Routing of an IR whose pair was overwritten while it warmed up: the n
     for (int i = 0; i < 4000 && bridge.engine().audibleIrSerial() == ears; ++i)
         play(EngineAudioBridge::kRoutingTickSamples);
     REQUIRE(bridge.engine().audibleIrSerial() == microphone);
-    // ... and plays alone after the crossfade and the receiver blend, while T6 warms up.
-    const int fade = static_cast<int>(std::lround(Convolver::kCrossfadeSeconds * kRate));
-    for (int done = 0; done < fade + 2 * EngineAudioBridge::kReceiverDropSamples;
+    // ... and plays alone after its crossfade (P5-06d: the receiver mapping switches with it), while
+    // T6 warms up.
+    const int fade = static_cast<int>(std::lround(EngineAudioBridge::kCrossfadeSeconds * kRate));
+    for (int done = 0; done < fade + 2 * EngineAudioBridge::kRoutingTickSamples;
          done += EngineAudioBridge::kRoutingTickSamples)
         play(EngineAudioBridge::kRoutingTickSamples);
     energy = {};

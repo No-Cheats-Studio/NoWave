@@ -20,6 +20,7 @@ struct AudioLayout
     int numReceivers = 1;
     double maxIrSeconds = kMaxIrSeconds;
     std::uint32_t activeInputs = kAllInputs; // sources with an input (ConvolverLimits::activeInputs)
+    double crossfadeSeconds = kDefaultCrossfadeSeconds; // ConvolverLimits::crossfadeSeconds
 };
 
 /**
@@ -105,10 +106,16 @@ public:
     int liveKernelSets() const noexcept { return convolver.liveKernelSets(); }
 
     void process(const float* const* in, float* const* out, int numSamples) noexcept;
+    /** process() with the two sets of a crossfade apart (Convolver, ConvolverSwitchOutput). */
+    void process(const float* const* in, float* const* out, int numSamples,
+                 const ConvolverSwitchOutput& split) noexcept;
     void reset() noexcept;
 
 private:
-    void convolve(const float* const* in, float* const* out, int numSamples) noexcept;
+    void convolve(const float* const* in, float* const* out, int numSamples,
+                  const ConvolverSwitchOutput* split) noexcept;
+    void processPieces(const float* const* in, float* const* out, int numSamples,
+                       const ConvolverSwitchOutput* split) noexcept;
 
     mutable std::mutex mutex; // non-real-time side only
     Convolver convolver;

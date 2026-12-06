@@ -34,14 +34,17 @@ constexpr auto kDebounce = std::chrono::milliseconds(40);
 constexpr double kIrDynamicRangeDb = 60.0;       // IR ends 60 dB below the maximum (E2)
 
 // Idle load while a second kernel set lives (review R4a-M3): a processing audio thread ends the
-// longest switch (warm-up at the lowest rate plus the crossfade, about 0.77 s) well within
-// kFadeOutLimit. A second set that lives longer means the host does not call process(): the poll
-// interval then doubles from kDebounce up to kMaxFadeOutPoll. Input changes wake the thread at once.
+// longest switch (warm-up at the lowest rate plus the configured crossfade, about 0.77 s with the
+// default one, 0.94 s with the plugin's 0.2 s) well within fadeOutLimit(). A second set that lives
+// longer means the host does not call process(): the poll interval then doubles from kDebounce up
+// to kMaxFadeOutPoll. Input changes wake the thread at once.
 constexpr auto kFadeOutMargin = std::chrono::milliseconds(250);
-constexpr auto kFadeOutLimit = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                   std::chrono::duration<double>((Convolver::kMaxWarmUpSamples / kMinSampleRate)
-                                                                 + Convolver::kCrossfadeSeconds))
-                               + kFadeOutMargin;
+std::chrono::steady_clock::duration fadeOutLimit(double crossfadeSeconds)
+{
+    return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+               std::chrono::duration<double>((Convolver::kMaxWarmUpSamples / kMinSampleRate) + crossfadeSeconds))
+           + kFadeOutMargin;
+}
 constexpr auto kMaxFadeOutPoll = std::chrono::milliseconds(1000);
 
 static_assert(Engine::kMaxLiveKernelSets == AudioPath::kMaxLiveKernelSets);
@@ -411,7 +414,7 @@ void SimulationLoop::run()
                 const Clock::time_point now = Clock::now();
                 if (!fadingSince)
                     fadingSince = now;
-                else if (now - *fadingSince >= kFadeOutLimit)
+                else if (now - *fadingSince >= fadeOutLimit(config.crossfadeSeconds))
                     fadePoll = std::min<Clock::duration>(2 * fadePoll, kMaxFadeOutPoll);
                 wake.wait_for(lock, fadePoll, workPending);
             }

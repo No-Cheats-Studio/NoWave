@@ -2,6 +2,7 @@
 // bus, up to three sidechain buses and a mono or stereo output (phase-1 P11, phase-3 P3-07).
 #pragma once
 
+#include <nowave/convolution/Convolver.h>
 #include <nowave/engine/Engine.h>
 
 #include <array>
@@ -122,27 +123,32 @@ void dry(const float* const* in, int inputs, float* const* out, int outputs, int
  * feed the output. The routing of a group (one or two emitters) and the number of receivers are
  * read from each new impulse-response set (paths of unused slots and receivers are exactly zero).
  *
- * Routing and IR switch together (review R2-5a): the IR callback stores the pair (IR serial,
- * routing) in a lock-free store with 4 places (the oldest is overwritten). The audio thread takes
- * a routing over when Engine::audibleIrSerial() reaches its serial, i.e. when the kernel crossfade
- * to that IR starts, and blends the routing after it: a group's first slot (downmix <-> L) over
- * kRoutingBlendSeconds once the kernel crossfade has ended, level-compensated like the kernel
- * crossfade (P5-06c): scaled by sqrt(((1 - w) Ps + w Pl) / Pmix) with the powers of the sum, of L
- * and of their linear mix since the blend started, gain in [1, Convolver::kMaxCrossfadeGain], so
- * the slot's level follows the line from the sum's to L's instead of sinking (-0.7 dB in the
- * middle for uncorrelated L and R); the blend is long against the early room response, so the
- * output follows the slot instead of mixing room responses to the old and the new routing. A
- * second receiver blends in likewise after the crossfade (until then it is still fading in),
- * equal-power on a stereo output; a receiver that goes away at once within kReceiverDropSamples,
- * while it still fades out. Coming from silence (no IR played) the routing switches at once.
- * While a new IR is pending or a blend runs, the engine is called in pieces of at most
- * kRoutingTickSamples, so a crossfade start is seen within that many samples. If the pair of the
- * IR that becomes audible was overwritten (more than 4 IRs published while one warms up, review
- * R4a-M2), the newest stored pair applies: its IR plays next.
- *   Not covered (P5-06c): between the kernel crossfade and the end of the blend the new IR plays
- *   with the old routing of the first slot (both IRs share its input). With stereo L != R its
- *   level can lie up to about 2 dB below the old and the new one, depending on the IRs and on the
- *   signal; only a kernel crossfade as long as the blend (or own inputs per routing) removes it.
+ * Routing and IR switch together (review R2-5a, P5-06c, P5-06d): the IR callback stores the pair
+ * (IR serial, routing) in a lock-free store with 4 places (the oldest is overwritten). The audio
+ * thread takes a routing over when Engine::audibleIrSerial() reaches its serial, i.e. when the
+ * kernel crossfade to that IR starts. The engine's crossfade lasts kCrossfadeSeconds, and every
+ * part of the routing switches along with it, in step:
+ *   Outputs: the engine hands the old and the new IR's receivers over apart
+ *     (ConvolverSwitchOutput); each is mapped to the host channels with its own routing (toHost)
+ *     and the two are crossfaded per channel with the kernel crossfade's law and weight
+ *     (CrossfadeLaw). So one receiver -> two (Microphone -> Ears) goes on the right channel
+ *     straight from the microphone to the right ear, never through the left ear.
+ *   Inputs: a group's first slot blends (downmix <-> L) over the rest of the crossfade, with the
+ *     same law on the inputs: scaled by sqrt(((1 - w) Ps + w Pl) / Pmix) with the powers of the
+ *     sum, of L and of their linear mix since the blend started, gain in [1, CrossfadeLaw::kMaxGain],
+ *     so the slot's level follows the line from the sum's to L's instead of sinking (-0.7 dB in the
+ *     middle for uncorrelated L and R).
+ *   Coming from silence (no IR played) the routing switches at once. While a new IR is pending or
+ *   an input blend runs, the engine is called in pieces of at most kRoutingTickSamples, so a
+ *   crossfade start is seen within that many samples and the input blend ends with the crossfade.
+ *   If the pair of the IR that becomes audible was overwritten (more than 4 IRs published while
+ *   one warms up, review R4a-M2), the newest stored pair applies: its IR plays next. A routing that
+ *   arrives only after its crossfade has ended applies to the outputs at once and blends the inputs
+ *   over kCrossfadeSeconds.
+ *   Not covered: both IRs share the input of the first slot, so while it blends each IR also hears
+ *   part of the other routing (weighted w (1 - w), and through the IR's memory of the input).
+ *   With stereo L != R this costs at most about 0.2 dB in the measured switches (R2-5a, R4a L3);
+ *   own inputs per routing would remove it.
  *
  * Inputs (review R4a-M1, decision F9 B): only the slots of the main bus and of the sidechains with
  * channels get an engine input and with it the convolver's FFT delay lines (about 3.8 MB per slot
@@ -150,7 +156,7 @@ void dry(const float* const* in, int inputs, float* const* out, int outputs, int
  * bus only. A sidechain without channels is silent anyway.
  *
  * Source gains (sidechains, P3-08): setSourceGain() from any thread; the audio thread ramps to
- * the new gain linearly over kCrossfadeSeconds. The main input (group 0) has the gain 1.
+ * the new gain linearly over Convolver::kCrossfadeSeconds. The main input (group 0) has the gain 1.
  *
  * Threads: prepare() and release() on the control thread (never concurrently with process());
  * process() and reset() on the audio thread (allocation- and lock-free); setSourceGain() and the
@@ -163,20 +169,21 @@ public:
     static constexpr int kNumReceivers = 2;
     /** Longest engine call while a new IR is pending or the routing blends (one convolver tick). */
     static constexpr int kRoutingTickSamples = 64;
-    /** Blend length when a receiver goes away (it fades out with the old IR). */
-    static constexpr int kReceiverDropSamples = 64;
-    /** Length of a group's routing blend (downmix <-> L) after the kernel crossfade (P5-06c). */
-    static constexpr double kRoutingBlendSeconds = 0.2;
+    /**
+     * Kernel crossfade of the engine (EngineConfig::crossfadeSeconds) and with it of the routing
+     * (P5-06d): long against the early room response, so the inputs can blend along with it.
+     */
+    static constexpr double kCrossfadeSeconds = 0.2;
 
     /**
      * Engine configuration of the plugin: 8 x 2 paths, inputs of the main bus, 48 kHz, 512
-     * samples, decisions E1, E2, E5.
+     * samples, crossfade kCrossfadeSeconds, decisions E1, E2, E5.
      */
     static EngineConfig defaultConfig();
 
     /**
-     * numSources, numReceivers and activeInputs (main bus) are set by the bridge. Throws
-     * std::invalid_argument if the engine rejects the configuration.
+     * numSources, numReceivers, activeInputs (main bus) and crossfadeSeconds are set by the bridge.
+     * Throws std::invalid_argument if the engine rejects the configuration.
      */
     explicit EngineAudioBridge(EngineConfig config = defaultConfig());
     ~EngineAudioBridge();
@@ -257,19 +264,18 @@ public:
     static RoutingLayout routingOf(const ImpulseResponseSet& irs) noexcept;
 
 private:
-    /** Linear ramp of a weight, advanced per sample on the audio thread; it may start delayed. */
+    /** Linear ramp of a weight, advanced per sample on the audio thread. */
     struct Ramp
     {
         float value = 0.0f;
         float target = 0.0f;
         float step = 0.0f;
         int remaining = 0;
-        int delay = 0; // samples before the ramp starts (value holds)
 
         void jump(float to) noexcept;
-        /** Ramps to `to` over `samples` after holding the value for `after` samples. */
-        void moveTo(float to, int samples, int after = 0) noexcept;
-        bool active() const noexcept { return remaining > 0 || delay > 0; }
+        /** Ramps to `to` over `samples`. */
+        void moveTo(float to, int samples) noexcept;
+        bool active() const noexcept { return remaining > 0; }
         float next() noexcept;
         void advance(int samples) noexcept;
     };
@@ -300,37 +306,44 @@ private:
     void adopt(RoutingLayout layout, bool atOnce) noexcept;
     bool blending() const noexcept;
     void routeInputs(const float* const* const* busIn, int pos, int numSamples) noexcept;
+    void noteCrossfade(int numSamples) noexcept;
     void routeOutputs(float* const* out, int pos, int numSamples) noexcept;
+    void endCrossfade() noexcept;
 
     std::unique_ptr<Engine> engine_;
     LayoutStore layouts;
     std::array<PowerPreservingDownmix, routing::kMaxBuses> sourceDownmix; // stereo bus -> one slot
-    PowerPreservingDownmix receiverDownmix;                                // two receivers -> mono
-    std::vector<float> scratch; // kNumSources + kNumReceivers + 1 rows of blockSize samples
+    PowerPreservingDownmix receiverDownmix;  // two receivers -> mono (the IR that plays)
+    PowerPreservingDownmix incomingDownmix;  // the same for the incoming IR of a crossfade
+    // Rows of blockSize samples: kNumSources sources, kNumReceivers receivers of the IR that plays,
+    // kNumReceivers of the incoming IR, the crossfade weights, kMaxHostChannels mapped incoming.
+    std::vector<float> scratch;
     float* sourceRows[kNumSources] {};
     float* receiverRows[kNumReceivers] {};
-    float* mixRow = nullptr;
+    float* incomingRows[kNumReceivers] {};
+    float* weightRow = nullptr;
+    float* incomingHostRows[routing::kMaxHostChannels] {};
     bool prepared = false;
     BusChannels buses;
     int outputs = 2;
     int blockSize = 0;
-    int fadeLength = 1200;  // Convolver::crossfadeLength() at the prepared rate
-    int blendLength = 9600; // kRoutingBlendSeconds at the prepared rate
-
-    /** Sums since a group's routing blend started: sum^2, L^2 and sum x L (level compensation). */
-    struct BlendPowers
-    {
-        double sum = 0.0;
-        double left = 0.0;
-        double cross = 0.0;
-    };
+    int fadeLength = 9600;     // kCrossfadeSeconds at the prepared rate (the engine's crossfade)
+    int gainRampLength = 1200; // Convolver::kCrossfadeSeconds at the prepared rate
 
     // Audio thread only (prepare() resets them).
     std::uint64_t lastAudible = 0;
     std::array<Ramp, routing::kMaxBuses> split {};   // 0 = GroupRouting::Mono, 1 = Split
-    std::array<BlendPowers, routing::kMaxBuses> splitPowers {};
+    std::array<CrossfadeLaw, routing::kMaxBuses> splitLaw {};
     std::array<Ramp, routing::kMaxBuses> gain {};
-    Ramp secondReceiver;                              // 0 = one receiver, 1 = two
+    // Receivers of the routing: of the IR in receiverRows, of the incoming IR during a crossfade,
+    // of the newest audible IR (adopt()).
+    bool playingTwo = false;
+    bool incomingTwo = false;
+    bool audibleTwo = false;
+    int routingPending = 0;      // pieces in which routeOutputs() may still place adopt()'s routing
+    bool crossfading = false;    // the last output sample was part of a crossfade
+    int crossfadeLeft = 0;       // samples of the crossfade after the current piece (noteCrossfade())
+    std::array<CrossfadeLaw, routing::kMaxHostChannels> outputLaw {};
 
     std::array<std::atomic<float>, routing::kMaxBuses> requestedGain {};
     std::atomic<std::uint64_t> routedSerial { 0 };

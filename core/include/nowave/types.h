@@ -24,6 +24,9 @@ inline constexpr double kMinSampleRate = 44100.0;
 inline constexpr double kMaxSampleRate = 192000.0;
 inline constexpr int kMinBlockSize = 1;
 inline constexpr int kMaxBlockSize = 8192;
+// Crossfade of a kernel switch (ConvolverLimits, EngineConfig): default and longest (P5-06d).
+inline constexpr double kDefaultCrossfadeSeconds = 0.025;
+inline constexpr double kMaxCrossfadeSeconds = 1.0;
 
 // Ray limits: rays per source and reflections per ray.
 inline constexpr int kMinRayCount = 128;

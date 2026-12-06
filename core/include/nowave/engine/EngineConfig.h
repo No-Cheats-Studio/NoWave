@@ -48,6 +48,11 @@ struct EngineConfig
     DeviceId device = DeviceId::automatic(); // "auto" | "cpu" | "gpu:<uuid>"
     int cpuThreads = 0;                      // CPU raytracer threads, 0 = default (decision E5)
     LogCallback log;                         // called on the thread that logs, never in process()
+    /**
+     * Crossfade from the old to the new IR, (0, kMaxCrossfadeSeconds] (ConvolverLimits, P5-06d).
+     * The JUCE adapter uses 0.2 s and blends its routing along with it.
+     */
+    double crossfadeSeconds = kDefaultCrossfadeSeconds;
 };
 
 /** Raytracing settings; out-of-range values are clamped. */

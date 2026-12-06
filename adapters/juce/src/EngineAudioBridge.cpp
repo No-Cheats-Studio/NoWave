@@ -16,7 +16,6 @@ namespace
 {
 constexpr double kInvSqrt2 = 0.70710678118654752440;
 constexpr double kHalf = 0.5;
-constexpr float kHalfPi = 1.57079632679489661923f;
 // Mono input into two slots (see routing in the header): unscaled.
 constexpr float kMonoToTwoSlotsGain = 1.0f;
 // Below this smoothed power (about -150 dBFS) the gain is kept: silence carries no correlation.
@@ -40,26 +39,6 @@ void scaled(float* destination, const float* source, float gain, int numSamples)
 {
     for (int i = 0; i < numSamples; ++i)
         destination[i] = gain * source[i];
-}
-
-// Gain of a group's routing blend (P5-06c), the law of the convolver's kernel crossfade (P5-06b)
-// on the inputs: the linear mix (1 - w) s + w l of the sum s and of L has the power
-// (1 - w)^2 Ps + w^2 Pl + 2 w (1 - w) C, about -0.7 dB in the middle for uncorrelated L and R;
-// scaled by sqrt(((1 - w) Ps + w Pl) / that) the slot's power follows the line from the sum's to
-// L's. Ps, Pl and C are the sums since the blend started (no constant, independent of block sizes
-// and rate). The line never lies below the mix, so the gain is at least 1 (exactly 1 for L = R,
-// where the sum is L); at most Convolver::kMaxCrossfadeGain (L opposite to the sum, e.g. R = -L,
-// cannot be blended without a hole). Silence: gain 1.
-float blendGain(float w, double sumPower, double leftPower, double crossPower) noexcept
-{
-    constexpr double kMaxRatio = Convolver::kMaxCrossfadeGain * Convolver::kMaxCrossfadeGain;
-    const double b = w;
-    const double a = 1.0 - b;
-    const double line = a * sumPower + b * leftPower;
-    const double mixed = a * a * sumPower + b * b * leftPower + 2.0 * a * b * crossPower;
-    if (!(mixed > 0.0) || !(line > mixed))
-        return 1.0f;
-    return static_cast<float>(std::sqrt(std::min(line / mixed, kMaxRatio)));
 }
 
 // True if any sample of the path is not zero (paths of unused emitters are exactly zero).
@@ -223,39 +202,30 @@ void EngineAudioBridge::Ramp::jump(float to) noexcept
     target = to;
     step = 0.0f;
     remaining = 0;
-    delay = 0;
 }
 
-void EngineAudioBridge::Ramp::moveTo(float to, int samples, int after) noexcept
+void EngineAudioBridge::Ramp::moveTo(float to, int samples) noexcept
 {
-    after = std::max(after, 0);
-    if (to == value && after == 0)
+    if (to == value)
     {
         jump(to);
         return;
     }
-    // The value is held during the delay, so the step can be fixed now.
     samples = std::max(samples, 1);
     target = to;
     step = (to - value) / static_cast<float>(samples);
     remaining = samples;
-    delay = after;
 }
 
 float EngineAudioBridge::Ramp::next() noexcept
 {
-    if (delay > 0)
-        --delay;
-    else if (remaining > 0)
+    if (remaining > 0)
         value = --remaining == 0 ? target : value + step;
     return value;
 }
 
 void EngineAudioBridge::Ramp::advance(int samples) noexcept
 {
-    const int held = std::min(std::max(delay, 0), std::max(samples, 0));
-    delay -= held;
-    samples -= held;
     if (remaining <= 0 || samples <= 0)
         return;
     if (samples >= remaining)
@@ -325,6 +295,7 @@ EngineConfig EngineAudioBridge::defaultConfig()
     config.numSources = kNumSources;
     config.numReceivers = kNumReceivers;
     config.activeInputs = kMainInputs; // prepare() adds the sidechains whose bus has channels
+    config.crossfadeSeconds = kCrossfadeSeconds; // the routing switches along with it (P5-06d)
     // maxIrSeconds, memoryBudgetBytes, normalization and cpuThreads keep the defaults of
     // decisions E2 (10 s, 1 GiB), E1 (per receiver, per source group P3-Q2) and E5 (half of the
     // cores).
@@ -358,6 +329,7 @@ EngineAudioBridge::EngineAudioBridge(EngineConfig config)
     // Until prepare() names the buses only the main input (no delay lines for 6 sidechain slots at
     // construction, e.g. while a host loads a project with many instances).
     config.activeInputs = kMainInputs;
+    config.crossfadeSeconds = kCrossfadeSeconds; // routeInputs()/routeOutputs() switch along with it
     for (auto& g : gain)
         g.jump(1.0f);
     for (auto& g : requestedGain)
@@ -405,21 +377,27 @@ bool EngineAudioBridge::prepare(double sampleRate, int maxBlockSize, BusChannels
         return false;
     if (maxBlockSize != blockSize)
     {
-        constexpr int rows = kNumSources + kNumReceivers + 1;
+        constexpr int rows = kNumSources + 2 * kNumReceivers + 1 + routing::kMaxHostChannels;
         scratch.assign(static_cast<std::size_t>(rows) * static_cast<std::size_t>(maxBlockSize), 0.0f);
         const auto row = [&](int index) { return scratch.data() + static_cast<std::size_t>(index) * static_cast<std::size_t>(maxBlockSize); };
-        for (int s = 0; s < kNumSources; ++s)
-            sourceRows[s] = row(s);
-        for (int r = 0; r < kNumReceivers; ++r)
-            receiverRows[r] = row(kNumSources + r);
-        mixRow = row(kNumSources + kNumReceivers);
+        int next = 0;
+        for (auto*& r : sourceRows)
+            r = row(next++);
+        for (auto*& r : receiverRows)
+            r = row(next++);
+        for (auto*& r : incomingRows)
+            r = row(next++);
+        weightRow = row(next++);
+        for (auto*& r : incomingHostRows)
+            r = row(next++);
         blockSize = maxBlockSize;
     }
     for (auto& downmix : sourceDownmix)
         downmix.prepare(sampleRate);
     receiverDownmix.prepare(sampleRate);
-    fadeLength = std::max(1, static_cast<int>(std::lround(Convolver::kCrossfadeSeconds * sampleRate)));
-    blendLength = std::max(1, static_cast<int>(std::lround(kRoutingBlendSeconds * sampleRate)));
+    incomingDownmix.prepare(sampleRate);
+    fadeLength = std::max(1, static_cast<int>(std::lround(kCrossfadeSeconds * sampleRate)));
+    gainRampLength = std::max(1, static_cast<int>(std::lround(Convolver::kCrossfadeSeconds * sampleRate)));
     buses = in;
     outputs = numOutputs;
 
@@ -430,7 +408,9 @@ bool EngineAudioBridge::prepare(double sampleRate, int maxBlockSize, BusChannels
         ramp.jump(ramp.target);
     for (std::size_t g = 0; g < gain.size(); ++g)
         gain[g].jump(requestedGain[g].load(std::memory_order_relaxed));
-    secondReceiver.jump(secondReceiver.target);
+    endCrossfade();
+    crossfadeLeft = 0;
+    routingPending = 0;
     followAtOnce();
 
     prepared = true;
@@ -473,6 +453,9 @@ bool EngineAudioBridge::setSourceGain(int group, float value) noexcept
 
 void EngineAudioBridge::adopt(RoutingLayout layout, bool atOnce) noexcept
 {
+    // Inputs: blend over the rest of the kernel crossfade, so both end together (P5-06d); a routing
+    // that arrives after its crossfade blends over a whole crossfade length.
+    const int blend = crossfadeLeft > 0 ? crossfadeLeft : fadeLength;
     for (int g = 0; g < routing::kMaxBuses; ++g)
     {
         const unsigned slots = (layout.slotMask >> (kSlotsPerGroup * g)) & 0x3u;
@@ -484,28 +467,24 @@ void EngineAudioBridge::adopt(RoutingLayout layout, bool atOnce) noexcept
             ramp.jump(target);
         else if (target != ramp.target)
         {
-            // After the kernel crossfade, level-compensated (routeInputs, P5-06c): both routings
-            // feed the slot with the same mean power, but their linear mix would dip (correlated,
-            // not identical signals).
-            ramp.moveTo(target, blendLength, fadeLength);
-            splitPowers[static_cast<std::size_t>(g)] = {};
+            // Level-compensated (routeInputs): both routings feed the slot with the same mean
+            // power, but their linear mix would dip (correlated, not identical signals).
+            ramp.moveTo(target, blend);
+            splitLaw[static_cast<std::size_t>(g)].reset();
         }
     }
 
-    const float receivers = layout.twoReceivers ? 1.0f : 0.0f;
+    // Outputs: routeOutputs() maps the incoming IR's receivers with this routing from the start of
+    // its crossfade (it started in the piece just processed or starts with the next one).
+    audibleTwo = layout.twoReceivers;
     if (atOnce)
-        secondReceiver.jump(receivers);
-    else if (receivers > 0.0f)
     {
-        // A new receiver fades in with the new kernels: blend it in after the crossfade.
-        if (secondReceiver.target < 1.0f)
-            secondReceiver.moveTo(1.0f, fadeLength, fadeLength);
+        playingTwo = audibleTwo;
+        incomingTwo = audibleTwo;
+        routingPending = 0;
     }
-    else if (secondReceiver.target > 0.0f)
-    {
-        // A receiver that goes away fades out with the old kernels: leave it at once.
-        secondReceiver.moveTo(0.0f, kReceiverDropSamples);
-    }
+    else
+        routingPending = 2; // this piece and the next one (routeOutputs())
 }
 
 // Audio thread: takes the routing over when the kernel crossfade to its IR starts.
@@ -550,8 +529,6 @@ void EngineAudioBridge::takeRouting(std::uint64_t audible, bool atOnce) noexcept
 
 bool EngineAudioBridge::blending() const noexcept
 {
-    if (secondReceiver.active())
-        return true;
     for (const auto& ramp : split)
         if (ramp.active())
             return true;
@@ -582,25 +559,14 @@ void EngineAudioBridge::routeInputs(const float* const* const* busIn, int pos, i
         else
         {
             // Blend of the first slot: the power-preserving sum -> L (or back), level-compensated
-            // (blendGain, sums since adopt() started the blend, its delay included). Mono buses
-            // and the second slot are the same in both modes.
+            // with the law of the kernel crossfade (sums since adopt() started the blend). Mono
+            // buses and the second slot are the same in both modes.
             routing::toSources(host, channels, slots, routing::GroupRouting::Mono, n, downmix);
             if (channels >= 2)
             {
-                BlendPowers& powers = splitPowers[static_cast<std::size_t>(g)];
+                CrossfadeLaw& law = splitLaw[static_cast<std::size_t>(g)];
                 for (int i = 0; i < n; ++i)
-                {
-                    const float w = mode.next();
-                    const float sum = slots[0][i];
-                    const float left = host[0][i];
-                    powers.sum += static_cast<double>(sum) * sum;
-                    powers.left += static_cast<double>(left) * left;
-                    powers.cross += static_cast<double>(sum) * left;
-                    if (w >= 1.0f)
-                        slots[0][i] = left;
-                    else if (w > 0.0f)
-                        slots[0][i] = blendGain(w, powers.sum, powers.left, powers.cross) * (sum + w * (left - sum));
-                }
+                    slots[0][i] = law.next(mode.next(), slots[0][i], host[0][i]);
             }
             else
                 mode.advance(n);
@@ -609,7 +575,7 @@ void EngineAudioBridge::routeInputs(const float* const* const* busIn, int pos, i
         Ramp& level = gain[static_cast<std::size_t>(g)];
         const float wanted = g == 0 ? 1.0f : requestedGain[static_cast<std::size_t>(g)].load(std::memory_order_relaxed);
         if (wanted != level.target)
-            level.moveTo(wanted, fadeLength);
+            level.moveTo(wanted, gainRampLength);
         if (level.active())
             for (int i = 0; i < n; ++i)
             {
@@ -624,35 +590,107 @@ void EngineAudioBridge::routeInputs(const float* const* const* busIn, int pos, i
     }
 }
 
+// After the engine call: the samples of the kernel crossfade still to come after this piece (0 if
+// none runs at its end). The weight of the piece's last sample tells how far the crossfade is.
+void EngineAudioBridge::noteCrossfade(int n) noexcept
+{
+    const float w = weightRow[n - 1];
+    if (w < 0.0f)
+    {
+        crossfadeLeft = 0;
+        return;
+    }
+    const int done = static_cast<int>(std::lround(static_cast<double>(w) * fadeLength)) + 1;
+    crossfadeLeft = std::max(1, fadeLength - done);
+}
+
+// The kernel switch ends (crossfade over, or ended at once by reset()/prepare()): the incoming IR
+// plays, with its routing.
+void EngineAudioBridge::endCrossfade() noexcept
+{
+    if (crossfading && incomingTwo)
+        receiverDownmix = incomingDownmix; // continues where the incoming IR's downmix stands
+    crossfading = false;
+    playingTwo = incomingTwo;
+}
+
+// Receivers -> host channels. Outside a kernel crossfade the routing of the IR that plays. During
+// one (weightRow >= 0) the old IR (receiverRows) and the new IR (incomingRows) are mapped each with
+// its own routing and crossfaded per host channel with the kernel crossfade's law and weight, so a
+// changed receiver routing switches inside the crossfade instead of after it (P5-06d).
 void EngineAudioBridge::routeOutputs(float* const* out, int pos, int n) noexcept
 {
-    float* piece[routing::kMaxHostChannels] {};
-    for (int ch = 0; ch < outputs; ++ch)
-        piece[ch] = out[ch] + pos;
-    if (!secondReceiver.active())
+    if (routingPending > 0)
     {
-        routing::toHost(receiverRows, secondReceiver.value >= 0.5f ? 2 : 1, piece, outputs, n, receiverDownmix);
-        return;
-    }
-    // Blend between one and two receivers (the left output is receiver 0 in both).
-    const float* r0 = receiverRows[0];
-    const float* r1 = receiverRows[1];
-    if (outputs >= 2)
-    {
-        for (int i = 0; i < n; ++i)
+        // adopt() took a routing after an engine call. A crossfade that starts in this piece takes
+        // it at its start (below), one that already runs at once (its routing came late). The
+        // engine may also have started the crossfade at the very end of its last call, before any
+        // of its samples: so only when the next piece starts none either does the IR count as
+        // playing without one (reset, first IR) and take the routing.
+        bool starts = false;
+        bool before = crossfading;
+        for (int i = 0; i < n && !starts; ++i)
         {
-            const float c = secondReceiver.next() * kHalfPi; // equal power: r0 and r1 are uncorrelated
-            const float right = std::cos(c) * r0[i] + std::sin(c) * r1[i];
-            piece[0][i] = r0[i];
-            piece[1][i] = right;
+            const bool now = weightRow[i] >= 0.0f;
+            starts = now && !before;
+            before = now;
         }
-        return;
+        if (starts)
+            routingPending = 0;
+        else if (crossfading)
+        {
+            incomingTwo = audibleTwo;
+            routingPending = 0;
+        }
+        else if (--routingPending == 0)
+        {
+            playingTwo = audibleTwo;
+            incomingTwo = audibleTwo;
+        }
     }
-    receiverDownmix.process(r0, r1, mixRow, n); // r0 + r1 power-preserving, correlated with r0
-    for (int i = 0; i < n; ++i)
+
+    for (int i = 0; i < n;)
     {
-        const float c = secondReceiver.next();
-        piece[0][i] = r0[i] + c * (mixRow[i] - r0[i]);
+        const bool fading = weightRow[i] >= 0.0f;
+        int end = i + 1;
+        while (end < n && (weightRow[end] >= 0.0f) == fading)
+            ++end;
+        const int length = end - i;
+        float* host[routing::kMaxHostChannels] {};
+        for (int ch = 0; ch < outputs; ++ch)
+            host[ch] = out[ch] + pos + i;
+        const float* playing[kNumReceivers] { receiverRows[0] + i, receiverRows[1] + i };
+        if (!fading)
+        {
+            if (crossfading)
+                endCrossfade();
+            routing::toHost(playing, playingTwo ? 2 : 1, host, outputs, length, receiverDownmix);
+        }
+        else
+        {
+            if (!crossfading)
+            {
+                crossfading = true;
+                incomingTwo = audibleTwo;
+                incomingDownmix = receiverDownmix; // the same smoothed powers as a start
+                for (auto& law : outputLaw)
+                    law.reset();
+            }
+            const float* next[kNumReceivers] { incomingRows[0] + i, incomingRows[1] + i };
+            routing::toHost(playing, playingTwo ? 2 : 1, host, outputs, length, receiverDownmix);
+            routing::toHost(next, incomingTwo ? 2 : 1, incomingHostRows, outputs, length, incomingDownmix);
+            const float* weight = weightRow + i;
+            for (int ch = 0; ch < outputs; ++ch)
+            {
+                CrossfadeLaw law = outputLaw[static_cast<std::size_t>(ch)];
+                float* o = host[ch];
+                const float* fresh = incomingHostRows[ch];
+                for (int k = 0; k < length; ++k)
+                    o[k] = law.next(weight[k], o[k], fresh[k]);
+                outputLaw[static_cast<std::size_t>(ch)] = law;
+            }
+        }
+        i = end;
     }
 }
 
@@ -672,15 +710,17 @@ void EngineAudioBridge::process(const float* const* const* busIn, float* const* 
             clear(out[ch], numSamples);
         return;
     }
+    const ConvolverSwitchOutput switchOutput { incomingRows, weightRow };
     for (int pos = 0; pos < numSamples;)
     {
-        followIrSerial();
         const int limit = blending() ? kRoutingTickSamples : blockSize;
         const int n = std::min(limit, numSamples - pos);
         // The piece of the input is read completely before the same piece of the output is
         // written, so out may alias input channels.
         routeInputs(busIn, pos, n);
-        engine_->process(sourceRows, receiverRows, n);
+        engine_->process(sourceRows, receiverRows, n, switchOutput);
+        noteCrossfade(n);
+        followIrSerial(); // a crossfade that started in this piece brings its IR's routing
         routeOutputs(out, pos, n);
         pos += n;
     }
@@ -697,7 +737,9 @@ void EngineAudioBridge::reset() noexcept
         ramp.jump(ramp.target);
     for (auto& ramp : gain)
         ramp.jump(ramp.target);
-    secondReceiver.jump(secondReceiver.target);
+    endCrossfade();
+    crossfadeLeft = 0;
+    routingPending = 0;
     // The set that plays from now on (it may have taken over without a crossfade).
     followAtOnce();
 }

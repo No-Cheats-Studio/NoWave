@@ -1,11 +1,14 @@
 // Zero-latency, allocation-free and lock-free multichannel convolution (non-uniformly partitioned,
-// PFFFT) with a level-compensated crossfade when the impulse responses change.
+// PFFFT) with a level-compensated crossfade when the impulse responses change; the crossfade's
+// length is configurable and its two sets can be read out separately (P5-06d).
 #pragma once
 
 #include <nowave/ImpulseResponseSet.h>
 #include <nowave/convolution/KernelSet.h>
 #include <nowave/types.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 
@@ -29,6 +32,84 @@ struct ConvolverLimits
      * the mask without the ignored bits.
      */
     std::uint32_t activeInputs = kAllInputs;
+    /**
+     * Length of the crossfade from the old to the new kernel set, (0, kMaxCrossfadeSeconds]; at
+     * least one sample (P5-06d: a caller that blends its own routing along with the switch, like
+     * the JUCE adapter, needs a longer one than the default).
+     */
+    double crossfadeSeconds = kDefaultCrossfadeSeconds;
+};
+
+/**
+ * Where process() writes a kernel switch for a caller that crossfades it itself (P5-06d): after
+ * a channel mapping of its own that differs between the old and the new set, e.g. one receiver on
+ * both channels of a stereo output before and two receivers after. Mixing the playing and the
+ * incoming set before that mapping would play the new set with the old mapping for a while.
+ *   out (process()):  the set that plays, during a crossfade the old one, unscaled; silence if none.
+ *   incoming:         numReceivers channels; during a crossfade the incoming set (unscaled; silence
+ *                     if it stores no path of a receiver), otherwise 0.
+ *   weight:           one value per sample; during a crossfade the weight w in [0, 1) of the
+ *                     incoming set, rising linearly from 0 at its start, otherwise kNoCrossfade.
+ * With CrossfadeLaw per channel, g ((1 - w) old + w new) of the two (both mapped), the result
+ * equals process() without it whenever the mapping is the same for both sets. When a crossfade
+ * ends inside the block, out carries the new set from that sample on (weight kNoCrossfade).
+ * incoming and weight must not alias the input or out.
+ */
+struct ConvolverSwitchOutput
+{
+    static constexpr float kNoCrossfade = -1.0f;
+    float* const* incoming = nullptr;
+    float* weight = nullptr;
+};
+
+/**
+ * The level-compensated crossfade law of a kernel switch (P5-06b) for one channel: the output is
+ * g ((1 - w) old + w new), w rising linearly from 0 to 1. The gain g makes the power follow the line
+ * (1 - w) P_old + w P_new from the old to the new level, with the powers and the cross power of the
+ * old and new signal summed since the crossfade started (reset()): a purely linear crossfade would
+ * sink by up to 3 dB in the middle, as far as the two signals are uncorrelated. g is 1 for
+ * identical signals and at most kMaxGain (signals in opposite phase still cancel in the middle); it
+ * depends neither on block sizes nor on the sample rate. Real-time safe, 3 doubles of state.
+ */
+class CrossfadeLaw
+{
+public:
+    /** Upper bound of the level compensation (+6 dB, P5-06b). */
+    static constexpr double kMaxGain = 2.0;
+
+    /**
+     * Gain at the weight w of the new signal for the sums since the start: sqrt of the line over the
+     * power of the linear mix, within [1, kMaxGain]; 1 for silence, NaN or Inf.
+     */
+    static float gain(float w, double sumOld, double sumNew, double sumCross) noexcept
+    {
+        // The linear mix (1 - w) a + w b has the power (1 - w)^2 Pa + w^2 Pb + 2 w (1 - w) C. The
+        // line never lies below it (the difference is w (1 - w) |a - b|^2), so the gain is >= 1.
+        constexpr double kMaxRatio = kMaxGain * kMaxGain;
+        const double b = w;
+        const double a = 1.0 - b;
+        const double line = a * sumOld + b * sumNew;
+        const double mixed = a * a * sumOld + b * b * sumNew + 2.0 * a * b * sumCross;
+        if (!(mixed > 0.0) || !(line > mixed))
+            return 1.0f;
+        return static_cast<float>(std::sqrt(std::min(line / mixed, kMaxRatio)));
+    }
+
+    /** Starts a new crossfade (forgets the sums). */
+    void reset() noexcept { *this = CrossfadeLaw {}; }
+    /** Adds the sample pair to the sums and returns the compensated mix at the weight w. */
+    float next(float w, float oldSample, float newSample) noexcept
+    {
+        sumOld += static_cast<double>(oldSample) * oldSample;
+        sumNew += static_cast<double>(newSample) * newSample;
+        sumCross += static_cast<double>(oldSample) * newSample;
+        return gain(w, sumOld, sumNew, sumCross) * ((1.0f - w) * oldSample + w * newSample);
+    }
+
+private:
+    double sumOld = 0.0;
+    double sumNew = 0.0;
+    double sumCross = 0.0;
 };
 
 /** What the audio side is doing with the kernel sets (see Convolver::phase()). */
@@ -63,15 +144,12 @@ enum class ConvolverPhase
  * e.g. the simulation thread) -> the audio thread takes the newest submitted set at the start of
  * process() when no crossfade is running. A set submitted while another is still waiting
  * replaces it; the replaced set is freed by submit(). The new set first computes its own FFT
- * blocks (warm-up, at most 2 x 16384 samples), then the output crossfades over kCrossfadeSeconds.
+ * blocks (warm-up, at most 2 x 16384 samples), then the output crossfades over
+ * ConvolverLimits::crossfadeSeconds (crossfadeLength() samples).
  *
- * Crossfade (P5-06b): per receiver out = g (1 - w) old + g w new, w rising linearly from 0 to 1.
- * The gain g makes the power follow the line (1 - w) P_old + w P_new from the old to the new level,
- * with the powers and the cross power of the old and new output summed since the crossfade
- * started: a purely linear crossfade would sink by up to 3 dB in the middle, as far as the two
- * outputs are uncorrelated. g is 1 for identical outputs and at most kMaxCrossfadeGain (outputs in
- * opposite phase still cancel in the middle); it depends neither on the block sizes nor on the
- * sample rate.
+ * Crossfade (P5-06b): per receiver CrossfadeLaw, out = g (1 - w) old + g w new. A caller whose
+ * channel mapping differs between the old and the new set reads both sets separately and applies
+ * the law after its mapping (ConvolverSwitchOutput, P5-06d).
  *
  * Old sets go to a retire queue and are freed by collectRetired(), which must
  * be called from the submitting thread. The audio thread never allocates, frees, locks or waits.
@@ -88,9 +166,10 @@ enum class ConvolverPhase
 class Convolver
 {
 public:
-    static constexpr double kCrossfadeSeconds = 0.025;
+    /** Default of ConvolverLimits::crossfadeSeconds. */
+    static constexpr double kCrossfadeSeconds = kDefaultCrossfadeSeconds;
     /** Upper bound of the crossfade's level compensation (+6 dB, P5-06b). */
-    static constexpr double kMaxCrossfadeGain = 2.0;
+    static constexpr double kMaxCrossfadeGain = CrossfadeLaw::kMaxGain;
     /** Taps of the direct FIR head (L0 = 2 x the smallest FFT block). */
     static constexpr int kHeadLength = 128;
     /** Longest warm-up of a new kernel set in samples (2 x the largest FFT block). */
@@ -123,7 +202,7 @@ public:
     const ConvolverLimits& limits() const noexcept;
     /** Longest accepted impulse response in samples. */
     int maxIrLength() const noexcept;
-    /** Crossfade length in samples at the prepared sample rate. */
+    /** Crossfade length in samples: ConvolverLimits::crossfadeSeconds at the prepared rate. */
     int crossfadeLength() const noexcept;
 
     /**
@@ -162,6 +241,14 @@ public:
      * alias an input channel (in-place processing).
      */
     void process(const float* const* in, float* const* out, int numSamples) noexcept;
+    /**
+     * Real-time: as process(), but a crossfade is not mixed: out carries the set that plays, the
+     * incoming set and the weight go to `split` (see ConvolverSwitchOutput), which must name
+     * numReceivers channels and numSamples weights. Use one of the two overloads throughout a
+     * crossfade: the mixing one compensates with the sums of the samples it mixed itself.
+     */
+    void process(const float* const* in, float* const* out, int numSamples,
+                 const ConvolverSwitchOutput& split) noexcept;
 
     /**
      * Real-time: forgets the input history (as if the input had been silent forever) and

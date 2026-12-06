@@ -319,6 +319,12 @@ TEST_CASE("simulate() reports missing input and refuses to run beside the thread
     invalid = cpuConfig(2, 2);
     invalid.sampleRate = 8000.0;
     CHECK_THROWS_AS(Engine(invalid), std::invalid_argument);
+    for (const double seconds : { 0.0, -0.1, 1.5, std::nan("") }) // P5-06d: (0, 1] s
+    {
+        invalid = cpuConfig(2, 2);
+        invalid.crossfadeSeconds = seconds;
+        CHECK_THROWS_AS(Engine(invalid), std::invalid_argument);
+    }
     CHECK_FALSE(engine.prepare(20000.0, 512));
     CHECK_FALSE(engine.prepare(48000.0, 0));
 }

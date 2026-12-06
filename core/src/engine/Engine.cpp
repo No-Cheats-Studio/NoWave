@@ -43,12 +43,15 @@ void validate(const EngineConfig& config)
         throw std::invalid_argument("nowave::Engine: cpuThreads must not be negative");
     if (inputsOf(config.activeInputs, config.numSources) == 0)
         throw std::invalid_argument("nowave::Engine: activeInputs names none of the sources");
+    if (!std::isfinite(config.crossfadeSeconds) || config.crossfadeSeconds <= 0.0
+        || config.crossfadeSeconds > kMaxCrossfadeSeconds)
+        throw std::invalid_argument("nowave::Engine: crossfadeSeconds out of range");
 }
 
 engine::AudioLayout layoutOf(const EngineConfig& config, double sampleRate, int maxBlockSize) noexcept
 {
     return { sampleRate, maxBlockSize, config.numSources, config.numReceivers, config.maxIrSeconds,
-             inputsOf(config.activeInputs, config.numSources) };
+             inputsOf(config.activeInputs, config.numSources), config.crossfadeSeconds };
 }
 } // namespace
 
@@ -197,6 +200,12 @@ std::uint64_t Engine::audibleIrSerial() const noexcept
 void Engine::process(const float* const* in, float* const* out, int numSamples) noexcept
 {
     audio->process(in, out, numSamples);
+}
+
+void Engine::process(const float* const* in, float* const* out, int numSamples,
+                     const ConvolverSwitchOutput& split) noexcept
+{
+    audio->process(in, out, numSamples, split);
 }
 
 void Engine::reset() noexcept

@@ -16,6 +16,8 @@
 
 namespace nowave
 {
+struct ConvolverSwitchOutput; // <nowave/convolution/Convolver.h>
+
 namespace engine
 {
 class AudioPath;
@@ -172,6 +174,14 @@ public:
      * history forgotten as by reset(), so a bad sample does not stick for the length of the IR.
      */
     void process(const float* const* in, float* const* out, int numSamples) noexcept;
+    /**
+     * Real-time: process() without mixing a crossfade (P5-06d): out carries the IR that plays
+     * (the old one during a crossfade), the new IR and the crossfade weight go to `split`, for a
+     * caller whose channel mapping differs between the two (Convolver, ConvolverSwitchOutput). The
+     * guard against non-finite samples covers both and ends the crossfade.
+     */
+    void process(const float* const* in, float* const* out, int numSamples,
+                 const ConvolverSwitchOutput& split) noexcept;
     /** Real-time: forgets the input history; a running crossfade finishes at once. */
     void reset() noexcept;
 

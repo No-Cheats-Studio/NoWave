@@ -1,6 +1,6 @@
 // Zero-latency convolver: FIR head + non-uniform FFT stages, lock-free kernel handover, linear
-// crossfade (phase-1 plan 3.7) with level compensation (P5-06b); sparse kernel sets with a tag per
-// set (phase-3 plan, P3-03).
+// crossfade (phase-1 plan 3.7) with level compensation (P5-06b), configurable length and the two
+// sets readable separately (P5-06d); sparse kernel sets with a tag per set (phase-3 plan, P3-03).
 #include <nowave/convolution/Convolver.h>
 
 #include "convolution/FftStage.h"
@@ -100,35 +100,14 @@ std::uint32_t inputMask(std::uint32_t inputs, int numSources) noexcept
     return inputs & all;
 }
 
-// Gain of the crossfade at the weight w of the new set (P5-06b). The linear mix (1 - w) a + w b of
-// two signals with the powers Pa, Pb and the cross power C has the power
-// (1 - w)^2 Pa + w^2 Pb + 2 w (1 - w) C. That sinks below both levels unless a and b are nearly
-// identical: -3 dB in the middle for uncorrelated signals, about -1 dB for the old and new output of
-// a real room switch (R4a L3). Scaled by sqrt(((1 - w) Pa + w Pb) / that) the power follows the line
-// from the old to the new level instead. Pa, Pb and C are the sums since the crossfade started, so
-// the gain depends neither on the block sizes nor on the sample rate. The line never lies below the
-// mix (the difference is w (1 - w) |a - b|^2), so the gain is at least 1, exactly 1 for identical
-// signals; it is at most kMaxCrossfadeGain: signals in opposite phase cannot be blended without a
-// hole, the bound keeps the gain finite there. Silence, NaN or Inf: gain 1.
-float crossfadeGain(float w, double sumOld, double sumNew, double sumCross) noexcept
-{
-    constexpr double kMaxRatio = Convolver::kMaxCrossfadeGain * Convolver::kMaxCrossfadeGain;
-    const double b = w;
-    const double a = 1.0 - b;
-    const double line = a * sumOld + b * sumNew;
-    const double mixed = a * a * sumOld + b * b * sumNew + 2.0 * a * b * sumCross;
-    if (!(mixed > 0.0) || !(line > mixed))
-        return 1.0f;
-    return static_cast<float>(std::sqrt(std::min(line / mixed, kMaxRatio)));
-}
-
 bool validLimits(const ConvolverLimits& l) noexcept
 {
     return l.sampleRate >= kMinSampleRate && l.sampleRate <= kMaxSampleRate
            && l.numSources >= 1 && l.numSources <= kMaxSources && l.numReceivers >= 1
            && l.numReceivers <= kMaxReceivers && std::isfinite(l.maxIrSeconds)
            && l.maxIrSeconds > 0.0 && l.maxIrSeconds <= kMaxIrSeconds
-           && inputMask(l.activeInputs, l.numSources) != 0;
+           && inputMask(l.activeInputs, l.numSources) != 0 && std::isfinite(l.crossfadeSeconds)
+           && l.crossfadeSeconds > 0.0 && l.crossfadeSeconds <= kMaxCrossfadeSeconds;
 }
 } // namespace
 
@@ -173,10 +152,7 @@ struct Convolver::Impl
     std::int64_t pickupTime = 0;
     std::int64_t fadeStart = -1;
     std::vector<float> mix;         // kSlots x numReceivers x kTick
-    // Per receiver since the crossfade started: sum of old^2, new^2 and old x new (crossfadeGain).
-    double fadeOld[kMaxReceivers] {};
-    double fadeNew[kMaxReceivers] {};
-    double fadeCross[kMaxReceivers] {};
+    CrossfadeLaw fades[kMaxReceivers]; // per receiver, reset when a crossfade starts
 
     int incoming() const noexcept { return 1 - active; }
 
@@ -285,9 +261,8 @@ struct Convolver::Impl
             {
                 phase = ConvolverPhase::Crossfading;
                 fadeStart = time;
-                std::fill(std::begin(fadeOld), std::end(fadeOld), 0.0);
-                std::fill(std::begin(fadeNew), std::end(fadeNew), 0.0);
-                std::fill(std::begin(fadeCross), std::end(fadeCross), 0.0);
+                for (auto& fade : fades)
+                    fade.reset();
                 publishAudible(incoming()); // the tag changes when the crossfade starts
             }
         }
@@ -353,7 +328,20 @@ struct Convolver::Impl
         }
     }
 
-    void renderSegment(float* const* out, int offset, int n) noexcept
+    /** Copies the slot's output of receiver r (silence without the set) to o. */
+    void copySlot(bool haveSet, const float* y, float* o, int n) noexcept
+    {
+        if (haveSet)
+            std::memcpy(o, y, sizeof(float) * static_cast<std::size_t>(n));
+        else
+            std::fill(o, o + n, 0.0f);
+    }
+
+    /**
+     * Output for [time, time + n): the playing set, during a crossfade mixed with the incoming one
+     * (CrossfadeLaw per receiver), or with `split` both sets apart and the weight (P5-06d).
+     */
+    void renderSegment(float* const* out, int offset, int n, const ConvolverSwitchOutput* split) noexcept
     {
         const int a = active;
         const int b = incoming();
@@ -366,6 +354,19 @@ struct Convolver::Impl
             renderSlot(b, n);
 
         const float invFade = 1.0f / static_cast<float>(fadeLength);
+        const auto t0 = static_cast<float>(time - fadeStart);
+        if (split != nullptr)
+        {
+            float* weight = split->weight + offset;
+            for (int i = 0; i < n; ++i) // linear, 0 at fadeStart (as below)
+                weight[i] = fading ? (t0 + static_cast<float>(i)) * invFade : ConvolverSwitchOutput::kNoCrossfade;
+            for (int r = 0; r < limits.numReceivers; ++r)
+            {
+                copySlot(haveOld, mixBuffer(a, r), out[r] + offset, n);
+                copySlot(haveNew, mixBuffer(b, r), split->incoming[r] + offset, n);
+            }
+            return;
+        }
         for (int r = 0; r < limits.numReceivers; ++r)
         {
             float* o = out[r] + offset;
@@ -373,30 +374,49 @@ struct Convolver::Impl
             const float* yb = mixBuffer(b, r);
             if (!fading)
             {
-                if (haveOld)
-                    std::memcpy(o, ya, sizeof(float) * static_cast<std::size_t>(n));
-                else
-                    std::fill(o, o + n, 0.0f);
+                copySlot(haveOld, ya, o, n);
                 continue;
             }
-            const auto t0 = static_cast<float>(time - fadeStart);
-            double sumOld = fadeOld[r];
-            double sumNew = fadeNew[r];
-            double sumCross = fadeCross[r];
+            CrossfadeLaw fade = fades[r];
             for (int i = 0; i < n; ++i)
             {
                 const float w = (t0 + static_cast<float>(i)) * invFade; // linear, 0 at fadeStart
-                const float old = haveOld ? ya[i] : 0.0f;
-                const float neu = haveNew ? yb[i] : 0.0f;
-                sumOld += static_cast<double>(old) * old;
-                sumNew += static_cast<double>(neu) * neu;
-                sumCross += static_cast<double>(old) * neu;
-                o[i] = crossfadeGain(w, sumOld, sumNew, sumCross) * ((1.0f - w) * old + w * neu);
+                o[i] = fade.next(w, haveOld ? ya[i] : 0.0f, haveNew ? yb[i] : 0.0f);
             }
-            fadeOld[r] = sumOld;
-            fadeNew[r] = sumNew;
-            fadeCross[r] = sumCross;
+            fades[r] = fade;
         }
+    }
+
+    void run(const float* const* in, float* const* out, int numSamples, const ConvolverSwitchOutput* split) noexcept
+    {
+        if (!prepared || numSamples <= 0)
+            return;
+        ScopedFlushDenormals flushDenormals;
+
+        retryHeldBack();
+        pickUpPending();
+        for (int pos = 0; pos < numSamples;)
+        {
+            updatePhase();
+            int n = std::min<int>(numSamples - pos, kTick - static_cast<int>(time % kTick));
+            if (phase == ConvolverPhase::Crossfading)
+                n = static_cast<int>(std::min<std::int64_t>(n, fadeStart + fadeLength - time));
+            else if (phase == ConvolverPhase::WarmingUp)
+            {
+                const std::int64_t ready = readyTime();
+                if (ready > time)
+                    n = static_cast<int>(std::min<std::int64_t>(n, ready - time));
+            }
+
+            writeInput(in, pos, n); // before any output: in and out may alias
+            renderSegment(out, pos, n, split);
+            head.advance(n);
+            time += n;
+            if (time % kTick == 0)
+                runTick();
+            pos += n;
+        }
+        updatePhase();
     }
 
     void runTick() noexcept
@@ -427,7 +447,7 @@ bool Convolver::prepare(const ConvolverLimits& limits)
     m.limits.activeInputs = inputMask(limits.activeInputs, limits.numSources);
     m.inputs = InputMap::of(m.limits.activeInputs, limits.numSources);
     m.maxIrLength = static_cast<int>(std::ceil(limits.maxIrSeconds * limits.sampleRate - 1e-6));
-    const long fade = std::lround(kCrossfadeSeconds * limits.sampleRate);
+    const long fade = std::lround(limits.crossfadeSeconds * limits.sampleRate);
     m.fadeLength = std::max(1, static_cast<int>(fade));
     m.maxPlan = PartitionPlan::make(m.maxIrLength);
 
@@ -626,35 +646,13 @@ int Convolver::collectRetired()
 
 void Convolver::process(const float* const* in, float* const* out, int numSamples) noexcept
 {
-    Impl& m = *impl_;
-    if (!m.prepared || numSamples <= 0)
-        return;
-    ScopedFlushDenormals flushDenormals;
+    impl_->run(in, out, numSamples, nullptr);
+}
 
-    m.retryHeldBack();
-    m.pickUpPending();
-    for (int pos = 0; pos < numSamples;)
-    {
-        m.updatePhase();
-        int n = std::min<int>(numSamples - pos, kTick - static_cast<int>(m.time % kTick));
-        if (m.phase == ConvolverPhase::Crossfading)
-            n = static_cast<int>(std::min<std::int64_t>(n, m.fadeStart + m.fadeLength - m.time));
-        else if (m.phase == ConvolverPhase::WarmingUp)
-        {
-            const std::int64_t ready = m.readyTime();
-            if (ready > m.time)
-                n = static_cast<int>(std::min<std::int64_t>(n, ready - m.time));
-        }
-
-        m.writeInput(in, pos, n); // before any output: in and out may alias
-        m.renderSegment(out, pos, n);
-        m.head.advance(n);
-        m.time += n;
-        if (m.time % kTick == 0)
-            m.runTick();
-        pos += n;
-    }
-    m.updatePhase();
+void Convolver::process(const float* const* in, float* const* out, int numSamples,
+                        const ConvolverSwitchOutput& split) noexcept
+{
+    impl_->run(in, out, numSamples, &split);
 }
 
 void Convolver::reset() noexcept

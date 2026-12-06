@@ -39,7 +39,7 @@ bool AudioPath::prepare(const AudioLayout& layout)
     if (layout.maxBlockSize < kMinBlockSize || layout.maxBlockSize > kMaxBlockSize)
         return false;
     if (!convolver.prepare({ layout.sampleRate, layout.numSources, layout.numReceivers,
-                             layout.maxIrSeconds, layout.activeInputs }))
+                             layout.maxIrSeconds, layout.activeInputs, layout.crossfadeSeconds }))
         return false;
     current = layout;
     current.activeInputs = convolver.limits().activeInputs; // without the ignored bits
@@ -148,23 +148,42 @@ int AudioPath::maxIrLength() const
 
 void AudioPath::process(const float* const* in, float* const* out, int numSamples) noexcept
 {
+    processPieces(in, out, numSamples, nullptr);
+}
+
+void AudioPath::process(const float* const* in, float* const* out, int numSamples,
+                        const ConvolverSwitchOutput& split) noexcept
+{
+    processPieces(in, out, numSamples, &split);
+}
+
+void AudioPath::processPieces(const float* const* in, float* const* out, int numSamples,
+                              const ConvolverSwitchOutput* split) noexcept
+{
     if (numSamples <= 0)
         return;
     if (!prepared.load(std::memory_order_acquire))
     {
         for (int r = 0; r < silentOutputs; ++r)
+        {
             std::memset(out[r], 0, sizeof(float) * static_cast<std::size_t>(numSamples));
+            if (split != nullptr)
+                std::memset(split->incoming[r], 0, sizeof(float) * static_cast<std::size_t>(numSamples));
+        }
+        if (split != nullptr)
+            std::fill(split->weight, split->weight + numSamples, ConvolverSwitchOutput::kNoCrossfade);
         return;
     }
     const int block = maxBlock.load(std::memory_order_relaxed);
     if (numSamples <= block)
     {
-        convolve(in, out, numSamples);
+        convolve(in, out, numSamples, split);
         return;
     }
     // Longer host blocks are split into maxBlockSize pieces (phase-1 plan, P09 step 7).
     const float* inPiece[kMaxSources] {};
     float* outPiece[kMaxReceivers] {};
+    float* incomingPiece[kMaxReceivers] {};
     const int sources = current.numSources;
     const int receivers = current.numReceivers;
     for (int pos = 0; pos < numSamples; pos += block)
@@ -174,23 +193,46 @@ void AudioPath::process(const float* const* in, float* const* out, int numSample
             inPiece[s] = in[s] + pos;
         for (int r = 0; r < receivers; ++r)
             outPiece[r] = out[r] + pos;
-        convolve(inPiece, outPiece, n);
+        if (split == nullptr)
+        {
+            convolve(inPiece, outPiece, n, nullptr);
+            continue;
+        }
+        for (int r = 0; r < receivers; ++r)
+            incomingPiece[r] = split->incoming[r] + pos;
+        const ConvolverSwitchOutput piece { incomingPiece, split->weight + pos };
+        convolve(inPiece, outPiece, n, &piece);
     }
 }
 
-// One piece of at most maxBlockSize samples, with the guard against non-finite samples.
-void AudioPath::convolve(const float* const* in, float* const* out, int numSamples) noexcept
+// One piece of at most maxBlockSize samples, with the guard against non-finite samples (also in
+// the incoming set of a crossfade read apart).
+void AudioPath::convolve(const float* const* in, float* const* out, int numSamples,
+                         const ConvolverSwitchOutput* split) noexcept
 {
-    convolver.process(in, out, numSamples);
+    if (split != nullptr)
+        convolver.process(in, out, numSamples, *split);
+    else
+        convolver.process(in, out, numSamples);
     const int receivers = current.numReceivers;
     bool finite = true;
     for (int r = 0; r < receivers; ++r)
+    {
         finite = allFinite(out[r], numSamples) && finite;
+        if (split != nullptr)
+            finite = allFinite(split->incoming[r], numSamples) && finite;
+    }
     if (finite)
         return;
     convolver.reset(); // forgets the poisoned input history; the IR keeps playing
     for (int r = 0; r < receivers; ++r)
+    {
         std::memset(out[r], 0, sizeof(float) * static_cast<std::size_t>(numSamples));
+        if (split != nullptr)
+            std::memset(split->incoming[r], 0, sizeof(float) * static_cast<std::size_t>(numSamples));
+    }
+    if (split != nullptr) // reset() ended the crossfade
+        std::fill(split->weight, split->weight + numSamples, ConvolverSwitchOutput::kNoCrossfade);
 }
 
 void AudioPath::reset() noexcept
