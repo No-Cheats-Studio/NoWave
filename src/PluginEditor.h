@@ -38,7 +38,8 @@
  * Threads: message thread only.
  */
 class NoWaveAudioProcessorEditor final : public juce::AudioProcessorEditor,
-                                         public juce::FileDragAndDropTarget
+                                         public juce::FileDragAndDropTarget,
+                                         private juce::Timer
 {
 public:
     explicit NoWaveAudioProcessorEditor(NoWaveAudioProcessor& processor);
@@ -53,6 +54,11 @@ public:
      * processor (setRoomScene). The error text is short and names no path.
      */
     static juce::Result loadSceneFile(NoWaveAudioProcessor& processor, const juce::File& file);
+    /**
+     * Reads at most kSceneJsonMaxBytes from the stream into `content` (one byte more is read to see
+     * an overrun). False if the stream fails or delivers more than the cap. For loadSceneFile and tests.
+     */
+    static bool readSceneStream(juce::InputStream& stream, std::string& content);
     /** Loads an OBJ/FBX room through the UTF-16 path of the file (umlauts in folder names work). */
     static nowave::SceneLoadResult loadRoomFile(const juce::File& file);
     /** loadSceneFile() plus the editor: shows the room, or the error in the status line. */
@@ -72,6 +78,12 @@ public:
     juce::String getRoomHint() const { return roomHintLabel.getText(); }
     juce::String getRoomHintTooltip() { return roomHintLabel.getTooltip(); }
     bool isRoomHintVisible() const { return roomHintLabel.isVisible(); }
+    /**
+     * Takes the hints of the room again if they differ from the shown ones. A hint can come after
+     * the room itself (R6-M1: the engine finds an open room only when it traces it), and the viewport
+     * reports a room only when its generation changes. A timer (2 Hz) calls it; for tests too.
+     */
+    void refreshRoomHints();
     nowave::SourcesPanel& getSourcesPanel() noexcept { return sourcesPanel; }
     /** The 3D view (camera, capture); for tests and the screenshot harness (phase 4). */
     nowave::Viewport3DComponent& getViewport3D() noexcept { return viewport3D; }
@@ -106,6 +118,8 @@ private:
     /** The viewport took over a room of another generation: hint line, start screen -> 3D view. */
     void roomViewChanged(const nowave::RoomView& view);
     void showRoomHints(const std::vector<juce::String>& hints);
+    void timerCallback() override { refreshRoomHints(); }
+    std::vector<juce::String> shownHints;
     /** Furniture edits of the viewport: the processor applies them; a failure goes to the status line. */
     juce::Result applyRoomEdit(const nowave::RoomEdit& edit);
     void showStartScreen();

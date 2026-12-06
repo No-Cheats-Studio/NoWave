@@ -707,6 +707,13 @@ from Homebrew) it runs on the CPU.
 - **Materials.** There is no delete button and no *open folder* button for your own materials
   yet, and importing a material from a height or normal map (PBR) is available in the library and
   the C API but not in the editor. The scattering of textiles is an estimate.
+- **Open room files have a much shorter reverb.** The late reverb continues only for a closed,
+  consistently wound room surface; a room file with a gap or a flipped wall ends with the traced
+  reflections and sounds clearly shorter. The plugin shows a hint under the toolbar for such a
+  room.
+- **Ear signals are decorrelated per band.** The signals of the receivers of one source (for
+  example the two ears) are made uncorrelated in each band; the coherence of a diffuse field in
+  the low bands is not modelled yet and follows after 1.0.
 - **ASIO** is not supported in the Standalone.
 - **Not implemented:** a limiter on the output, and any promise for the C API before 2.0.
 

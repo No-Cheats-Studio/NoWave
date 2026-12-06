@@ -214,6 +214,15 @@ void SimulationLoop::setScene(std::shared_ptr<const RoomMesh> scene)
         ++inputGeneration;
         testing::noteSimulationInput(); // test hook (P3-17), see run()
     }
+    try
+    {
+        // The statement about the old room no longer holds; the next trace sets it again (R6-M1).
+        const std::lock_guard<std::mutex> lock(resultMutex);
+        engineStatus.roomOpen = false;
+    }
+    catch (...)
+    {
+    }
     wake.notify_all();
 }
 
@@ -746,6 +755,10 @@ SimulationLoop::Outcome SimulationLoop::tracePass(const Snapshot& snapshot, bool
         if (!sceneStatistics.closed)
             log(LogLevel::Info, "NoWave: The room is not a closed, consistently wound surface; its reverberation ends "
                                 "with the traced reflections (no statistical late decay).");
+    }
+    {
+        const std::lock_guard<std::mutex> lock(resultMutex);
+        engineStatus.roomOpen = !sceneStatistics.closed; // R6-M1: the editor tells the user
     }
     continueLateDecay(sceneStatistics, request.speedOfSound, response);
     energy = std::make_shared<const EnergyResponse>(std::move(response));

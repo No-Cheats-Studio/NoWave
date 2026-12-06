@@ -856,6 +856,8 @@ std::shared_ptr<const nowave::RoomMesh> NoWaveAudioProcessor::getRoomMesh() cons
 nowave::RoomView NoWaveAudioProcessor::getRoomView() const
 {
     nowave::RoomView view;
+    // Before the lock: the engine's status takes its own mutex, which never nests with roomMeshMutex.
+    const bool roomOpen = bridge.engine().status().roomOpen;
     const std::lock_guard<std::mutex> lock(roomMeshMutex);
     view.mesh = activeRoomMesh;
     view.furniture = roomFurniture;
@@ -863,6 +865,10 @@ nowave::RoomView NoWaveAudioProcessor::getRoomView() const
     view.furnishingEnabled = roomScene != nullptr && roomScene->furnishing.enabled;
     view.generation = roomGeneration;
     view.hints = roomHints;
+    if (roomOpen && activeRoomMesh != nullptr)
+        view.hints.push_back("The room is not a closed, consistently wound surface, so its reverberation ends "
+                             "with the traced reflections and sounds clearly shorter. Close the gaps and turn "
+                             "flipped faces round in the room file.");
     if (roomProblem.isNotEmpty())
         view.hints.push_back(roomProblem + ".");
     view.scene = roomScene;

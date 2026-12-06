@@ -193,6 +193,35 @@ TEST_CASE("Open Scene loads a scene file as the room and reports errors in the s
     }
 }
 
+// R6-N3: the read is capped at kSceneJsonMaxBytes + 1 whatever getSize() said.
+TEST_CASE("Editor: a scene stream is read with a cap, not by its announced size", "[plugin][editor]")
+{
+    const auto cap = nowave::kSceneJsonMaxBytes;
+    std::string content;
+
+    // The stream is larger than the cap (a growing file, a device that reports size 0).
+    const std::string tooLarge(cap + 1, ' ');
+    juce::MemoryInputStream big(tooLarge.data(), tooLarge.size(), false);
+    CHECK_FALSE(NoWaveAudioProcessorEditor::readSceneStream(big, content));
+    CHECK(content.size() <= cap + 1); // never reads further than one byte past the cap
+
+    const std::string unbounded(cap * 2, ' ');
+    juce::MemoryInputStream endless(unbounded.data(), unbounded.size(), false);
+    CHECK_FALSE(NoWaveAudioProcessorEditor::readSceneStream(endless, content));
+    CHECK(endless.getPosition() == static_cast<juce::int64>(cap + 1));
+
+    // Exactly the cap and a small stream are delivered whole.
+    const std::string exact(cap, 'x');
+    juce::MemoryInputStream atCap(exact.data(), exact.size(), false);
+    REQUIRE(NoWaveAudioProcessorEditor::readSceneStream(atCap, content));
+    CHECK(content == exact);
+
+    const std::string small = R"({ "a": 1 })";
+    juce::MemoryInputStream tiny(small.data(), small.size(), false);
+    REQUIRE(NoWaveAudioProcessorEditor::readSceneStream(tiny, content));
+    CHECK(content == small);
+}
+
 // A 4 x 3 x 5 m box, faces inwards.
 namespace
 {
@@ -783,4 +812,70 @@ TEST_CASE("Editor seam for the standalone: an external panel joins the dock", "[
     CHECK(panelPointer->isVisible());
     CHECK(panelPointer->getWidth() == nowave::layout::kPanelWidth - 1); // the border line
     checkPlaced(editor);
+}
+
+// R6-M1: an open room (a gap, a flipped face) gets no statistical late decay; the user is told in the
+// hint line, once the engine has traced the room.
+TEST_CASE("Editor: a room that is not closed shows a hint about the shorter reverberation", "[plugin][editor]")
+{
+    const auto folder = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("nowave-r6-m1");
+    REQUIRE(folder.createDirectory().wasOk());
+    struct Cleanup { juce::File f; ~Cleanup() { f.deleteRecursively(); } } cleanup { folder };
+
+    const auto load = [&](const juce::String& name, const juce::String& text) {
+        const auto obj = folder.getChildFile(name);
+        REQUIRE(obj.replaceWithText(text));
+        const auto result = NoWaveAudioProcessorEditor::loadRoomFile(obj);
+        REQUIRE(result.success);
+        return result.mesh;
+    };
+    const juce::String box = kBoxObj;
+    // The last face (f 4 5 1) is missing: the ceiling-less corner leaves a hole.
+    const juce::String open = box.replace("f 4 5 1\n", "");
+    REQUIRE(open != box);
+
+    NoWaveAudioProcessor processor;
+    nowave::plugintest::setUpStudio(processor);
+    nowave::plugintest::prepare(processor);
+    NoWaveAudioProcessorEditor editor(processor);
+    REQUIRE(nowave::plugintest::waitForResult(processor) == nowave::SimulationStatus::Ready);
+    editor.refreshRoomHints();
+    CHECK_FALSE(editor.isRoomHintVisible()); // a preset is closed
+
+    const auto settle = [&] {
+        REQUIRE(nowave::plugintest::waitForResult(processor) == nowave::SimulationStatus::Ready);
+        editor.refreshRoomHints();
+    };
+    // Swaps the room and waits until the engine has traced it.
+    const auto swapRoom = [&](const juce::String& name, const juce::String& text) {
+        const auto before = processor.getEngineStatus().traces;
+        processor.setRoomMesh(load(name, text), "file", name);
+        for (int i = 0; i < 12000 && processor.getEngineStatus().traces == before; ++i)
+            juce::Thread::sleep(5);
+        REQUIRE(processor.getEngineStatus().traces > before);
+    };
+
+    swapRoom("closed.obj", box);
+    settle();
+    CHECK_FALSE(processor.getEngineStatus().roomOpen);
+    CHECK_FALSE(editor.isRoomHintVisible());
+
+    processor.setRoomMesh(load("open.obj", open), "file", "open.obj");
+    // A room the engine has not traced yet makes no claim (the status of the old room is reset).
+    CHECK_FALSE(processor.getEngineStatus().roomOpen);
+    for (int i = 0; i < 12000 && !processor.getEngineStatus().roomOpen; ++i)
+        juce::Thread::sleep(5);
+    REQUIRE(processor.getEngineStatus().roomOpen); // set by the trace of the open room
+    settle();
+    CHECK(processor.getEngineStatus().roomOpen);
+    CHECK(editor.isRoomHintVisible());
+    CHECK(editor.getRoomHint().contains("not a closed"));
+    CHECK(editor.getRoomHint().contains("shorter"));
+    CHECK_FALSE(editor.getRoomHintTooltip().containsIgnoreCase(folder.getFullPathName()));
+
+    // Back to a closed room: the hint goes (the open room's statement is reset by the new room).
+    swapRoom("closed2.obj", box);
+    settle();
+    CHECK_FALSE(processor.getEngineStatus().roomOpen);
+    CHECK_FALSE(editor.isRoomHintVisible());
 }

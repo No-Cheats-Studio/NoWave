@@ -72,7 +72,10 @@ struct EngineStatus
                                             // "auto" found, but could not be used ("auto" without
                                             // a hardware GPU is no fallback)
     bool irTruncated = false;               // the current IR was shortened (length cap or budget)
-    std::uint64_t traces = 0;               // completed raytraces since construction
+    bool roomOpen = false;                  // the room of the last trace is not a closed, consistently
+                                            // wound surface: no statistical late decay (R6-M1); false
+                                            // until a trace has run and after setScene()
+    std::uint64_t traces = 0;              // completed raytraces since construction
     std::uint64_t syntheses = 0;            // completed IR syntheses since construction
     int liveKernelSets = 0;                 // kernel sets alive (<= Engine::kMaxLiveKernelSets)
 };

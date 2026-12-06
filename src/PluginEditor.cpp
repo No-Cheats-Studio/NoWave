@@ -154,10 +154,12 @@ NoWaveAudioProcessorEditor::NoWaveAudioProcessorEditor(NoWaveAudioProcessor& pro
     // After the children exist: a child made earlier would keep the value box of its old look.
     setLookAndFeel(&lookAndFeel.get());
     sizeTracking = true;
+    startTimerHz(2);
 }
 
 NoWaveAudioProcessorEditor::~NoWaveAudioProcessorEditor()
 {
+    stopTimer();
     setLookAndFeel(nullptr);
 }
 
@@ -270,14 +272,42 @@ void NoWaveAudioProcessorEditor::toggleSources()
     layoutChanged();
 }
 
+bool NoWaveAudioProcessorEditor::readSceneStream(juce::InputStream& stream, std::string& content)
+{
+    // The stream may deliver more than getSize() said (a file that grows, a device on POSIX): read
+    // one byte past the cap and refuse the file if it is there (R6-N3, as the material import).
+    content.assign(nowave::kSceneJsonMaxBytes + 1, '\0');
+    std::size_t total = 0;
+    while (total < content.size())
+    {
+        const auto want = static_cast<int>(std::min<std::size_t>(content.size() - total, 1u << 20));
+        const int count = stream.read(content.data() + total, want);
+        if (count < 0)
+            return false;
+        if (count == 0)
+            break;
+        total += static_cast<std::size_t>(count);
+    }
+    if (total > nowave::kSceneJsonMaxBytes)
+        return false;
+    content.resize(total);
+    return true;
+}
+
 juce::Result NoWaveAudioProcessorEditor::loadSceneFile(NoWaveAudioProcessor& processor, const juce::File& file)
 {
-    juce::MemoryBlock json;
-    if (!file.existsAsFile() || file.getSize() > static_cast<juce::int64>(nowave::kSceneJsonMaxBytes)
-        || !file.loadFileAsData(json))
-        return juce::Result::fail("The scene file cannot be read (missing or larger than 4 MiB): " + file.getFileName());
+    const auto unreadable = [&] {
+        return juce::Result::fail("The scene file cannot be read (missing or larger than 4 MiB): "
+                                  + file.getFileName());
+    };
+    if (!file.existsAsFile() || file.getSize() > static_cast<juce::int64>(nowave::kSceneJsonMaxBytes))
+        return unreadable();
+    juce::FileInputStream stream(file);
+    std::string json;
+    if (!stream.openedOk() || !readSceneStream(stream, json))
+        return unreadable();
 
-    auto parsed = nowave::parseSceneJson(std::string_view(static_cast<const char*>(json.getData()), json.getSize()));
+    auto parsed = nowave::parseSceneJson(json);
     if (!parsed.ok())
         return juce::Result::fail("Not a valid scene: " + firstSceneError(parsed.diagnostics));
     return processor.setRoomScene(*parsed.value);
@@ -461,8 +491,18 @@ void NoWaveAudioProcessorEditor::roomViewChanged(const nowave::RoomView& view)
     showRoomHints(view.hints);
 }
 
+void NoWaveAudioProcessorEditor::refreshRoomHints()
+{
+    if (!isRoomLoaded)
+        return;
+    const auto hints = audioProcessor.getRoomView().hints;
+    if (hints != shownHints)
+        showRoomHints(hints);
+}
+
 void NoWaveAudioProcessorEditor::showRoomHints(const std::vector<juce::String>& hints)
 {
+    shownHints = hints;
     juce::String text;
     juce::StringArray all;
     for (const auto& hint : hints)
