@@ -134,13 +134,15 @@ std::vector<std::string> cutOffTexts(nowave::BottomControlBar& bar)
             cut.push_back((what + ": needs " + juce::String(needed, 1) + " px, has " + juce::String(available)).toStdString());
     };
 
-    // Captions and titles use at most 12 px bold; that bounds every one of them.
-    const auto labelFont = nowave::typography::text(tk::sizeFootnote, nowave::typography::Weight::bold);
+    // Captions and titles in the font they are painted in, within their padding. Not one bound font
+    // for all: the system font of text() is Segoe UI on Windows, Lucida Grande on macOS and the
+    // fontconfig choice on Linux, and an upper bound that fits one of them does not fit the others.
     std::vector<nowave::TextLine*> lines;
     collect(bar, lines);
     for (auto* line : lines)
         if (line->isVisible() && !line->getBounds().isEmpty() && line->getParentComponent() == &bar)
-            report("caption '" + line->getText() + "'", textWidth(labelFont, line->getText()), line->getWidth());
+            report("caption '" + line->getText() + "'", textWidth(line->getTextFont(), line->getText()),
+                   line->getWidth() - 2 * line->getHorizontalPadding());
 
     std::vector<juce::ComboBox*> combos;
     collect(bar, combos);

@@ -22,12 +22,16 @@ public:
         lineFont = newFont;
         repaint();
     }
+    /** The font the line is painted in. */
+    const juce::Font& getTextFont() const noexcept { return lineFont; }
+
     /** Space left and right of the text, in pixels. */
     void setHorizontalPadding(int pixels)
     {
         padding = pixels;
         repaint();
     }
+    int getHorizontalPadding() const noexcept { return padding; }
 
     void paint(juce::Graphics& g) override
     {
