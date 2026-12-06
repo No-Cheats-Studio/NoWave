@@ -23,7 +23,7 @@ add_library(nowave_test_support STATIC
     support/ProcessMemory.h
 )
 target_include_directories(nowave_test_support PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(nowave_test_support PRIVATE nowave_compile_options)
+target_link_libraries(nowave_test_support PRIVATE nowave_compile_options nowave_warnings)
 target_compile_features(nowave_test_support PUBLIC cxx_std_20)
 
 function(nowave_add_test target)
@@ -44,7 +44,7 @@ function(nowave_add_test target)
     else()
         set(catch_target Catch2::Catch2WithMain)
     endif()
-    target_link_libraries(${target} PRIVATE ${catch_target} nowave_test_support nowave_compile_options ${ARG_LIBS})
+    target_link_libraries(${target} PRIVATE ${catch_target} nowave_test_support nowave_compile_options nowave_warnings ${ARG_LIBS})
 
     string(REGEX REPLACE "^nowave_tests_" "" module "${target}")
     # PRE_TEST: tests are listed when ctest runs, not as a post-build step, so building never

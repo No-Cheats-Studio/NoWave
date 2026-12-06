@@ -20,3 +20,8 @@ FetchContent_MakeAvailable(NoWave)
 # The same program as examples/cpp.
 add_executable(nowave_example_fetchcontent ../cpp/main.cpp)
 target_link_libraries(nowave_example_fetchcontent PRIVATE NoWave::core)
+# Warning level of the example (the SDK's nowave_warnings is not part of the installed package).
+target_compile_options(nowave_example_fetchcontent PRIVATE
+    "$<$<COMPILE_LANG_AND_ID:C,MSVC>:/W4>" "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4>"
+    "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-Wall;-Wextra>"
+    "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wall;-Wextra>")

@@ -14,10 +14,20 @@ message(STATUS "NoWave ${NoWave_VERSION} from ${NoWave_DIR}")
 add_executable(nowave_example_c_static main.c)
 target_link_libraries(nowave_example_c_static PRIVATE NoWave::c)
 target_compile_definitions(nowave_example_c_static PRIVATE NOWAVE_EXAMPLE_VARIANT="C static")
+# Warning level of the example (the SDK's nowave_warnings is not part of the installed package).
+target_compile_options(nowave_example_c_static PRIVATE
+    "$<$<COMPILE_LANG_AND_ID:C,MSVC>:/W4>" "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4>"
+    "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-Wall;-Wextra>"
+    "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wall;-Wextra>")
 
 add_executable(nowave_example_c_shared main.c)
 target_link_libraries(nowave_example_c_shared PRIVATE NoWave::c_shared)
 target_compile_definitions(nowave_example_c_shared PRIVATE NOWAVE_EXAMPLE_VARIANT="C shared")
+# Warning level of the example (the SDK's nowave_warnings is not part of the installed package).
+target_compile_options(nowave_example_c_shared PRIVATE
+    "$<$<COMPILE_LANG_AND_ID:C,MSVC>:/W4>" "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4>"
+    "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-Wall;-Wextra>"
+    "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wall;-Wextra>")
 
 # Windows has no RPATH: copy the DLL next to the program. Elsewhere CMake writes the library
 # directory into the program's RPATH.

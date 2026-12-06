@@ -11,3 +11,8 @@ message(STATUS "NoWave ${NoWave_VERSION} from ${NoWave_DIR}")
 
 add_executable(nowave_example_cpp main.cpp)
 target_link_libraries(nowave_example_cpp PRIVATE NoWave::core)
+# Warning level of the example (the SDK's nowave_warnings is not part of the installed package).
+target_compile_options(nowave_example_cpp PRIVATE
+    "$<$<COMPILE_LANG_AND_ID:C,MSVC>:/W4>" "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/W4>"
+    "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-Wall;-Wextra>"
+    "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wall;-Wextra>")
