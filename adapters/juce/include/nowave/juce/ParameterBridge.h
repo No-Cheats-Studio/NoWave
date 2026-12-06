@@ -67,6 +67,10 @@ public:
 
     /** Wake-ups of the polling thread so far (idle load, tests). Any thread. */
     std::uint64_t wakeups() const noexcept { return wakeupCount.load(std::memory_order_relaxed); }
+    /** The wake-ups after a wait of the short period and after one of the idle period (tests: the
+     *  phases by the period the thread asked for, whatever the timer precision of the OS). */
+    std::uint64_t busyWakeups() const noexcept { return busyWakeupCount.load(std::memory_order_relaxed); }
+    std::uint64_t idleWakeups() const noexcept { return idleWakeupCount.load(std::memory_order_relaxed); }
 
     /** Engine inputs of a setup: 8 slots (makeSlottedEmitterLayout), ray values clamped. */
     static EmitterLayout emittersOf(const Setup& setup);
@@ -96,5 +100,7 @@ private:
     std::thread thread;
     std::atomic<bool> running { false };
     std::atomic<std::uint64_t> wakeupCount { 0 };
+    std::atomic<std::uint64_t> busyWakeupCount { 0 };
+    std::atomic<std::uint64_t> idleWakeupCount { 0 };
 };
 } // namespace nowave::juce_adapter

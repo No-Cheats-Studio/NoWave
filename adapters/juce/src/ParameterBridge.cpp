@@ -151,9 +151,11 @@ void ParameterBridge::run()
     for (;;)
     {
         const bool idle = now() - lastChange.load(std::memory_order_relaxed) >= idleAfter;
-        if (wake.wait_for(lock, idle ? idlePeriod : period, [this] { return stopping; }))
+        const std::chrono::milliseconds wait = idle ? idlePeriod : period;
+        if (wake.wait_for(lock, wait, [this] { return stopping; }))
             break;
         wakeupCount.fetch_add(1, std::memory_order_relaxed);
+        (wait == period ? busyWakeupCount : idleWakeupCount).fetch_add(1, std::memory_order_relaxed);
         lock.unlock();
         try
         {

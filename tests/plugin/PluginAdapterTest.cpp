@@ -823,18 +823,25 @@ TEST_CASE("ParameterBridge: no thread before start(), none after stop(), idle po
     params.start();
     params.start(); // idempotent: one thread
     CHECK(params.isRunning());
-    // The first second polls every 20 ms (the push on construction counts as a change) ...
-    std::this_thread::sleep_for(ParameterBridge::kIdleAfter + 200ms);
-    const std::uint64_t busy = params.wakeups();
-    CHECK(busy >= 20);
-    // ... then every 100 ms: at most 25 wake-ups in 2 s of idle (instead of 100).
+    // The first second after a change (the push on construction counts as one) the thread waits the
+    // short period (20 ms), then the idle period (100 ms). The phases are told apart by the period
+    // the thread waited, not by wake-ups per second: how late a timed wait ends is up to the OS (on
+    // the macOS runner each one ended about 80 ms late, 12 instead of about 50 in the first 1.2 s).
+    std::this_thread::sleep_for(400ms);
+    CHECK(params.idleWakeups() == 0); // still inside the first second: short waits only
+    std::this_thread::sleep_for(ParameterBridge::kIdleAfter - 200ms);
+    const std::uint64_t busy = params.busyWakeups();
+    CHECK(busy >= 1);
+    // ... then idle waits only: at most 25 wake-ups in 2 s (instead of 100), none of the short period.
     const std::uint64_t before = params.wakeups();
+    const std::uint64_t idleBefore = params.idleWakeups();
     std::this_thread::sleep_for(2s);
     const std::uint64_t idle = params.wakeups() - before;
-    std::printf("ParameterBridge: %llu wake-ups in the first 1.2 s, %llu in 2 s idle\n",
+    std::printf("ParameterBridge: %llu short waits in the first 1.2 s, %llu wake-ups in 2 s idle\n",
                 static_cast<unsigned long long>(busy), static_cast<unsigned long long>(idle));
+    CHECK(params.busyWakeups() == busy);
+    CHECK(params.idleWakeups() - idleBefore >= 1);
     CHECK(idle <= 25);
-    CHECK(idle >= 10);
 
     params.stop();
     params.stop(); // idempotent
@@ -845,8 +852,10 @@ TEST_CASE("ParameterBridge: no thread before start(), none after stop(), idle po
     CHECK(params.wakeups() == stopped); // no thread polls any more
     CHECK(provided.load() == providedStopped);
 
-    params.start(); // again after stop()
-    std::this_thread::sleep_for(200ms);
+    params.start(); // again after stop(): it wakes up again (an idle wait of 100 ms plus what the OS adds)
+    const auto restartDeadline = std::chrono::steady_clock::now() + 2s;
+    while (params.wakeups() == stopped && std::chrono::steady_clock::now() < restartDeadline)
+        std::this_thread::sleep_for(10ms);
     CHECK(params.wakeups() > stopped);
     params.stop();
     CHECK_FALSE(params.isRunning());
