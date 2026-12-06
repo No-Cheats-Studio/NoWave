@@ -576,6 +576,107 @@ TEST_CASE("Sources panel: the sliders stay attached to the sc{n}_* parameters", 
     }
 }
 
+juce::TextEditor* findEditor(juce::Component& root, const juce::String& title)
+{
+    std::vector<juce::TextEditor*> editors;
+    collect(root, editors);
+    for (auto* editor : editors)
+        if (editor->getTitle() == title)
+            return editor;
+    return nullptr;
+}
+
+TEST_CASE("Bottom bar: Dry/Wet has the same edged entry field as Input and Output dB (P5-14b)", "[plugin][controls]")
+{
+    BarFixture fixture;
+    fixture.sizeTo(880);
+    auto& processor = fixture.processor;
+    auto* dryWet = findEditor(*fixture.bar, "Dry/wet (percent)");
+    auto* input = findEditor(*fixture.bar, "Input gain (dB)");
+    REQUIRE(dryWet != nullptr);
+    REQUIRE(input != nullptr);
+
+    SECTION("same look and size as the gain fields, in the cell of the Dry/Wet dial")
+    {
+        CHECK(dryWet->isVisible());
+        CHECK(dryWet->getHeight() == input->getHeight());
+        CHECK(dryWet->getBottom() == input->getBottom());
+        CHECK(dryWet->getWidth() > 0);
+        for (const int id : { juce::TextEditor::backgroundColourId, juce::TextEditor::outlineColourId,
+                              juce::TextEditor::focusedOutlineColourId, juce::TextEditor::textColourId })
+            CHECK(dryWet->findColour(id) == input->findColour(id));
+        CHECK(dryWet->findColour(juce::TextEditor::outlineColourId) == juce::Colour(tk::fieldBorder));
+        CHECK(dryWet->getFont().getHeight() == input->getFont().getHeight());
+        // The dial no longer carries a value box of its own: the field shows the value.
+        std::vector<juce::Slider*> sliders;
+        collect(*fixture.bar, sliders);
+        for (auto* slider : sliders)
+            if (slider->getTitle() == "Dry/wet (percent)")
+                CHECK(slider->getTextBoxPosition() == juce::Slider::NoTextBox);
+        // The field is drawn with its edge: a pixel of the border colour on the left edge, mid height.
+        const auto image = fixture.bar->createComponentSnapshot(dryWet->getBounds(), true, 1.0f);
+        CHECK(image.getPixelAt(0, dryWet->getHeight() / 2) == juce::Colour(tk::fieldBorder));
+    }
+    SECTION("shows the parameter, follows it, and Enter sets it (percent, clamped, junk refused)")
+    {
+        setParameter(processor, nowave::ParamIDs::dryWet, 30.0f);
+        CHECK(dryWet->getText() == "30.0");
+        const auto dryWetValue = [&processor] { return processor.getAPVTS().getRawParameterValue(nowave::ParamIDs::dryWet)->load(); };
+
+        dryWet->setText("72.5 %", juce::dontSendNotification);
+        dryWet->onReturnKey();
+        CHECK(dryWetValue() == Catch::Approx(72.5f).margin(0.06));
+        CHECK(dryWet->getText() == "72.5");
+
+        dryWet->setText("250", juce::dontSendNotification);
+        dryWet->onReturnKey();
+        CHECK(dryWetValue() == Catch::Approx(100.0f));
+        dryWet->setText("-5", juce::dontSendNotification);
+        dryWet->onFocusLost();
+        CHECK(dryWetValue() == Catch::Approx(0.0f));
+
+        setParameter(processor, nowave::ParamIDs::dryWet, 40.0f);
+        dryWet->setText("abc", juce::dontSendNotification);
+        dryWet->onReturnKey();
+        CHECK(dryWetValue() == Catch::Approx(40.0f).margin(0.06)); // unchanged
+        CHECK(dryWet->getText() == "40.0");
+    }
+}
+
+TEST_CASE("Level legend: stays short at the right edge and clear of the viewport's controls (P5-14b)",
+          "[plugin][controls]")
+{
+    struct Size
+    {
+        int width, height;
+    };
+    for (const Size size : { Size { 880, 560 }, Size { 1280, 800 }, Size { 1920, 1200 } })
+    {
+        INFO(size.width << " x " << size.height);
+        NoWaveAudioProcessor processor;
+        processor.setDevice(nowave::DeviceId::cpu());
+        REQUIRE(processor.loadRoomPreset(nowave::RoomPresetId::Studio).wasOk());
+        NoWaveAudioProcessorEditor editor(processor);
+        editor.setSize(size.width, size.height);
+        auto& viewport = editor.getViewport3D();
+
+        std::vector<nowave::LevelLegendComponent*> found;
+        collect(viewport, found);
+        REQUIRE(found.size() == 1u);
+        const auto legend = found[0]->getBounds();
+        CHECK(legend.getHeight() <= 150); // before P5-14b: 220 px of the room
+        CHECK(legend.getHeight() >= 100);
+        CHECK(viewport.getLocalBounds().contains(legend));
+        CHECK(viewport.getWidth() - legend.getRight() <= 12 + 1); // keeps to the right edge
+        for (auto* child : viewport.getChildren())
+            if (child != found[0] && child->isVisible() && !child->getBounds().isEmpty())
+            {
+                INFO(child->getTitle() << " " << child->getComponentID());
+                CHECK_FALSE(child->getBounds().intersects(legend));
+            }
+    }
+}
+
 TEST_CASE("Level legend: draws in the token style and only while the cloud is shown", "[plugin][controls]")
 {
     std::atomic<float> mode { 1.0f }; // SoundViewMode::Cloud

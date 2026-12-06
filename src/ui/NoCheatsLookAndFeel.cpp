@@ -457,6 +457,29 @@ juce::Font NoCheatsLookAndFeel::getAlertWindowFont()
 
 // --- Buttons ------------------------------------------------------------------------------------------
 
+void NoCheatsLookAndFeel::setInvalid(juce::Component& component, bool invalid)
+{
+    if (isInvalid(component) == invalid)
+        return;
+    if (invalid)
+        component.getProperties().set("nowaveInvalid", true);
+    else
+        component.getProperties().remove("nowaveInvalid");
+    component.repaint();
+}
+
+bool NoCheatsLookAndFeel::isInvalid(const juce::Component& component)
+{
+    return static_cast<bool>(component.getProperties().getWithDefault("nowaveInvalid", false));
+}
+
+void NoCheatsLookAndFeel::paintInvalidEdge(juce::Graphics& g, Rectangle<float> bounds, float cornerRadius)
+{
+    g.setColour(col(tk::danger));
+    g.drawRoundedRectangle(bounds.reduced(tk::focusRingWidth * 0.5f), cornerRadius - tk::focusRingWidth * 0.5f,
+                           tk::focusRingWidth);
+}
+
 void NoCheatsLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& button, const Colour& backgroundColour,
                                                bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown)
 {
@@ -466,6 +489,8 @@ void NoCheatsLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& 
     fillButton(g, bounds, fill, state);
     if (state.focus && state.enabled)
         paintFocusRing(g, bounds, std::min(tk::radiusS, bounds.getHeight() * 0.5f));
+    if (isInvalid(button))
+        paintInvalidEdge(g, bounds, std::min(tk::radiusS, bounds.getHeight() * 0.5f));
 }
 
 void NoCheatsLookAndFeel::drawButtonText(juce::Graphics& g, juce::TextButton& button, bool, bool)
@@ -528,6 +553,10 @@ void NoCheatsLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int 
                       style == juce::Slider::LinearVertical, proportion,
                       stateOf(slider, slider.isMouseOverOrDragging(true), slider.isMouseButtonDown(true),
                               slider.hasKeyboardFocus(false)));
+    if (isInvalid(slider))
+        paintInvalidEdge(g, Rectangle<float>(static_cast<float>(x), static_cast<float>(y), static_cast<float>(width),
+                                             static_cast<float>(height)),
+                         tk::radiusS);
 }
 
 void NoCheatsLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
@@ -577,6 +606,11 @@ void NoCheatsLookAndFeel::fillTextEditorBackground(juce::Graphics& g, int width,
 void NoCheatsLookAndFeel::drawTextEditorOutline(juce::Graphics& g, int width, int height, juce::TextEditor& editor)
 {
     const Rectangle<float> bounds(static_cast<float>(width), static_cast<float>(height));
+    if (isInvalid(editor))
+    {
+        paintInvalidEdge(g, bounds, tk::radiusS);
+        return;
+    }
     if (editor.hasKeyboardFocus(true) && !editor.isReadOnly() && editor.isEnabled())
     {
         g.setColour(editor.findColour(juce::TextEditor::focusedOutlineColourId));

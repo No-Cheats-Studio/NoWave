@@ -159,6 +159,7 @@ private:
     TextLine inputGainLabel;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> inputGainAtt;
 
+    juce::TextEditor dryWetEditor;
     ValueSlider dryWetSlider;
     TextLine dryWetLabel;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> dryWetAtt;
@@ -169,6 +170,7 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> gainAtt;
 
     void commitGainEntry(juce::TextEditor& editor, juce::Slider& slider);
+    void commitDryWetEntry();
 
     TextLine outputTypeLabel, inputTypeLabel;
     TextLine microphonePatternLabel, leftPatternLabel, rightPatternLabel;

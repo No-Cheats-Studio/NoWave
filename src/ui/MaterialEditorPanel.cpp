@@ -4,6 +4,7 @@
 
 #include "PluginProcessor.h"
 #include "ui/MaterialCatalog.h"
+#include "ui/NoCheatsLookAndFeel.h"
 #include "ui/Palette.h"
 #include "ui/TextLine.h"
 #include "ui/TextureLibrary.h"
@@ -206,6 +207,7 @@ struct MaterialEditorPanel::Ui final : juce::ListBoxModel, juce::FocusChangeList
     bool statusIsProblem = false;   // the status line shows the problem of the material
     juce::String problem;           // first problem of the material, empty if none
     juce::Component* problemField = nullptr; // the control that holds the problem (nullptr: none or several)
+    juce::Component::SafePointer<juce::Component> markedField; // the control with the --danger edge now
     juce::String statusText;
     StatusKind statusKind = StatusKind::info;
     juce::String folderWarning;     // files of the user folder that were skipped, shown after a reload
@@ -678,6 +680,17 @@ struct MaterialEditorPanel::Ui final : juce::ListBoxModel, juce::FocusChangeList
         return {};
     }
 
+    /** Gives the --danger edge to the control of the current problem and takes it from the last one. */
+    void markProblemField()
+    {
+        juce::Component* now = problem.isNotEmpty() ? problemField : nullptr;
+        if (markedField != nullptr && markedField != now)
+            NoCheatsLookAndFeel::setInvalid(*markedField, false);
+        markedField = now;
+        if (now != nullptr)
+            NoCheatsLookAndFeel::setInvalid(*now, true);
+    }
+
     void setStatus(const juce::String& message, StatusKind kind, bool announce = false)
     {
         statusText = message;
@@ -702,6 +715,7 @@ struct MaterialEditorPanel::Ui final : juce::ListBoxModel, juce::FocusChangeList
     {
         // The problem of the material stays the status until it is solved (revalidate() clears it).
         statusIsProblem = problem.isNotEmpty() && message == problem;
+        markProblemField();
         setStatus(message, StatusKind::error, true);
         if (statusIsProblem && problemField != nullptr)
             ensureVisible(*problemField);
@@ -729,6 +743,7 @@ struct MaterialEditorPanel::Ui final : juce::ListBoxModel, juce::FocusChangeList
     {
         const auto before = problem;
         problem = findProblem(&problemField);
+        markProblemField();
         if (problem.isNotEmpty())
         {
             statusIsProblem = true;

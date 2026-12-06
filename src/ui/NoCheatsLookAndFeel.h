@@ -49,6 +49,16 @@ public:
         bool enabled = true;
     };
 
+    /**
+     * Marks a control whose value is invalid: it gets a 2 px --danger edge (text editors, buttons and
+     * linear sliders; the edge replaces the focus edge of a text editor). The mark is a property of the
+     * component, so callers need no colour; it repaints the component.
+     */
+    static void setInvalid(juce::Component& component, bool invalid);
+    static bool isInvalid(const juce::Component& component);
+    /** The --danger edge of an invalid control, inside `bounds`. */
+    static void paintInvalidEdge(juce::Graphics& g, juce::Rectangle<float> bounds, float cornerRadius);
+
     /** Focus ring, 2 px --accent, inside `bounds`. */
     static void paintFocusRing(juce::Graphics& g, juce::Rectangle<float> bounds, float cornerRadius);
     /** Button: fill (see the class comment), optional centred label, focus ring. */

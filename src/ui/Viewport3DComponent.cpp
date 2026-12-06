@@ -808,8 +808,11 @@ void Viewport3DComponent::resized()
         belowTopBar += kRowGap + kRowHeight;
     }
     cameraHintLabel.setBounds(inner.withTrimmedTop(inner.getHeight() - 24).removeFromLeft(520));
+    // The legend covers part of the room, so it keeps to the right edge and is as short as the scale
+    // reads (P5-14b: 150 px instead of 220, no layout change).
+    constexpr int kLegendHeight = 150;
     levelLegend.setBounds(inner.withTrimmedLeft(juce::jmax(0, inner.getWidth() - 92)).withTrimmedTop(belowTopBar + 12)
-                              .withHeight(juce::jmin(220, getHeight() - 100 - (belowTopBar - kRowHeight))));
+                              .withHeight(juce::jmin(kLegendHeight, getHeight() - 100 - (belowTopBar - kRowHeight))));
 }
 
 void Viewport3DComponent::mouseDown(const juce::MouseEvent& event)

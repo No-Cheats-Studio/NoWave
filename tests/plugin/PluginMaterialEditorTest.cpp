@@ -10,6 +10,7 @@
 #include "ui/MaterialCatalog.h"
 #include "ui/MaterialEditorPanel.h"
 #include "ui/NoCheatsLookAndFeel.h"
+#include "ui/Palette.h"
 #include "ui/SidePanelHost.h"
 
 #include <nowave/generator/RoomPresets.h>
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <map>
 #include <string>
@@ -1251,6 +1253,101 @@ TEST_CASE("Material editor panel: a new problem scrolls its control into view in
         scrollToEnd();
         setSlider(panel, "absorption-0", 0.5); // another edit; the problem is the same
         CHECK_FALSE(visible(idField));
+    }
+}
+
+TEST_CASE("Material editor panel: the faulty field gets the danger edge, no other does (P5-14b)", "[plugin][materialeditor]")
+{
+    namespace tk = nowave::token;
+    PanelRig rig("dangeredge");
+    auto& panel = rig.panel;
+    REQUIRE(panel.duplicateMaterial().wasOk());
+    auto& idField = control<juce::TextEditor>(panel, "id");
+    auto& nameField = control<juce::TextEditor>(panel, "name");
+
+    const auto invalidCount = [&panel]
+    {
+        int count = 0;
+        const std::function<void(juce::Component&)> walk = [&](juce::Component& root)
+        {
+            for (auto* child : root.getChildren())
+            {
+                count += nowave::NoCheatsLookAndFeel::isInvalid(*child) ? 1 : 0;
+                walk(*child);
+            }
+        };
+        walk(panel);
+        return count;
+    };
+    // The edge as drawn: the pixel under the left border of the field, mid height.
+    const auto edgePixel = [](juce::TextEditor& field)
+    {
+        const auto image = field.createComponentSnapshot(field.getLocalBounds(), true, 1.0f);
+        return image.getPixelAt(0, field.getHeight() / 2);
+    };
+
+    REQUIRE_FALSE(panel.isStatusError());
+    CHECK(invalidCount() == 0);
+    CHECK(edgePixel(idField) == juce::Colour(tk::fieldBorder));
+
+    SECTION("a bad ID marks the ID field, fixing it takes the mark away")
+    {
+        setText(idField, "Bad Id");
+        REQUIRE(panel.isStatusError());
+        CHECK(nowave::NoCheatsLookAndFeel::isInvalid(idField));
+        CHECK_FALSE(nowave::NoCheatsLookAndFeel::isInvalid(nameField));
+        CHECK(invalidCount() == 1);
+        CHECK(edgePixel(idField) == juce::Colour(tk::danger)); // a token, not a literal
+        setText(idField, "good_id");
+        CHECK(invalidCount() == 0);
+        CHECK(edgePixel(idField) == juce::Colour(tk::fieldBorder));
+    }
+    SECTION("the mark moves with the problem")
+    {
+        setText(idField, "Bad Id");
+        setText(nameField, "   "); // the ID is still wrong: the first problem stays with the ID
+        CHECK(nowave::NoCheatsLookAndFeel::isInvalid(idField));
+        setText(idField, "good_id");
+        CHECK(nowave::NoCheatsLookAndFeel::isInvalid(nameField));
+        CHECK_FALSE(nowave::NoCheatsLookAndFeel::isInvalid(idField));
+        CHECK(invalidCount() == 1);
+        setText(nameField, "Fine");
+        CHECK(invalidCount() == 0);
+    }
+    SECTION("a button (no surface) and a slider (band) are marked too")
+    {
+        for (const char* id : { "surface-wall", "surface-floor", "surface-ceiling", "surface-furniture" })
+        {
+            auto& chip = control<juce::TextButton>(panel, id);
+            if (chip.getToggleState())
+            {
+                chip.setToggleState(false, juce::dontSendNotification);
+                chip.onClick();
+            }
+        }
+        REQUIRE(panel.isStatusError());
+        CHECK(invalidCount() == 1);
+        CHECK(nowave::NoCheatsLookAndFeel::isInvalid(control<juce::TextButton>(panel, "surface-wall")));
+        control<juce::TextButton>(panel, "surface-wall").setToggleState(true, juce::dontSendNotification);
+        control<juce::TextButton>(panel, "surface-wall").onClick();
+        REQUIRE_FALSE(panel.isStatusError());
+        CHECK(invalidCount() == 0);
+
+        setCombo(panel, "rule", static_cast<int>(nowave::PlacementRule::Band) + 1);
+        auto& to = control<juce::Slider>(panel, "placement-heightTo");
+        to.setValue(to.getMinimum(), juce::sendNotificationSync);
+        control<juce::Slider>(panel, "placement-heightFrom").setValue(control<juce::Slider>(panel, "placement-heightFrom").getMaximum(),
+                                                                       juce::sendNotificationSync);
+        REQUIRE(panel.isStatusError());
+        CHECK(nowave::NoCheatsLookAndFeel::isInvalid(to));
+        CHECK(invalidCount() == 1);
+    }
+    SECTION("a built-in material and a new material have no mark")
+    {
+        setText(idField, "Bad Id");
+        REQUIRE(invalidCount() == 1);
+        REQUIRE(panel.selectMaterial(juce::String(someBuiltIn().id)));
+        CHECK(invalidCount() == 0);
     }
 }
 

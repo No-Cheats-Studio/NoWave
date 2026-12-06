@@ -358,10 +358,29 @@ BottomControlBar::BottomControlBar(juce::AudioProcessorValueTreeState& apvts,
                     "Balance between the original (dry) and reverberant (wet) signal. "
                     "0 % is fully dry, 100 % is fully wet.",
                     "Dry/wet (percent)", *this);
+    dryWetSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     dryWetSlider.setExplicitFocusOrder(32);
     dryWetAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         apvts, ParamIDs::dryWet, dryWetSlider);
     setValueText(dryWetSlider, 1);
+    configureGainEditor(dryWetEditor, "Dry/wet (percent)",
+                        "Type an exact dry/wet balance in percent and press Enter. "
+                        "0 % is fully dry, 100 % is fully wet.",
+                        35, *this);
+    dryWetEditor.setText(gainText(dryWetSlider.getValue()), juce::dontSendNotification);
+    dryWetEditor.onReturnKey = [this]
+    {
+        commitDryWetEntry();
+    };
+    dryWetEditor.onFocusLost = [this]
+    {
+        commitDryWetEntry();
+    };
+    dryWetSlider.onValueChange = [this]
+    {
+        if (!dryWetEditor.hasKeyboardFocus(true))
+            dryWetEditor.setText(gainText(dryWetSlider.getValue()), juce::dontSendNotification);
+    };
 
     configureRotary(gainSlider, gainLabel, "Output dB",
                     "Output gain in dB, applied after dry/wet mixing. Range -120 to +120 dB.",
@@ -863,7 +882,7 @@ void BottomControlBar::resized()
 
     auto dryWetCell = masterArea.removeFromLeft(masterCellWidth).reduced(1, 0);
     dryWetLabel.setBounds(dryWetCell.removeFromTop(kCaptionHeight));
-    dryWetSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, dryWetCell.getWidth(), kControlHeight);
+    dryWetEditor.setBounds(dryWetCell.removeFromBottom(kControlHeight));
     dryWetSlider.setBounds(dryWetCell);
 
     auto outputCell = masterArea.reduced(1, 0);
@@ -962,6 +981,29 @@ void BottomControlBar::commitGainEntry(juce::TextEditor& editor, juce::Slider& s
     editor.setText(gainText(boundedDb), juce::dontSendNotification);
     editor.setTooltip(
         "Gain is internally limited to +/-120 dB; no limiter is applied.");
+}
+
+void BottomControlBar::commitDryWetEntry()
+{
+    auto input = dryWetEditor.getText().trim();
+    if (input.endsWithChar('%'))
+        input = input.dropLastCharacters(1).trim();
+
+    const auto text = input.toStdString();
+    char* end = nullptr;
+    const double requested = std::strtod(text.c_str(), &end);
+    if (end == text.c_str() || end == nullptr || *end != '\0' || std::isnan(requested))
+    {
+        dryWetEditor.setText(gainText(dryWetSlider.getValue()), juce::dontSendNotification);
+        dryWetEditor.setTooltip("Invalid balance. Enter a number from 0 to 100 (percent).");
+        return;
+    }
+
+    const double bounded = std::clamp(requested, dryWetSlider.getMinimum(), dryWetSlider.getMaximum());
+    dryWetSlider.setValue(bounded, juce::sendNotificationSync);
+    dryWetEditor.setText(gainText(dryWetSlider.getValue()), juce::dontSendNotification);
+    dryWetEditor.setTooltip("Type an exact dry/wet balance in percent and press Enter. "
+                            "0 % is fully dry, 100 % is fully wet.");
 }
 
 void BottomControlBar::layoutObjectPanel(ObjectPanel& panel, juce::Rectangle<int> bounds)
