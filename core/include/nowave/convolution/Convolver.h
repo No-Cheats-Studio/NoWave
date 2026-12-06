@@ -1,5 +1,5 @@
 // Zero-latency, allocation-free and lock-free multichannel convolution (non-uniformly partitioned,
-// PFFFT) with a linear crossfade when the impulse responses change.
+// PFFFT) with a level-compensated crossfade when the impulse responses change.
 #pragma once
 
 #include <nowave/ImpulseResponseSet.h>
@@ -36,7 +36,7 @@ enum class ConvolverPhase
 {
     Idle,       // one set (or none: silence) is playing
     WarmingUp,  // a new set is computing its first FFT blocks; the old set still plays alone
-    Crossfading // linear crossfade from the old to the new set
+    Crossfading // level-compensated crossfade from the old to the new set
 };
 
 /**
@@ -63,8 +63,17 @@ enum class ConvolverPhase
  * e.g. the simulation thread) -> the audio thread takes the newest submitted set at the start of
  * process() when no crossfade is running. A set submitted while another is still waiting
  * replaces it; the replaced set is freed by submit(). The new set first computes its own FFT
- * blocks (warm-up, at most 2 x 16384 samples), then the output crossfades linearly over
- * kCrossfadeSeconds. Old sets go to a retire queue and are freed by collectRetired(), which must
+ * blocks (warm-up, at most 2 x 16384 samples), then the output crossfades over kCrossfadeSeconds.
+ *
+ * Crossfade (P5-06b): per receiver out = g (1 - w) old + g w new, w rising linearly from 0 to 1.
+ * The gain g makes the power follow the line (1 - w) P_old + w P_new from the old to the new level,
+ * with the powers and the cross power of the old and new output summed since the crossfade
+ * started: a purely linear crossfade would sink by up to 3 dB in the middle, as far as the two
+ * outputs are uncorrelated. g is 1 for identical outputs and at most kMaxCrossfadeGain (outputs in
+ * opposite phase still cancel in the middle); it depends neither on the block sizes nor on the
+ * sample rate.
+ *
+ * Old sets go to a retire queue and are freed by collectRetired(), which must
  * be called from the submitting thread. The audio thread never allocates, frees, locks or waits.
  *
  * Tags: submit() takes a caller tag per set (e.g. the serial of the published impulse responses).
@@ -80,6 +89,8 @@ class Convolver
 {
 public:
     static constexpr double kCrossfadeSeconds = 0.025;
+    /** Upper bound of the crossfade's level compensation (+6 dB, P5-06b). */
+    static constexpr double kMaxCrossfadeGain = 2.0;
     /** Taps of the direct FIR head (L0 = 2 x the smallest FFT block). */
     static constexpr int kHeadLength = 128;
     /** Longest warm-up of a new kernel set in samples (2 x the largest FFT block). */

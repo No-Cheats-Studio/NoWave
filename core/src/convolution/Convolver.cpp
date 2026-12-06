@@ -1,5 +1,6 @@
 // Zero-latency convolver: FIR head + non-uniform FFT stages, lock-free kernel handover, linear
-// crossfade (phase-1 plan 3.7); sparse kernel sets with a tag per set (phase-3 plan, P3-03).
+// crossfade (phase-1 plan 3.7) with level compensation (P5-06b); sparse kernel sets with a tag per
+// set (phase-3 plan, P3-03).
 #include <nowave/convolution/Convolver.h>
 
 #include "convolution/FftStage.h"
@@ -99,6 +100,28 @@ std::uint32_t inputMask(std::uint32_t inputs, int numSources) noexcept
     return inputs & all;
 }
 
+// Gain of the crossfade at the weight w of the new set (P5-06b). The linear mix (1 - w) a + w b of
+// two signals with the powers Pa, Pb and the cross power C has the power
+// (1 - w)^2 Pa + w^2 Pb + 2 w (1 - w) C. That sinks below both levels unless a and b are nearly
+// identical: -3 dB in the middle for uncorrelated signals, about -1 dB for the old and new output of
+// a real room switch (R4a L3). Scaled by sqrt(((1 - w) Pa + w Pb) / that) the power follows the line
+// from the old to the new level instead. Pa, Pb and C are the sums since the crossfade started, so
+// the gain depends neither on the block sizes nor on the sample rate. The line never lies below the
+// mix (the difference is w (1 - w) |a - b|^2), so the gain is at least 1, exactly 1 for identical
+// signals; it is at most kMaxCrossfadeGain: signals in opposite phase cannot be blended without a
+// hole, the bound keeps the gain finite there. Silence, NaN or Inf: gain 1.
+float crossfadeGain(float w, double sumOld, double sumNew, double sumCross) noexcept
+{
+    constexpr double kMaxRatio = Convolver::kMaxCrossfadeGain * Convolver::kMaxCrossfadeGain;
+    const double b = w;
+    const double a = 1.0 - b;
+    const double line = a * sumOld + b * sumNew;
+    const double mixed = a * a * sumOld + b * b * sumNew + 2.0 * a * b * sumCross;
+    if (!(mixed > 0.0) || !(line > mixed))
+        return 1.0f;
+    return static_cast<float>(std::sqrt(std::min(line / mixed, kMaxRatio)));
+}
+
 bool validLimits(const ConvolverLimits& l) noexcept
 {
     return l.sampleRate >= kMinSampleRate && l.sampleRate <= kMaxSampleRate
@@ -150,6 +173,10 @@ struct Convolver::Impl
     std::int64_t pickupTime = 0;
     std::int64_t fadeStart = -1;
     std::vector<float> mix;         // kSlots x numReceivers x kTick
+    // Per receiver since the crossfade started: sum of old^2, new^2 and old x new (crossfadeGain).
+    double fadeOld[kMaxReceivers] {};
+    double fadeNew[kMaxReceivers] {};
+    double fadeCross[kMaxReceivers] {};
 
     int incoming() const noexcept { return 1 - active; }
 
@@ -258,6 +285,9 @@ struct Convolver::Impl
             {
                 phase = ConvolverPhase::Crossfading;
                 fadeStart = time;
+                std::fill(std::begin(fadeOld), std::end(fadeOld), 0.0);
+                std::fill(std::begin(fadeNew), std::end(fadeNew), 0.0);
+                std::fill(std::begin(fadeCross), std::end(fadeCross), 0.0);
                 publishAudible(incoming()); // the tag changes when the crossfade starts
             }
         }
@@ -350,13 +380,22 @@ struct Convolver::Impl
                 continue;
             }
             const auto t0 = static_cast<float>(time - fadeStart);
+            double sumOld = fadeOld[r];
+            double sumNew = fadeNew[r];
+            double sumCross = fadeCross[r];
             for (int i = 0; i < n; ++i)
             {
                 const float w = (t0 + static_cast<float>(i)) * invFade; // linear, 0 at fadeStart
                 const float old = haveOld ? ya[i] : 0.0f;
                 const float neu = haveNew ? yb[i] : 0.0f;
-                o[i] = (1.0f - w) * old + w * neu;
+                sumOld += static_cast<double>(old) * old;
+                sumNew += static_cast<double>(neu) * neu;
+                sumCross += static_cast<double>(old) * neu;
+                o[i] = crossfadeGain(w, sumOld, sumNew, sumCross) * ((1.0f - w) * old + w * neu);
             }
+            fadeOld[r] = sumOld;
+            fadeNew[r] = sumNew;
+            fadeCross[r] = sumCross;
         }
     }
 

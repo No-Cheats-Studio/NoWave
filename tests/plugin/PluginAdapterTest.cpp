@@ -564,11 +564,12 @@ TEST_CASE("Switching Vocal <-> SpeakerBox and Microphone <-> Ears: no 5-ms windo
     runSwitchCases(kJumpRate, "R2-5a");
 }
 
-// P5-06 (R4a L3): the same transitions at 44.1 and 96 kHz (window = round(0.005 x rate) samples), plus 48 kHz
-// as the control. Hidden: `nowave_tests_plugin "[.l3]"`. A rate below -1 dB is a product finding.
-TEST_CASE("Switch jump at other sample rates (R4a L3)", "[.l3][plugin][serial]")
+// P5-06 (R4a L3): the same transitions at 44.1 and 96 kHz (window = round(0.005 x rate) samples; 48 kHz is the
+// R2-5a case above). Red at 44.1 kHz before P5-06b (-1.08 dB: the linear kernel crossfade of weakly correlated
+// old and new outputs); since the level-compensated crossfade part of the normal suite.
+TEST_CASE("Switch jump at other sample rates (R4a L3)", "[l3][plugin][serial]")
 {
-    for (const double rate : { 44100.0, 48000.0, 96000.0 })
+    for (const double rate : { 44100.0, 96000.0 })
         runSwitchCases(rate, "L3");
 }
 // --- end of the R2-5a test ---------------------------------------------------------------------

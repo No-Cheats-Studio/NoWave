@@ -1,6 +1,7 @@
 // Zero-latency convolution (phase-1 plan, P03): equality with a double-precision direct
-// convolution for all IR lengths, block sizes and sample rates, zero latency, the linear 25 ms
-// crossfade, allocation freedom of the audio thread and the lock-free kernel handover under
+// convolution for all IR lengths, block sizes and sample rates, zero latency, the 25 ms crossfade
+// (linear weights, level-compensated since P5-06b), allocation freedom of the audio thread and the
+// lock-free kernel handover under
 // stress. Phase-3 plan, P3-03: sparse kernel sets ([sparse]: only non-zero paths are stored) and
 // the tag per set ([serial]: audibleTag()). P3-08b: sources with an input ([inputs]: delay lines
 // only for them, the measured memory, setActiveInputs()). All tests use only the public interface
@@ -257,8 +258,44 @@ bool fadeFinished(const Convolver& conv)
     return conv.crossfadeStart() >= 0 && conv.phase() == ConvolverPhase::Idle;
 }
 
+using Signal = std::function<double(std::int64_t)>;
+
+// Expected output of a crossfade from y1 to y2 over [start, start + fade) (P5-06b), computed
+// independently in double: the linear mix (1 - w) y1 + w y2, scaled by
+// sqrt(((1 - w) P1 + w P2) / power of the linear mix) with P1, P2 and the cross power summed
+// since the start, the gain within [1, Convolver::kMaxCrossfadeGain] (1 for silence).
+// Index n - start.
+std::vector<double> crossfadeReference(const Signal& y1, const Signal& y2, std::int64_t start, int fade)
+{
+    std::vector<double> out(static_cast<std::size_t>(fade));
+    double p1 = 0.0, p2 = 0.0, cross = 0.0;
+    for (int i = 0; i < fade; ++i)
+    {
+        const double a = y1(start + i);
+        const double b = y2(start + i);
+        p1 += a * a;
+        p2 += b * b;
+        cross += a * b;
+        const double w = static_cast<double>(i) / fade;
+        const double line = (1.0 - w) * p1 + w * p2;
+        const double mixed = (1.0 - w) * (1.0 - w) * p1 + w * w * p2 + 2.0 * w * (1.0 - w) * cross;
+        const double gain = mixed > 0.0 && line > mixed
+                                ? std::min(std::sqrt(line / mixed), Convolver::kMaxCrossfadeGain)
+                                : 1.0;
+        out[static_cast<std::size_t>(i)] = gain * ((1.0 - w) * a + w * b);
+    }
+    return out;
+}
+
+// The crossfadeReference() as a signal over [start, start + fade).
+Signal crossfadeSignal(const Signal& y1, const Signal& y2, std::int64_t start, int fade)
+{
+    auto values = std::make_shared<std::vector<double>>(crossfadeReference(y1, y2, start, fade));
+    return [values, start](std::int64_t n) { return (*values)[static_cast<std::size_t>(n - start)]; };
+}
+
 // Old IR h1 plays, h2 is submitted at the current position; checks the warm-up bound, h1 before
-// the crossfade, the linear mix (1 - w) y1 + w y2 during it and h2 after it.
+// the crossfade, the compensated mix of y1 and y2 during it (crossfadeReference()) and h2 after it.
 void checkCrossfade(double rate, int irLength, double maxIrSeconds, int block)
 {
     const auto h1 = makeImpulseResponse(irLength, 11);
@@ -287,13 +324,8 @@ void checkCrossfade(double rate, int irLength, double maxIrSeconds, int block)
 
     const auto y1 = [&](std::int64_t n) { return stream.reference(h1, n); };
     const auto y2 = [&](std::int64_t n) { return stream.reference(h2, n); };
-    const auto mix = [&](std::int64_t n)
-    {
-        const double w = static_cast<double>(n - start) / fade;
-        return (1.0 - w) * y1(n) + w * y2(n);
-    };
     CHECK(stream.errorDb(std::max<std::int64_t>(0, start - 2000), start, y1) <= -80.0);
-    CHECK(stream.errorDb(start, start + fade, mix) <= -80.0);
+    CHECK(stream.errorDb(start, start + fade, crossfadeSignal(y1, y2, start, fade)) <= -80.0);
     CHECK(stream.errorDb(start + fade, start + fade + 3000, y2) <= -80.0);
 }
 
@@ -539,7 +571,8 @@ TEST_CASE("Zero latency: an impulse returns the impulse response from its first 
     }
 }
 
-TEST_CASE("Crossfade switches linearly to new impulse responses within 25 ms", "[convolution]")
+TEST_CASE("Crossfade switches to new impulse responses within 25 ms (linear weights, level-compensated)",
+          "[convolution]")
 {
     checkCrossfade(48000.0, 5000, 0.25, 333);
 }
@@ -583,6 +616,85 @@ TEST_CASE("Crossfade between identical impulse responses keeps the level", "[con
           <= -80.0);
 }
 
+// P5-06b (R4a L3): the linear mix of two uncorrelated outputs sinks by 3 dB in the middle of the
+// crossfade. With the level compensation no 5-ms window falls more than 1 dB below the lower or
+// rises more than 1 dB above the higher of the two levels in that window (the R2-5a criterion).
+TEST_CASE("Crossfade between uncorrelated impulse responses keeps the level (P5-06b)", "[convolution]")
+{
+    for (const double rate : { 44100.0, 48000.0, 96000.0 })
+    {
+        const int length = static_cast<int>(rate / 10.0);
+        const auto h1 = makeImpulseResponse(length, 71); // independent tails: correlation ~ 0.004
+        const auto h2 = makeImpulseResponse(length, 72);
+        Convolver conv;
+        REQUIRE(conv.prepare({ rate, 1, 1, 0.25 }));
+        REQUIRE(conv.submit(conv.makeKernels(makeSet(rate, h1))));
+        NoiseStream stream(conv, 9);
+        stream.run(length + 5000, 256);
+        REQUIRE(conv.submit(conv.makeKernels(makeSet(rate, h2))));
+        REQUIRE(stream.runUntil([&] { return fadeFinished(conv); }, 256, Convolver::kMaxWarmUpSamples + 4096));
+        stream.run(1000, 256);
+
+        const std::int64_t start = conv.crossfadeStart();
+        const int fade = conv.crossfadeLength();
+        const int window = static_cast<int>(std::lround(0.005 * rate));
+        double lowest = 0.0, highest = -100.0;
+        for (std::int64_t from = start; from + window <= start + fade; from += window)
+        {
+            double out = 0.0, p1 = 0.0, p2 = 0.0;
+            for (std::int64_t n = from; n < from + window; ++n)
+            {
+                const double a = stream.reference(h1, n);
+                const double b = stream.reference(h2, n);
+                out += static_cast<double>(stream.output[n]) * stream.output[n];
+                p1 += a * a;
+                p2 += b * b;
+            }
+            lowest = std::min(lowest, 10.0 * std::log10(out / std::min(p1, p2)));
+            highest = std::max(highest, 10.0 * std::log10(out / std::max(p1, p2)));
+        }
+        INFO(rate << " Hz: lowest window " << lowest << " dB below min, highest " << highest << " dB above max");
+        CHECK(lowest >= -1.0);
+        CHECK(highest <= 1.0);
+        CHECK(stream.errorDb(start + fade, stream.position(), [&](std::int64_t n) { return stream.reference(h2, n); })
+              <= -80.0);
+    }
+}
+
+// P5-06b: outputs in opposite phase cancel in the middle of any crossfade; the compensation stays
+// within its bound (gain 2) there instead of growing without limit (the reference has the bound;
+// without it the output would keep the full old level through the middle), and never exceeds the
+// old level.
+TEST_CASE("Crossfade to the inverted impulse response keeps the gain bounded (P5-06b)", "[convolution]")
+{
+    const double rate = 48000.0;
+    const auto h1 = makeImpulseResponse(3000, 81);
+    auto h2 = h1;
+    for (float& tap : h2)
+        tap = -tap;
+    Convolver conv;
+    REQUIRE(conv.prepare({ rate, 1, 1, 0.25 }));
+    REQUIRE(conv.submit(conv.makeKernels(makeSet(rate, h1))));
+    NoiseStream stream(conv, 10);
+    stream.run(8000, 128);
+    REQUIRE(conv.submit(conv.makeKernels(makeSet(rate, h2))));
+    REQUIRE(stream.runUntil([&] { return fadeFinished(conv); }, 128, Convolver::kMaxWarmUpSamples + 4096));
+    stream.run(1000, 128);
+
+    const std::int64_t start = conv.crossfadeStart();
+    const int fade = conv.crossfadeLength();
+    const auto y1 = [&](std::int64_t n) { return stream.reference(h1, n); };
+    const auto y2 = [&](std::int64_t n) { return stream.reference(h2, n); };
+    CHECK(stream.errorDb(start, start + fade, crossfadeSignal(y1, y2, start, fade)) <= -80.0);
+    double peakRatio = 0.0; // |out| / |y1| = gain x |1 - 2w| = min(1, 2 |1 - 2w|)
+    for (std::int64_t n = start; n < start + fade; ++n)
+        if (std::abs(y1(n)) > 1e-3)
+            peakRatio = std::max(peakRatio, std::abs(static_cast<double>(stream.output[n])) / std::abs(y1(n)));
+    INFO("largest |out| / |old| during the crossfade: " << peakRatio);
+    CHECK(peakRatio <= 1.0 + 1e-3);
+    CHECK(stream.errorDb(start + fade, stream.position(), y2) <= -80.0);
+}
+
 TEST_CASE("A set submitted during a crossfade waits until the crossfade has ended", "[convolution]")
 {
     const double rate = 48000.0;
@@ -610,14 +722,7 @@ TEST_CASE("A set submitted during a crossfade waits until the crossfade has ende
     const auto y = [&](const std::vector<float>& h)
     { return [&stream, &h](std::int64_t n) { return stream.reference(h, n); }; };
     const auto mix = [&](const std::vector<float>& a, const std::vector<float>& b,
-                         std::int64_t start)
-    {
-        return [&stream, &a, &b, start, fade](std::int64_t n)
-        {
-            const double w = static_cast<double>(n - start) / fade;
-            return (1.0 - w) * stream.reference(a, n) + w * stream.reference(b, n);
-        };
-    };
+                         std::int64_t start) { return crossfadeSignal(y(a), y(b), start, fade); };
     CHECK(start3 >= start2 + fade);
     CHECK(stream.errorDb(start2, start2 + fade, mix(h1, h2, start2)) <= -80.0);
     CHECK(stream.errorDb(start2 + fade, start3, y(h2)) <= -80.0);
@@ -642,9 +747,10 @@ TEST_CASE("The first set fades in when input is already running", "[convolution]
     const int fade = conv.crossfadeLength();
     CHECK(start >= pickup);
     CHECK(stream.errorDb(0, start, [](std::int64_t) { return 0.0; }) == -300.0); // silence
+    // Fade-in from silence: gain min(1 / sqrt(w), 2), the power rises along the line w x P.
     CHECK(stream.errorDb(start, start + fade,
-                         [&](std::int64_t n)
-                         { return static_cast<double>(n - start) / fade * stream.reference(h, n); })
+                         crossfadeSignal([](std::int64_t) { return 0.0; },
+                                         [&](std::int64_t n) { return stream.reference(h, n); }, start, fade))
           <= -80.0);
     CHECK(stream.errorDb(start + fade, stream.position(),
                          [&](std::int64_t n) { return stream.reference(h, n); })
@@ -1213,15 +1319,8 @@ TEST_CASE("Switching from 2 to 16 paths and back crossfades without a jump",
     {
         const auto y = [&stream, r](const ImpulseResponseSet& irs)
         { return [&stream, &irs, r](std::int64_t n) { return stream.reference(irs, r, n); }; };
-        const auto mix = [&stream, r, fade](const ImpulseResponseSet& a,
-                                            const ImpulseResponseSet& b, std::int64_t start)
-        {
-            return [&stream, &a, &b, r, start, fade](std::int64_t n)
-            {
-                const double w = static_cast<double>(n - start) / fade;
-                return (1.0 - w) * stream.reference(a, r, n) + w * stream.reference(b, r, n);
-            };
-        };
+        const auto mix = [&y, fade](const ImpulseResponseSet& a, const ImpulseResponseSet& b,
+                                    std::int64_t start) { return crossfadeSignal(y(a), y(b), start, fade); };
         INFO("receiver " << r << ", crossfades at " << toDense << " and " << toSparse);
         CHECK(stream.errorDb(r, toDense - 1000, toDense, y(sparse)) <= -80.0);
         CHECK(stream.errorDb(r, toDense, toDense + fade, mix(sparse, dense, toDense)) <= -80.0);
