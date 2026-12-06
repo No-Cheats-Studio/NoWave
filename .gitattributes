@@ -10,3 +10,8 @@ tests/cli/golden/golden.json text eol=lf
 # Embedded CC0 colour maps (P4-03a): binary; the manifest stays LF
 resources/textures/*.jpg binary
 resources/textures/manifest.json text eol=lf
+# Embedded OFL fonts (P5-03): binary; the manifest stays LF
+resources/fonts/*.ttf binary
+resources/fonts/manifest.json text eol=lf
+# OFL texts are the upstream bytes (Space Grotesk ships CRLF): no end-of-line conversion
+packaging/licenses/*-OFL.txt -text

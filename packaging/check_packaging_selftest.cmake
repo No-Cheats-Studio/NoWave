@@ -48,6 +48,14 @@ function(make_copy case out)
         get_filename_component(texture_name "${texture}" NAME)
         file(CREATE_LINK "${texture}" "${copy}/resources/textures/${texture_name}" COPY_ON_ERROR)
     endforeach()
+    # P5-03: check_packaging also runs check_fonts on the copy: the manifest is copied, the 0.8 MB of
+    # TTF are hard links (a copy where links are not possible).
+    file(COPY "${source_dir}/resources/fonts/manifest.json" DESTINATION "${copy}/resources/fonts")
+    file(GLOB font_files "${source_dir}/resources/fonts/*.ttf")
+    foreach(font IN LISTS font_files)
+        get_filename_component(font_name "${font}" NAME)
+        file(CREATE_LINK "${font}" "${copy}/resources/fonts/${font_name}" COPY_ON_ERROR)
+    endforeach()
     set(${out} "${copy}" PARENT_SCOPE)
 endfunction()
 
@@ -303,6 +311,47 @@ make_copy(readme-c copy)
 change_file("${copy}" README.md "```c
 " "nw_engine_create(&config, &engine)" "nw_engine_create(&engine, &config)")
 expect_rejected(readme-c "${copy}" "README.md" "examples/c/main.c")
+
+# 31. An OFL text is missing from the licence folder (P5-03): named, and named as missing.
+make_copy(ofl-missing copy)
+file(REMOVE "${copy}/packaging/licenses/SpaceGrotesk-OFL.txt")
+expect_rejected(ofl-missing "${copy}" "SpaceGrotesk-OFL.txt is missing" "SpaceGrotesk-OFL.txt")
+
+# 32. An OFL text is a stub, not the licence.
+make_copy(ofl-stub copy)
+file(WRITE "${copy}/packaging/licenses/JetBrainsMono-OFL.txt" "OFL
+")
+expect_rejected(ofl-stub "${copy}" "JetBrainsMono-OFL.txt" "not the SIL Open Font License")
+
+# 33. An OFL text is missing from the Windows zip (the font licence must be in every package).
+make_copy(ofl-windows-zip copy)
+change_file("${copy}" .github/workflows/release.yml "- name: Package Windows artifacts"
+    "            'SpaceGrotesk-OFL.txt'
+" "")
+expect_rejected(ofl-windows-zip "${copy}" "Package Windows artifacts" "SpaceGrotesk-OFL.txt")
+
+# 34. An OFL text is missing from the installer script.
+make_copy(ofl-iss copy)
+change_file("${copy}" packaging/windows/NoWave.iss "[Files]" "JetBrainsMono-OFL.txt" "JetBrainsMono-OFL.bak")
+expect_rejected(ofl-iss "${copy}" "NoWave.iss" "JetBrainsMono-OFL.txt")
+
+# 35. A hash of the font manifest is wrong (the font file does not match its manifest entry).
+make_copy(font-manifest-hash copy)
+file(READ "${copy}/resources/fonts/manifest.json" manifest)
+string(REPLACE "\"sha256\": \"" "\"sha256\": \"0" manifest "${manifest}")
+file(WRITE "${copy}/resources/fonts/manifest.json" "${manifest}")
+expect_rejected(font-manifest-hash "${copy}" "check_fonts.cmake failed" "differs from the manifest")
+
+# 36. A font file outside the manifest (and over the 1 MiB budget together with the others).
+make_copy(font-unlisted copy)
+file(WRITE "${copy}/resources/fonts/Extra.ttf" "x")
+expect_rejected(font-unlisted "${copy}" "check_fonts.cmake failed" "Extra.ttf is not covered by the manifest")
+
+# 37. THIRD_PARTY.txt no longer names the standalone for a font.
+make_copy(third-party-fonts copy)
+change_file("${copy}" packaging/THIRD_PARTY.txt "Component: Space Grotesk"
+    "Used in:   VST3 plugin, Audio Unit plugin, standalone application" "Used in:   VST3 plugin, Audio Unit plugin")
+expect_rejected(third-party-fonts "${copy}" "THIRD_PARTY.txt" "SpaceGrotesk-OFL.txt")
 
 list(LENGTH failures failure_count)
 if(failure_count GREATER 0)

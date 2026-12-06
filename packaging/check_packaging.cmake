@@ -25,6 +25,9 @@
 #      (File: CC0-1.0.txt, used in the standalone), and check_textures.cmake passes on the tree.
 #   9. README (P4-10): the C++ and C code blocks of 'Use the library' equal examples/cpp/main.cpp and
 #      examples/c/main.c word for word.
+#  10. Fonts (P5-03): the OFL texts of Space Grotesk and JetBrains Mono are the real licence (version 1.1),
+#      THIRD_PARTY.txt has an entry for each (File: <name>-OFL.txt, used in the standalone), and
+#      check_fonts.cmake passes on the tree.
 # -DNOWAVE_SOURCE_DIR=<dir> checks another tree (default: the tree of this script); the self-test
 # packaging/check_packaging_selftest.cmake runs it on broken copies.
 # Exit 0 = consistent; otherwise message(FATAL_ERROR) lists every finding with its file (exit 1).
@@ -361,6 +364,47 @@ if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/check_textures.cmake")
     endif()
 else()
     finding("packaging/check_textures.cmake: file not found")
+endif()
+
+# -------------------------------------------------------------------- fonts: OFL (phase-5 plan P5-03)
+# Space Grotesk (Medium, Bold) and JetBrains Mono (Regular, Medium) in resources/fonts are embedded in
+# the plugin formats and the standalone application (SIL OFL 1.1, bundled unmodified). Every package
+# carries both texts through the list check above (they are files of packaging/licenses); here: they
+# are the real licence, THIRD_PARTY.txt names them for the standalone, and check_fonts.cmake
+# (manifest, hashes, licence field, sizes, binary attribute) is green.
+foreach(ofl_name SpaceGrotesk-OFL.txt JetBrainsMono-OFL.txt)
+    set(ofl_path "${root}/packaging/licenses/${ofl_name}")
+    if(NOT EXISTS "${ofl_path}")
+        finding("packaging/licenses: ${ofl_name} is missing, the fonts in resources/fonts are OFL 1.1 (P5-03)")
+    else()
+        read_text("${ofl_path}" ofl_text)
+        string(LENGTH "${ofl_text}" ofl_length)
+        if(ofl_length LESS 3000 OR NOT ofl_text MATCHES "SIL OPEN FONT LICENSE Version 1\.1" OR NOT ofl_text MATCHES "PERMISSION & CONDITIONS")
+            finding("packaging/licenses/${ofl_name}: not the SIL Open Font License 1.1 (stub or wrong text)")
+        endif()
+    endif()
+    if(NOT third_party_MISSING)
+        string(REPLACE "." "\." ofl_regex "${ofl_name}")
+        if(NOT "
+${third_party}" MATCHES "
+File: *${ofl_regex}
+Used in:[^
+]*standalone")
+            finding("packaging/THIRD_PARTY.txt: the font licence ${ofl_name} has no entry with 'Used in' naming the standalone application (P5-03)")
+        endif()
+    endif()
+endforeach()
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/check_fonts.cmake")
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" "-DNOWAVE_SOURCE_DIR=${root}" -P "${CMAKE_CURRENT_LIST_DIR}/check_fonts.cmake"
+        RESULT_VARIABLE fonts_rc
+        OUTPUT_VARIABLE fonts_out
+        ERROR_VARIABLE fonts_err)
+    if(NOT fonts_rc EQUAL 0)
+        finding("resources/fonts: check_fonts.cmake failed (manifest, licence, hashes or sizes): ${fonts_out}${fonts_err}")
+    endif()
+else()
+    finding("packaging/check_fonts.cmake: file not found")
 endif()
 
 # ------------------------------------------------------------------- README code = examples/

@@ -49,6 +49,7 @@ Source: "{#BundledLicenseDir}\CC0-1.0.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES
 Source: "{#BundledLicenseDir}\GLEW-Mesa-Khronos-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\HarfBuzz-COPYING.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\JUCE-LICENSE.md"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
+Source: "{#BundledLicenseDir}\JetBrainsMono-OFL.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\MoltenVK-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\MoltenVK-SPIRV-Cross-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\MoltenVK-SPIRV-Headers-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
@@ -56,6 +57,7 @@ Source: "{#BundledLicenseDir}\MoltenVK-SPIRV-Tools-LICENSE.txt"; DestDir: "{app}
 Source: "{#BundledLicenseDir}\MoltenVK-cereal-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\PFFFT-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\SheenBidi-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
+Source: "{#BundledLicenseDir}\SpaceGrotesk-OFL.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\VST3_SDK-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\Vulkan-Headers-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion
 Source: "{#BundledLicenseDir}\glm-LICENSE.txt"; DestDir: "{app}\THIRD_PARTY_LICENSES"; Flags: ignoreversion

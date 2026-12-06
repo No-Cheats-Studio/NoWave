@@ -129,6 +129,7 @@ jobs:
             'GLEW-Mesa-Khronos-LICENSE.txt'
             'HarfBuzz-COPYING.txt'
             'JUCE-LICENSE.md'
+            'JetBrainsMono-OFL.txt'
             'MoltenVK-LICENSE.txt'
             'MoltenVK-SPIRV-Cross-LICENSE.txt'
             'MoltenVK-SPIRV-Headers-LICENSE.txt'
@@ -136,6 +137,7 @@ jobs:
             'MoltenVK-cereal-LICENSE.txt'
             'PFFFT-LICENSE.txt'
             'SheenBidi-LICENSE.txt'
+            'SpaceGrotesk-OFL.txt'
             'VST3_SDK-LICENSE.txt'
             'Vulkan-Headers-LICENSE.txt'
             'glm-LICENSE.txt'
@@ -196,6 +198,7 @@ jobs:
             'GLEW-Mesa-Khronos-LICENSE.txt'
             'HarfBuzz-COPYING.txt'
             'JUCE-LICENSE.md'
+            'JetBrainsMono-OFL.txt'
             'MoltenVK-LICENSE.txt'
             'MoltenVK-SPIRV-Cross-LICENSE.txt'
             'MoltenVK-SPIRV-Headers-LICENSE.txt'
@@ -203,6 +206,7 @@ jobs:
             'MoltenVK-cereal-LICENSE.txt'
             'PFFFT-LICENSE.txt'
             'SheenBidi-LICENSE.txt'
+            'SpaceGrotesk-OFL.txt'
             'VST3_SDK-LICENSE.txt'
             'Vulkan-Headers-LICENSE.txt'
             'glm-LICENSE.txt'
@@ -344,6 +348,7 @@ jobs:
             GLEW-Mesa-Khronos-LICENSE.txt
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
+            JetBrainsMono-OFL.txt
             MoltenVK-LICENSE.txt
             MoltenVK-SPIRV-Cross-LICENSE.txt
             MoltenVK-SPIRV-Headers-LICENSE.txt
@@ -351,6 +356,7 @@ jobs:
             MoltenVK-cereal-LICENSE.txt
             PFFFT-LICENSE.txt
             SheenBidi-LICENSE.txt
+            SpaceGrotesk-OFL.txt
             VST3_SDK-LICENSE.txt
             Vulkan-Headers-LICENSE.txt
             glm-LICENSE.txt
@@ -409,6 +415,7 @@ jobs:
             GLEW-Mesa-Khronos-LICENSE.txt
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
+            JetBrainsMono-OFL.txt
             MoltenVK-LICENSE.txt
             MoltenVK-SPIRV-Cross-LICENSE.txt
             MoltenVK-SPIRV-Headers-LICENSE.txt
@@ -416,6 +423,7 @@ jobs:
             MoltenVK-cereal-LICENSE.txt
             PFFFT-LICENSE.txt
             SheenBidi-LICENSE.txt
+            SpaceGrotesk-OFL.txt
             VST3_SDK-LICENSE.txt
             Vulkan-Headers-LICENSE.txt
             glm-LICENSE.txt
@@ -475,6 +483,7 @@ jobs:
             GLEW-Mesa-Khronos-LICENSE.txt
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
+            JetBrainsMono-OFL.txt
             MoltenVK-LICENSE.txt
             MoltenVK-SPIRV-Cross-LICENSE.txt
             MoltenVK-SPIRV-Headers-LICENSE.txt
@@ -482,6 +491,7 @@ jobs:
             MoltenVK-cereal-LICENSE.txt
             PFFFT-LICENSE.txt
             SheenBidi-LICENSE.txt
+            SpaceGrotesk-OFL.txt
             VST3_SDK-LICENSE.txt
             Vulkan-Headers-LICENSE.txt
             glm-LICENSE.txt
@@ -619,6 +629,7 @@ jobs:
             GLEW-Mesa-Khronos-LICENSE.txt
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
+            JetBrainsMono-OFL.txt
             MoltenVK-LICENSE.txt
             MoltenVK-SPIRV-Cross-LICENSE.txt
             MoltenVK-SPIRV-Headers-LICENSE.txt
@@ -626,6 +637,7 @@ jobs:
             MoltenVK-cereal-LICENSE.txt
             PFFFT-LICENSE.txt
             SheenBidi-LICENSE.txt
+            SpaceGrotesk-OFL.txt
             VST3_SDK-LICENSE.txt
             Vulkan-Headers-LICENSE.txt
             glm-LICENSE.txt
@@ -689,6 +701,7 @@ jobs:
             GLEW-Mesa-Khronos-LICENSE.txt
             HarfBuzz-COPYING.txt
             JUCE-LICENSE.md
+            JetBrainsMono-OFL.txt
             MoltenVK-LICENSE.txt
             MoltenVK-SPIRV-Cross-LICENSE.txt
             MoltenVK-SPIRV-Headers-LICENSE.txt
@@ -696,6 +709,7 @@ jobs:
             MoltenVK-cereal-LICENSE.txt
             PFFFT-LICENSE.txt
             SheenBidi-LICENSE.txt
+            SpaceGrotesk-OFL.txt
             VST3_SDK-LICENSE.txt
             Vulkan-Headers-LICENSE.txt
             glm-LICENSE.txt

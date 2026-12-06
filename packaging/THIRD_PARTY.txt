@@ -157,6 +157,20 @@ File:      CC0-1.0.txt
 Used in:   VST3 plugin, Audio Unit plugin, standalone application (embedded in the program); not in nowave-cli and not in the SDK
 Notice:    Textures from ambientCG (https://ambientcg.com): Bricks059, Bricks060, Carpet012, Carpet016, Concrete019, Concrete034, Fabric030, Fabric031, Fabric032, Fabric034, Marble006, Metal032, OfficeCeiling001, PaintedPlaster017, Plaster003, Tiles036, Tiles143, Wood049, Wood066, WoodFloor043.
 
+Component: Space Grotesk (fonts Medium and Bold, embedded in the binaries)
+Version:   2.0.0, static TTF files unchanged, download pinned by SHA-256 in resources/fonts/manifest.json (source repository)
+License:   OFL-1.1 (SIL Open Font License 1.1, no Reserved Font Name)
+File:      SpaceGrotesk-OFL.txt
+Used in:   VST3 plugin, Audio Unit plugin, standalone application (embedded in the program); not in nowave-cli and not in the SDK
+Notice:    Copyright 2020 The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk). The font files are bundled unmodified.
+
+Component: JetBrains Mono (fonts Regular and Medium, embedded in the binaries)
+Version:   v2.304, static TTF files unchanged, download pinned by SHA-256 in resources/fonts/manifest.json (source repository)
+License:   OFL-1.1 (SIL Open Font License 1.1, no Reserved Font Name)
+File:      JetBrainsMono-OFL.txt
+Used in:   VST3 plugin, Audio Unit plugin, standalone application (embedded in the program); not in nowave-cli and not in the SDK
+Notice:    Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono). The font files are bundled unmodified.
+
 Notes
 -----
 - VST is a registered trademark of Steinberg Media Technologies GmbH.
