@@ -249,7 +249,9 @@ TEST_CASE("Routing layout of an IR set: slots and receivers with a non-zero samp
 namespace
 {
 constexpr int kJumpBlock = 512;
-constexpr int kWindow = 240;      // 5 ms at 48 kHz = one period of the test signal
+constexpr double kJumpRate = 48000.0; // the registered R2-5a case; window = 240 samples = 5 ms
+
+int windowOf(double rate) { return static_cast<int>(std::lround(0.005 * rate)); } // 5 ms, P5-06
 constexpr int kTones = 100;       // 200 Hz ... 20 kHz
 constexpr int kLevelWindows = 20; // 100 ms for the steady old and new levels
 constexpr double kMaxDipDb = 1.0;
@@ -258,7 +260,7 @@ constexpr double kMaxDipDb = 1.0;
 // window holds whole periods of every tone, so a steady output has the same RMS in each window;
 // the 100 tones average the room's frequency response (a single sine would measure one random
 // peak or notch of it).
-std::vector<float> multiTone(std::uint32_t seed)
+std::vector<float> multiTone(std::uint32_t seed, int kWindow)
 {
     std::mt19937 random(seed);
     std::uniform_real_distribution<double> phase(0.0, 2.0 * 3.14159265358979323846);
@@ -308,9 +310,9 @@ struct TransitionResult
 class SwitchRig
 {
 public:
-    SwitchRig(Feed feed, int outputs, const SimulationSetup& start)
-        : feed(feed), outputs(outputs), current(start), left(multiTone(11u)),
-          right(feed == Feed::StereoDifferent ? multiTone(29u) : left)
+    SwitchRig(Feed feed, int outputs, const SimulationSetup& start, double rate = kJumpRate)
+        : feed(feed), outputs(outputs), rate(rate), kWindow(windowOf(rate)), current(start), left(multiTone(11u, windowOf(rate))),
+          right(feed == Feed::StereoDifferent ? multiTone(29u, windowOf(rate)) : left)
     {
         bridge.engine().setDevice(DeviceId::cpu());
         params = std::make_unique<ParameterBridge>(bridge.engine(), [this]
@@ -319,7 +321,7 @@ public:
                                                        return current;
                                                    });
         bridge.engine().setScene(RoomPresets::createMesh(RoomPresetId::Studio));
-        prepared = bridge.prepare(kRate, kJumpBlock, inputs(), outputs);
+        prepared = bridge.prepare(rate, kJumpBlock, inputs(), outputs);
         in.assign(2, std::vector<float>(kJumpBlock));
         out.assign(2, std::vector<float>(kJumpBlock));
     }
@@ -380,7 +382,7 @@ public:
 private:
     int steadySamples() const
     {
-        return static_cast<int>((bridge.engine().tailSeconds() + 0.3) * kRate);
+        return static_cast<int>((bridge.engine().tailSeconds() + 0.3) * rate);
     }
 
     void block()
@@ -439,7 +441,7 @@ private:
     // Plays until the IR `serial` is audible (warm-up and crossfade start), at most 5 s of audio.
     bool playUntilAudible(std::uint64_t serial)
     {
-        for (int done = 0; done < static_cast<int>(5.0 * kRate); done += kJumpBlock)
+        for (int done = 0; done < static_cast<int>(5.0 * rate); done += kJumpBlock)
         {
             if (bridge.engine().audibleIrSerial() >= serial)
                 return true;
@@ -450,6 +452,8 @@ private:
 
     const Feed feed;
     const int outputs;
+    const double rate;
+    const int kWindow; // 5-ms window in samples
     std::mutex setupMutex;
     SimulationSetup current;
     const std::vector<float> left;
@@ -477,9 +481,10 @@ const char* feedName(Feed feed)
 }
 } // namespace
 
-TEST_CASE("Switching Vocal <-> SpeakerBox and Microphone <-> Ears: no 5-ms window falls more than 1 dB "
-          "below the old and the new level (R2-5a)",
-          "[plugin][serial]")
+namespace
+{
+// All R2-5a transitions at one sample rate; the lowest 5-ms window is reported per channel.
+void runSwitchCases(double rate, const char* tag)
 {
     struct Step
     {
@@ -515,9 +520,10 @@ TEST_CASE("Switching Vocal <-> SpeakerBox and Microphone <-> Ears: no 5-ms windo
     };
 
     int failures = 0;
+    double worstOverall = 0.0;
     for (const Case& c : cases)
     {
-        SwitchRig rig(c.feed, c.outputs, setupOf(c.steps[0].output, c.steps[0].input));
+        SwitchRig rig(c.feed, c.outputs, setupOf(c.steps[0].output, c.steps[0].input), rate);
         REQUIRE(rig.settle());
         for (std::size_t s = 1; s < c.steps.size(); ++s)
         {
@@ -530,9 +536,9 @@ TEST_CASE("Switching Vocal <-> SpeakerBox and Microphone <-> Ears: no 5-ms windo
             for (int ch = 0; ch < c.outputs; ++ch)
             {
                 const auto k = static_cast<std::size_t>(ch);
-                std::printf("R2-5a %-13s %d out %-22s -> %-22s ch %d: old %+6.2f dB new %+6.2f dB, lowest window "
+                std::printf("%s %6.0f Hz %-13s %d out %-22s -> %-22s ch %d: old %+6.2f dB new %+6.2f dB, lowest window "
                             "%+7.2f dB below min\n",
-                            feedName(c.feed), c.outputs, from.name, to.name, ch, db(result.oldLevel[k]),
+                            tag, rate, feedName(c.feed), c.outputs, from.name, to.name, ch, db(result.oldLevel[k]),
                             db(result.newLevel[k]), result.worstDb[k]);
                 INFO("channel " << ch << ": lowest 5-ms window " << result.worstDb[k] << " dB relative to min(old "
                                 << db(result.oldLevel[k]) << " dB, new " << db(result.newLevel[k]) << " dB)");
@@ -541,10 +547,29 @@ TEST_CASE("Switching Vocal <-> SpeakerBox and Microphone <-> Ears: no 5-ms windo
                 CHECK(result.worstDb[k] >= -kMaxDipDb);
                 if (!(result.worstDb[k] >= -kMaxDipDb))
                     ++failures;
+                worstOverall = std::min(worstOverall, result.worstDb[k]);
             }
         }
     }
-    std::printf("R2-5a: %d channel transitions with a dip below -%.1f dB\n", failures, kMaxDipDb);
+    std::printf("%s %.0f Hz: %d channel transitions with a dip below -%.1f dB, lowest window %+.2f dB "
+                "(reserve %+.2f dB)\n",
+                tag, rate, failures, kMaxDipDb, worstOverall, worstOverall + kMaxDipDb);
+}
+} // namespace
+
+TEST_CASE("Switching Vocal <-> SpeakerBox and Microphone <-> Ears: no 5-ms window falls more than 1 dB "
+          "below the old and the new level (R2-5a)",
+          "[plugin][serial]")
+{
+    runSwitchCases(kJumpRate, "R2-5a");
+}
+
+// P5-06 (R4a L3): the same transitions at 44.1 and 96 kHz (window = round(0.005 x rate) samples), plus 48 kHz
+// as the control. Hidden: `nowave_tests_plugin "[.l3]"`. A rate below -1 dB is a product finding.
+TEST_CASE("Switch jump at other sample rates (R4a L3)", "[.l3][plugin][serial]")
+{
+    for (const double rate : { 44100.0, 48000.0, 96000.0 })
+        runSwitchCases(rate, "L3");
 }
 // --- end of the R2-5a test ---------------------------------------------------------------------
 
