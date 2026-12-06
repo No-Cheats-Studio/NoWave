@@ -6,6 +6,7 @@
 #pragma once
 
 #include "parameters/ParameterLayout.h"
+#include "ui/TextLine.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -41,13 +42,14 @@ public:
 private:
     struct SourceRow final : juce::Component
     {
-        juce::Label title, hint;
+        TextLine title, hint;
+        juce::Colour groupColour; // the colour of the sidechain in the 3D view (token group colours)
         juce::ToggleButton enabled { "On" };
         juce::ComboBox type;
         struct Control
         {
             juce::String parameterId;
-            juce::Label label;
+            TextLine label;
             juce::Slider slider;
             std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
         };
@@ -55,14 +57,17 @@ private:
         std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> enabledAtt;
         std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> typeAtt;
 
-        static constexpr int kHeight = 26 * 2 + 24 * 6 + 8;
+        static constexpr int kHeaderHeight = 28; // title, switch, type
+        static constexpr int kHintHeight = 20;   // "bus not connected"; the space stays reserved
+        static constexpr int kHeight = kHeaderHeight + kHintHeight + 24 * 6 + 8;
+        void paint(juce::Graphics& g) override;
         void resized() override;
     };
 
     void timerCallback() override { refreshBusStatus(); }
 
     BusChannelsProvider busChannels;
-    juce::Label mainInputLabel;
+    TextLine mainInputLabel;
     juce::Viewport scroller;
     struct Content final : juce::Component
     {

@@ -1,4 +1,19 @@
-﻿#pragma once
+﻿// Bottom control bar (P5-08b): the strip of choices, the three columns of rotaries below it (source,
+// room / output, listener) and the PA channel rows. Everything is built from the design system
+// (ui/Palette.h tokens, ui/Typography.h, ui/TextLine.h): 11 px captions in the system font, values in
+// JetBrains Mono, controls 24 px high, 4 px grid.
+//
+// The strip is a flow of cells (caption above, control below). The cells share rows by their width:
+// as many as fit a row, the rest wraps, and every row hands its spare width to its cells up to a
+// maximum. The bar therefore asks for a height that depends on its width (getPreferredHeight(width),
+// one strip row in a wide bar, two in a narrow one); the editor asks with the width the bar will
+// get. Nothing in the bar is ever cut: a cell is never narrower than its text (tests/plugin/
+// PluginControlsTest.cpp measures every caption, choice and value).
+//
+// Threads: message thread only.
+#pragma once
+
+#include "ui/TextLine.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -29,24 +44,40 @@ public:
 
     void paint(juce::Graphics& g) override;
     void resized() override;
-    int getPreferredHeight() const noexcept;
+
+    /** Height at the bar's current width (the widest layout while the bar has no width yet). */
+    int getPreferredHeight() const;
+    /** Height of the bar at `width` px (P5-08b): the strip has more rows the narrower the bar is. */
+    int getPreferredHeight(int width) const;
+    /** Rows of the strip at `width` px (1 in a wide bar, 2 in a narrow one); for tests. */
+    int getStripRows(int width) const;
+
+    static constexpr int kRowHeight = 40; // strip row: caption 16 + control 24
+    static constexpr int kRowGap = 8;     // between strip rows
 
 private:
+    /** A slider whose value box has little side border, so that five or six characters of the
+     *  12 px value font fit a 48 px rotary cell. */
+    struct ValueSlider final : juce::Slider
+    {
+        void lookAndFeelChanged() override;
+    };
+
     struct ObjectPanel
     {
-        juce::Label header;
+        TextLine header;
         juce::Colour accentColour;
         juce::ToggleButton positionToggle;
         bool positionExpanded { false };
 
-        juce::Slider xSlider, ySlider, zSlider;
-        juce::Label xLabel, yLabel, zLabel;
+        ValueSlider xSlider, ySlider, zSlider;
+        TextLine xLabel, yLabel, zLabel;
 
-        juce::Slider yawSlider, pitchSlider;
-        juce::Label yawLabel, pitchLabel;
+        ValueSlider yawSlider, pitchSlider;
+        TextLine yawLabel, pitchLabel;
 
-        juce::Slider eqLowSlider, eqMidSlider, eqMidFreqSlider, eqHighSlider;
-        juce::Label eqLowLabel, eqMidLabel, eqMidFreqLabel, eqHighLabel;
+        ValueSlider eqLowSlider, eqMidSlider, eqMidFreqSlider, eqHighSlider;
+        TextLine eqLowLabel, eqMidLabel, eqMidFreqLabel, eqHighLabel;
 
         std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> xAtt;
         std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> yAtt;
@@ -81,12 +112,31 @@ private:
     void updateInputMenuAvailability();
     void updatePaPanelsAvailability();
 
+    // The cells of the strip, in reading order. `id` names the caption and control of a cell.
+    enum class CellId
+    {
+        SourceType, ListenerType, MicPattern, LeftMic, RightMic, SoundView, Band, Arrival,
+        RayDensity, RayBounces, Device, ShowRays, Status
+    };
+    struct CellSpec
+    {
+        CellId id;
+        int minWidth;
+        int maxWidth; // the cell grows to this width while its row has room
+    };
+    std::vector<CellSpec> visibleCells() const;
+    /** Rows the cells fill at `innerWidth`; when `widths` is given, the width of every cell too. */
+    static int flowRows(const std::vector<CellSpec>& cells, int innerWidth, std::vector<int>* widths,
+                        std::vector<int>* rowOfCell);
+    void layoutStrip(juce::Rectangle<int> area);
+    void placeCell(CellId id, juce::Rectangle<int> cell);
+
     // Per-channel PA placement, shown only for the matching PA type.
     struct PaChannel
     {
-        juce::Label title;
-        juce::Slider x, y, z, yaw, pitch;
-        juce::Label xLabel, yLabel, zLabel, yawLabel, pitchLabel;
+        TextLine title;
+        ValueSlider x, y, z, yaw, pitch;
+        TextLine xLabel, yLabel, zLabel, yawLabel, pitchLabel;
         std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> xAtt, yAtt, zAtt,
             yawAtt, pitchAtt;
     };
@@ -104,49 +154,45 @@ private:
     ObjectPanel listenerPanel;
     std::function<void()> onLayoutChanged;
 
-    juce::Label sourceGroupLabel;
-    juce::Label listenerGroupLabel;
-    juce::Label raytracingGroupLabel;
-    juce::Label roomGroupLabel;
+    TextLine roomGroupLabel;
 
     juce::TextEditor inputGainEditor;
-    juce::Slider inputGainSlider;
-    juce::Label inputGainLabel;
+    ValueSlider inputGainSlider;
+    TextLine inputGainLabel;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> inputGainAtt;
 
-    juce::Slider dryWetSlider;
-    juce::Label dryWetLabel;
+    ValueSlider dryWetSlider;
+    TextLine dryWetLabel;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> dryWetAtt;
 
     juce::TextEditor outputGainEditor;
-    juce::Slider gainSlider;
-    juce::Label gainLabel;
+    ValueSlider gainSlider;
+    TextLine gainLabel;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> gainAtt;
 
     void commitGainEntry(juce::TextEditor& editor, juce::Slider& slider);
 
-    juce::Label outputTypeLabel, inputTypeLabel;
-    juce::Label microphonePatternLabel, leftPatternLabel, rightPatternLabel;
+    TextLine outputTypeLabel, inputTypeLabel;
+    TextLine microphonePatternLabel, leftPatternLabel, rightPatternLabel;
     juce::ComboBox outputTypeBox, inputTypeBox;
     juce::ComboBox microphonePatternBox, leftPatternBox, rightPatternBox;
     juce::ToggleButton showRayPathsButton;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> showRayPathsAtt;
-    juce::Label soundViewGroupLabel;
-    juce::Label soundViewLabel, soundViewBandLabel, soundViewArrivalLabel;
+    TextLine soundViewLabel, soundViewBandLabel, soundViewArrivalLabel;
     juce::ComboBox soundViewBox, soundViewBandBox, soundViewArrivalBox;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> soundViewAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> soundViewBandAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> soundViewArrivalAtt;
-    juce::Label gpuLabel;
+    TextLine gpuLabel;
     juce::ComboBox gpuBox;
     std::vector<juce_adapter::DeviceMenuEntry> deviceMenu; // per gpuBox item, index = item id - 1
     std::function<void(const DeviceId&)> onDeviceSelected;
-    // Status line (P11): state, device, CPU fallback, shortened IR; in the RAYTRACING caption row.
-    juce::Label statusLabel;
+    // Status line (P11): state, device, CPU fallback, shortened IR; the last cell of the strip.
+    TextLine statusLabel;
     std::function<EngineStatus()> statusProvider;
     juce::String shownStatus;
-    juce::Slider rayDensitySlider, rayBouncesSlider;
-    juce::Label rayDensityLabel, rayBouncesLabel;
+    ValueSlider rayDensitySlider, rayBouncesSlider;
+    TextLine rayDensityLabel, rayBouncesLabel;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> outputTypeAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> inputTypeAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> microphonePatternAtt;

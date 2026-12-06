@@ -1,6 +1,7 @@
 ﻿#include "ui/LevelLegendComponent.h"
 #include "ui/SoundView.h"
 #include "ui/Palette.h"
+#include "ui/Typography.h"
 
 #include <cmath>
 
@@ -27,15 +28,16 @@ void LevelLegendComponent::timerCallback()
 
 void LevelLegendComponent::paint(juce::Graphics& g)
 {
+    namespace tk = nowave::token;
     auto area = getLocalBounds();
-    g.setColour(palette::overlay);
-    g.fillRoundedRectangle(area.toFloat(), 4.0f);
-    area.reduce(8, 6);
+    g.setColour(juce::Colour(tk::scrim));
+    g.fillRoundedRectangle(area.toFloat(), tk::radiusS);
+    area.reduce(tk::space2, tk::space2);
 
-    g.setColour(palette::textStrong);
-    g.setFont(juce::FontOptions(11.5f, juce::Font::bold));
+    g.setColour(juce::Colour(tk::textPrimary));
+    g.setFont(typography::text(tk::sizeCaption, typography::Weight::bold));
     g.drawText("Level (dB)", area.removeFromTop(16), juce::Justification::centredLeft);
-    area.removeFromTop(4);
+    area.removeFromTop(tk::space1);
 
     constexpr float floorDb = palette::kLevelFloorDb;
     constexpr float ceilingDb = palette::kLevelCeilingDb;
@@ -47,11 +49,11 @@ void LevelLegendComponent::paint(juce::Graphics& g)
         g.setColour(palette::levelColour(t));
         g.fillRect(bar.getX(), bar.getY() + y, bar.getWidth(), 1);
     }
-    g.setColour(palette::border);
+    g.setColour(juce::Colour(tk::border));
     g.drawRect(bar.expanded(1), 1);
 
-    g.setColour(palette::textLabel);
-    g.setFont(juce::FontOptions(11.0f));
+    g.setColour(juce::Colour(tk::textSecondary));
+    g.setFont(typography::mono(tk::sizeCaption));
     area.removeFromLeft(6);
     for (float db = ceilingDb; db >= floorDb - 0.1f; db -= 20.0f)
     {

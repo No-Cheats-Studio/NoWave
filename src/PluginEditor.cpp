@@ -28,6 +28,22 @@ juce::Colour colour(uint32_t argb)
     return juce::Colour(argb);
 }
 
+/**
+ * The editor layout with the bottom bar's height at the width the bar will get (P5-08b: the strip of
+ * the bar has more rows the narrower it is, and its width only depends on the editor size and the
+ * dock, never on its height).
+ */
+nowave::EditorRects layoutWithBar(juce::Rectangle<int> bounds, const nowave::LayoutState& state,
+                                  const nowave::BottomControlBar& bar)
+{
+    const int provisional = bar.getPreferredHeight(bounds.getWidth());
+    auto rects = nowave::computeEditorLayout(bounds, state, provisional);
+    if (rects.bottomBar.isEmpty())
+        return rects;
+    const int height = bar.getPreferredHeight(rects.bottomBar.getWidth());
+    return height == provisional ? rects : nowave::computeEditorLayout(bounds, state, height);
+}
+
 /** First error of a diagnostics list, English, without file system paths. */
 juce::String firstSceneError(const std::vector<nowave::Diagnostic>& diagnostics)
 {
@@ -187,7 +203,7 @@ void NoWaveAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
 void NoWaveAudioProcessorEditor::resized()
 {
     namespace token = nowave::token;
-    layoutRects = nowave::computeEditorLayout(getLocalBounds(), currentLayoutState(), bottomControlBar.getPreferredHeight());
+    layoutRects = layoutWithBar(getLocalBounds(), currentLayoutState(), bottomControlBar);
     // A request for the sources panel that does not fit (a side panel opened later) is dropped: the
     // panel opened last wins. toggleSources() closes the side panel when the sources are asked for last.
     if (sourcesExpanded && layoutRects.sourcesCollapsed)
@@ -247,7 +263,7 @@ void NoWaveAudioProcessorEditor::toggleSources()
     if (expand && sidePanels.isPanelOpen())
     {
         // The sources were asked for last: if both do not fit, the side panel makes room.
-        const auto fitted = nowave::computeEditorLayout(getLocalBounds(), currentLayoutState(), bottomControlBar.getPreferredHeight());
+        const auto fitted = layoutWithBar(getLocalBounds(), currentLayoutState(), bottomControlBar);
         if (fitted.sourcesCollapsed)
             sidePanels.closePanel();
     }
