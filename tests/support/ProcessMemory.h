@@ -9,8 +9,9 @@ namespace nowave::test
 {
 /**
  * Private memory of this process in bytes: Windows the commit charge (PrivateUsage), Linux the
- * resident set (pages that were touched, as zero-filled buffers are). nullopt elsewhere or if the
- * system does not report it. Compare two readings around an allocation; other threads add noise.
+ * resident set (pages that were touched, as zero-filled buffers are) after glibc has handed its
+ * free heap memory back (malloc_trim). nullopt elsewhere or if the system does not report it.
+ * Compare two readings around an allocation; other threads add noise.
  */
 std::optional<std::size_t> processMemoryBytes();
 } // namespace nowave::test
