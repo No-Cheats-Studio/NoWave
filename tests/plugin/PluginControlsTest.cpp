@@ -279,13 +279,12 @@ TEST_CASE("Bottom bar: the strip has one row in a wide bar and two in a narrow o
         CHECK(free >= nowave::layout::kMinViewportHeight);
     }
 
-    SECTION("getPreferredHeight() is the height at the bar's own width")
+    SECTION("the bar's height is the preferred height at its own width")
     {
         fixture.sizeTo(1280);
-        CHECK(bar.getPreferredHeight() == bar.getPreferredHeight(1280));
-        CHECK(bar.getHeight() == bar.getPreferredHeight());
+        CHECK(bar.getHeight() == bar.getPreferredHeight(1280));
         fixture.sizeTo(880);
-        CHECK(bar.getPreferredHeight() == bar.getPreferredHeight(880));
+        CHECK(bar.getHeight() == bar.getPreferredHeight(880));
     }
 
     SECTION("PA channel rows and the position rows add their height at every width")

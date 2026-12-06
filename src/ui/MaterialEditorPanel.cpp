@@ -205,6 +205,7 @@ struct MaterialEditorPanel::Ui final : juce::ListBoxModel, juce::FocusChangeList
     bool suppressSelection = false; // the list selection is being set by the panel
     bool statusIsProblem = false;   // the status line shows the problem of the material
     juce::String problem;           // first problem of the material, empty if none
+    juce::Component* problemField = nullptr; // the control that holds the problem (nullptr: none or several)
     juce::String statusText;
     StatusKind statusKind = StatusKind::info;
     juce::String folderWarning;     // files of the user folder that were skipped, shown after a reload
@@ -636,24 +637,39 @@ struct MaterialEditorPanel::Ui final : juce::ListBoxModel, juce::FocusChangeList
         return material;
     }
 
-    juce::String findProblem() const
+    /** The first problem of the material; `field` (if given) gets the control that holds it, or nullptr. */
+    juce::String findProblem(juce::Component** field = nullptr) const
     {
+        const auto found = [field](juce::Component* control, const char* message) -> juce::String
+        {
+            if (field != nullptr)
+                *field = control;
+            return message;
+        };
+        if (field != nullptr)
+            *field = nullptr;
         if (isReadOnly())
             return {};
         const auto& m = working.material;
         if (!isValidMaterialId(m.id))
-            return "The ID may use a-z, 0-9, _ and - (up to 63).";
+            return found(const_cast<juce::TextEditor*>(&idEditor), "The ID may use a-z, 0-9, _ and - (up to 63).");
         if ((working.draft || m.id != working.loadedId) && catalog.find(m.id).has_value())
-            return "This ID is already in use.";
+            return found(const_cast<juce::TextEditor*>(&idEditor), "This ID is already in use.");
         const auto name = text(m.name).trim();
         if (name.isEmpty())
-            return "Enter a name.";
+            return found(const_cast<juce::TextEditor*>(&nameEditor), "Enter a name.");
         if (name.getNumBytesAsUTF8() > kMaterialNameMaxBytes)
-            return "The name is too long.";
+            return found(const_cast<juce::TextEditor*>(&nameEditor), "The name is too long.");
         if (m.surfaces == 0)
-            return "Pick at least one surface.";
+            return found(const_cast<juce::TextButton*>(&surfaceChips[0]), "Pick at least one surface.");
         if (m.placement.rule == PlacementRule::Band && !(m.placement.heightToM > m.placement.heightFromM))
-            return "Band: the top must be above the bottom.";
+        {
+            juce::Component* top = nullptr;
+            for (const auto& row : params)
+                if (juce::String(row->key) == "heightTo")
+                    top = const_cast<StepSlider*>(&row->slider);
+            return found(top, "Band: the top must be above the bottom.");
+        }
         // The format's own checks as a backstop for everything the controls cannot rule out.
         MaterialLibrary library;
         const auto added = library.add(finalMaterial());
@@ -687,17 +703,40 @@ struct MaterialEditorPanel::Ui final : juce::ListBoxModel, juce::FocusChangeList
         // The problem of the material stays the status until it is solved (revalidate() clears it).
         statusIsProblem = problem.isNotEmpty() && message == problem;
         setStatus(message, StatusKind::error, true);
+        if (statusIsProblem && problemField != nullptr)
+            ensureVisible(*problemField);
         return juce::Result::fail(message);
+    }
+
+    /**
+     * Scrolls the body so that `control` lies in the visible part (a small dock shows only a few
+     * rows); nothing happens if it is visible already or not part of the body.
+     */
+    void ensureVisible(juce::Component& control)
+    {
+        if (!body.isParentOf(&control))
+            return;
+        const auto area = body.getLocalArea(&control, control.getLocalBounds());
+        const auto view = viewport.getViewArea();
+        if (area.getY() < view.getY())
+            viewport.setViewPosition(view.getX(), std::max(0, area.getY() - kGap));
+        else if (area.getBottom() > view.getBottom())
+            viewport.setViewPosition(view.getX(), area.getBottom() + kGap - view.getHeight());
     }
 
     /** Recomputes the problem, the status line (if it shows a problem) and the buttons. */
     void revalidate()
     {
-        problem = findProblem();
+        const auto before = problem;
+        problem = findProblem(&problemField);
         if (problem.isNotEmpty())
         {
             statusIsProblem = true;
             setStatus(problem, StatusKind::error);
+            // A new problem brings its control into view (the user may have scrolled away from it); an
+            // unchanged one does not, so that scrolling by hand is not fought.
+            if (problem != before && problemField != nullptr)
+                ensureVisible(*problemField);
         }
         else if (statusIsProblem)
         {
@@ -1112,12 +1151,7 @@ struct MaterialEditorPanel::Ui final : juce::ListBoxModel, juce::FocusChangeList
     {
         if (focused == nullptr || !body.isParentOf(focused))
             return;
-        const auto area = body.getLocalArea(focused, focused->getLocalBounds());
-        const auto view = viewport.getViewArea();
-        if (area.getY() < view.getY())
-            viewport.setViewPosition(view.getX(), std::max(0, area.getY() - kGap));
-        else if (area.getBottom() > view.getBottom())
-            viewport.setViewPosition(view.getX(), area.getBottom() + kGap - view.getHeight());
+        ensureVisible(*focused);
     }
 
     // ---------------------------------------------------------------------------------- catalogue
@@ -1229,7 +1263,7 @@ struct MaterialEditorPanel::Ui final : juce::ListBoxModel, juce::FocusChangeList
     {
         if (isReadOnly())
             return fail("Built-in materials cannot be saved. Duplicate it first.");
-        problem = findProblem();
+        problem = findProblem(&problemField);
         if (problem.isNotEmpty())
             return fail(problem);
         const auto material = finalMaterial();
@@ -1256,7 +1290,7 @@ struct MaterialEditorPanel::Ui final : juce::ListBoxModel, juce::FocusChangeList
     {
         if (isReadOnly())
             return fail("Built-in materials are always available.");
-        problem = findProblem();
+        problem = findProblem(&problemField);
         if (problem.isNotEmpty())
             return fail(problem);
         const auto view = processor.getRoomView();
@@ -1337,7 +1371,7 @@ struct MaterialEditorPanel::Ui final : juce::ListBoxModel, juce::FocusChangeList
 
     juce::Result exportMaterial(const juce::File& file)
     {
-        problem = findProblem();
+        problem = findProblem(&problemField);
         if (problem.isNotEmpty())
             return fail(problem);
         const auto json = writeMaterialJson(isReadOnly() ? working.material : finalMaterial());

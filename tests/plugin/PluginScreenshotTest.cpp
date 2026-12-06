@@ -114,9 +114,9 @@ struct SceneStats
 {
     juce::Colour corner;       // top-left pixel: background where no geometry is in view
     double lumaDeviation = 0;  // standard deviation of the luma over all pixels
-    double centreDistance = 0; // |mean colour of the central 9x9 pixels - palette::background| (sum of channels)
+    double centreDistance = 0; // |mean colour of the central 9x9 pixels - token::bg| (sum of channels)
     int wireWhite = 0;         // pixels = white at alpha 0.45 over the corner colour (+-2)
-    int wirePalette = 0;       // pixels = palette::roomWireframe at alpha 0.45 over the corner colour (+-2)
+    int wirePalette = 0;       // pixels = token::roomWireframe at alpha 0.45 over the corner colour (+-2)
 };
 
 juce::Colour blend(juce::Colour over, float alpha, juce::Colour under)
@@ -140,7 +140,7 @@ SceneStats statsOf(const juce::Image& image)
     const juce::Image::BitmapData data(image, juce::Image::BitmapData::readOnly);
     stats.corner = data.getPixelColour(0, 0);
     const auto whiteWire = blend(juce::Colours::white, 0.45f, stats.corner);
-    const auto paletteWire = blend(juce::Colour(nowave::palette::argb::roomWireframe), 0.45f, stats.corner);
+    const auto paletteWire = blend(juce::Colour(nowave::token::roomWireframe), 0.45f, stats.corner);
 
     double sum = 0.0;
     double sumSquares = 0.0;
@@ -169,9 +169,9 @@ SceneStats statsOf(const juce::Image& image)
             b += colour.getBlue();
             ++n;
         }
-    // Against the clear colour, not the corner: since P4-04 (N7) the background is palette::background,
+    // Against the clear colour, not the corner: since P4-04 (N7) the background is token::bg,
     // and in the listener views the corner shows the room as well (a flat colour map there).
-    const juce::Colour background(nowave::palette::argb::background);
+    const juce::Colour background(nowave::token::bg);
     stats.centreDistance = std::abs(r / n - background.getRed()) + std::abs(g / n - background.getGreen())
                            + std::abs(b / n - background.getBlue());
     return stats;
@@ -391,9 +391,9 @@ TEST_CASE("Screenshots of the viewport with the fixed cameras", "[.screenshot]")
           << "`requestCapture` offscreen gerendert und eingesetzt, Beschriftungen des Viewports darueber.\n"
           << "- Kamera: Position (x, y, z) in m / Gier / Neigung / Bildwinkel in Grad (`src/viewport/Camera.h`).\n"
           << "- Beobachtung je Bild (nur 3D-Bereich): Ecke = Pixel oben links (Hintergrund, wo keine Geometrie im Bild ist); "
-          << "Drahtgitter = Zahl der Pixel, die Weiss bzw. `palette::roomWireframe` mit Alpha 0,45 ueber der Eckfarbe "
+          << "Drahtgitter = Zahl der Pixel, die Weiss bzw. `token::roomWireframe` mit Alpha 0,45 ueber der Eckfarbe "
           << "entsprechen (+-2); Std = Standardabweichung der Luma. Erwartet laut Palette: Hintergrund "
-          << hexOf(nowave::palette::background) << ", Drahtgitter " << hexOf(juce::Colour(nowave::palette::argb::roomWireframe)) << ".\n\n"
+          << hexOf(juce::Colour(nowave::token::bg)) << ", Drahtgitter " << hexOf(juce::Colour(nowave::token::roomWireframe)) << ".\n\n"
           << "| Datei | Inhalt | Bytes | Pixel | sha256 | Kamera | Ecke | Drahtgitter weiss / Palette | Std |\n"
           << "|---|---|---|---|---|---|---|---|---|\n";
 
@@ -417,7 +417,7 @@ TEST_CASE("Screenshots of the viewport with the fixed cameras", "[.screenshot]")
 
         auto editor = std::make_unique<NoWaveAudioProcessorEditor>(processor);
         editor->setSize(kEditorWidth, kEditorHeight);
-        juce::DocumentWindow window("NoWave screenshot", nowave::palette::background, 0);
+        juce::DocumentWindow window("NoWave screenshot", juce::Colour(nowave::token::bg), 0);
         window.setContentNonOwned(editor.get(), true);
         window.setTopLeftPosition(-10000, -10000);
         window.setVisible(true);

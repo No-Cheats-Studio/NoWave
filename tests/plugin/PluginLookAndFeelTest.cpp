@@ -510,40 +510,32 @@ TEST_CASE("Tokens: the group colours are the NoWave extension of P5-Q13 and side
         INFO(pin.token);
         CHECK(pin.actual == pin.expected);
     }
-    CHECK(nowave::palette::argb::sourceGroups[0] == tk::groupSource);
-    CHECK(nowave::palette::argb::sourceGroups[1] == 0xffa3e635u);
-    CHECK(nowave::palette::argb::sourceGroups[2] == tk::groupSidechain2);
-    CHECK(nowave::palette::argb::sourceGroups[3] == tk::groupSidechain3);
-    CHECK(nowave::palette::argb::receiver == tk::groupReceiver);
+    CHECK(tk::sourceGroups[0] == tk::groupSource);
+    CHECK(tk::sourceGroups[1] == 0xffa3e635u);
+    CHECK(tk::sourceGroups[2] == tk::groupSidechain2);
+    CHECK(tk::sourceGroups[3] == tk::groupSidechain3);
 }
 
-TEST_CASE("Tokens: the names of the code before phase 5 are aliases of tokens", "[plugin][lookandfeel]")
+TEST_CASE("Tokens: the level colour runs from the first to the last stop of the ramp", "[plugin][lookandfeel]")
 {
-    namespace old = nowave::palette::argb;
-    CHECK(old::background == tk::bg);
-    CHECK(old::panel == tk::panel);
-    CHECK(old::surfaceRaised == tk::panelElevated);
-    CHECK(old::surfaceActive == tk::surface3);
-    CHECK(old::field == tk::fieldBg);
-    CHECK(old::fieldOutline == tk::fieldBorder);
-    CHECK(old::divider == tk::borderSoft);
-    CHECK(old::border == tk::border);
-    CHECK(old::overlay == tk::scrim);
-    CHECK(old::textStrong == tk::textPrimary);
-    CHECK(old::text == tk::textPrimary);
-    CHECK(old::textMuted == tk::textSecondary);
-    CHECK(old::textSubtle == tk::textDim);
-    CHECK(old::accentSky == tk::accent);
-    CHECK(old::error == tk::danger);
-    CHECK(old::warning == tk::warning);
-    CHECK(old::selection == tk::selection);
-    CHECK(old::roomWireframe == tk::roomWireframe);
-    for (std::size_t i = 0; i < 5; ++i)
-        CHECK(old::levelRamp[i] == tk::levelRamp[i]);
-    // The level colour runs from the first to the last stop.
+    // palette:: keeps only helpers; the old colour names (palette::argb::*) were deleted in P5-14.
+    CHECK(tk::levelRamp[0] == tk::accentFillPressed);
+    CHECK(tk::levelRamp[1] == tk::accent);
+    CHECK(tk::levelRamp[2] == tk::success);
+    CHECK(tk::levelRamp[3] == tk::warning);
+    CHECK(tk::levelRamp[4] == tk::danger);
     CHECK(nowave::palette::levelColour(0.0f).getARGB() == tk::levelRamp[0]);
     CHECK(nowave::palette::levelColour(1.0f).getARGB() == tk::levelRamp[4]);
     CHECK(nowave::palette::levelColour(0.5f).getARGB() == tk::levelRamp[2]);
+    CHECK(nowave::palette::levelColour(-1.0f).getARGB() == tk::levelRamp[0]); // clamped
+    CHECK(nowave::palette::levelColour(2.0f).getARGB() == tk::levelRamp[4]);
+    // rgb() splits 0xAARRGGBB into 0..1 channels.
+    const auto white = nowave::palette::rgb(0xffffffffu);
+    CHECK(white.x == Catch::Approx(1.0f));
+    const auto accent = nowave::palette::rgb(tk::accent);
+    CHECK(accent.x == Catch::Approx(0x6a / 255.0f));
+    CHECK(accent.y == Catch::Approx(0xa8 / 255.0f));
+    CHECK(accent.z == Catch::Approx(1.0f));
 }
 
 // === Contrast (WCAG 2.1) ===================================================================================

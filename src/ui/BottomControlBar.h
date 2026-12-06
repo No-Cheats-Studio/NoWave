@@ -45,8 +45,6 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
 
-    /** Height at the bar's current width (the widest layout while the bar has no width yet). */
-    int getPreferredHeight() const;
     /** Height of the bar at `width` px (P5-08b): the strip has more rows the narrower the bar is. */
     int getPreferredHeight(int width) const;
     /** Rows of the strip at `width` px (1 in a wide bar, 2 in a narrow one); for tests. */

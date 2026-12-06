@@ -183,7 +183,7 @@ struct GlScene
         editor->setSize(1280, 800);
         if (beforeShowing)
             beforeShowing(editor->getViewport3D()); // before the GL context exists
-        window = std::make_unique<juce::DocumentWindow>("NoWave GL test", nowave::palette::background, 0);
+        window = std::make_unique<juce::DocumentWindow>("NoWave GL test", juce::Colour(nowave::token::bg), 0);
         window->setContentNonOwned(editor.get(), true);
         window->setTopLeftPosition(-10000, -10000);
         window->setVisible(true);
@@ -253,7 +253,7 @@ juce::Colour expectedFlat(const glm::vec4& tint, glm::vec3 normal)
     const juce::Colour lit(static_cast<juce::uint8>(std::lround(255.0f * tint.r * shade)),
                            static_cast<juce::uint8>(std::lround(255.0f * tint.g * shade)),
                            static_cast<juce::uint8>(std::lround(255.0f * tint.b * shade)));
-    return blend(lit, tint.a, juce::Colour(nowave::palette::argb::background));
+    return blend(lit, tint.a, juce::Colour(nowave::token::bg));
 }
 
 /** The wall as the flat room shader draws it: style colour x light, opaque (P4-07; until then alpha 0.65). */
@@ -356,7 +356,7 @@ TEST_CASE("Viewport capture without a rendered frame: bad sizes fail asynchronou
 #endif
 }
 
-TEST_CASE("Viewport GL: the background is palette::background and the wireframe palette::roomWireframe (N7)", "[.gl]")
+TEST_CASE("Viewport GL: the background is token::bg and the wireframe token::roomWireframe (N7)", "[.gl]")
 {
 #if ! NOWAVE_PLUGIN_TEST_CAN_PUMP
     SKIP("no message pump for tests on this system");
@@ -367,7 +367,7 @@ TEST_CASE("Viewport GL: the background is palette::background and the wireframe 
     const juce::Image image = scene.captureWall();
 
     // Review R4b N7: drawScene computed `clear` and `wire` from the palette but never used them.
-    const juce::Colour background(nowave::palette::argb::background);
+    const juce::Colour background(nowave::token::bg);
     const juce::Colour corner = juce::Image::BitmapData(image, juce::Image::BitmapData::readOnly).getPixelColour(0, 0);
     INFO("corner pixel " << corner.toDisplayString(false) << ", expected " << background.toDisplayString(false));
     CHECK(isNear(corner, background, 3));
@@ -376,7 +376,7 @@ TEST_CASE("Viewport GL: the background is palette::background and the wireframe 
     CHECK(isNear(bottomRight, background, 3));
 
     // The wireframe (alpha 0.45) where the triangle's slanted edges lie over the background.
-    const juce::Colour wireOverBackground = blend(juce::Colour(nowave::palette::argb::roomWireframe), 0.45f, background);
+    const juce::Colour wireOverBackground = blend(juce::Colour(nowave::token::roomWireframe), 0.45f, background);
     const int wirePixels = countNear(image, wireOverBackground, 3);
     INFO("pixels of the wireframe colour over the background: " << wirePixels);
     CHECK(wirePixels >= 40);
@@ -404,7 +404,7 @@ TEST_CASE("Viewport GL: a textured wall shows its colour map, an untextured one 
         brickDeviation = wall.lumaDeviation;
         INFO("brick wall: luma deviation " << wall.lumaDeviation << ", mean " << wall.mean.toDisplayString(false));
         CHECK(wall.lumaDeviation > 4.0);
-        CHECK_FALSE(isNear(wall.mean, juce::Colour(nowave::palette::argb::background), 6)); // drawn
+        CHECK_FALSE(isNear(wall.mean, juce::Colour(nowave::token::bg), 6)); // drawn
     }
     {
         // Linoleum has no colour map (fallback table of P4-03b): a flat tone without pattern.
@@ -443,7 +443,7 @@ TEST_CASE("Viewport GL: a room shader that does not compile gives flat colours, 
         CHECK(wall.lumaDeviation < 2.0);
         CHECK(isNear(wall.mean, expected, 4)); // the style colour of brick, lit
         CHECK(isNear(juce::Image::BitmapData(image, juce::Image::BitmapData::readOnly).getPixelColour(0, 0),
-                     juce::Colour(nowave::palette::argb::background), 3));
+                     juce::Colour(nowave::token::bg), 3));
     }
 #endif
 }
@@ -555,7 +555,7 @@ TEST_CASE("Texture decode time per preset room on the test thread (hidden benchm
     };
     const double withoutWindow = worstRoom("no window");
 #if NOWAVE_PLUGIN_TEST_CAN_PUMP
-    juce::DocumentWindow window("NoWave decode bench", nowave::palette::background, 0);
+    juce::DocumentWindow window("NoWave decode bench", juce::Colour(nowave::token::bg), 0);
     window.setSize(200, 200);
     window.setTopLeftPosition(-10000, -10000);
     window.setVisible(true);
@@ -1433,7 +1433,7 @@ TEST_CASE("Viewport GL: the room is opaque and from outside the walls facing the
     INFO("brick wall from inside at " << nearPoint.x << ", " << nearPoint.y << ": mean " << nearWall.mean.toDisplayString(false)
                                       << ", luma deviation " << nearWall.lumaDeviation);
     CHECK(nearWall.lumaDeviation > 4.0);
-    CHECK_FALSE(isNear(nearWall.mean, juce::Colour(nowave::palette::argb::background), 6));
+    CHECK_FALSE(isNear(nearWall.mean, juce::Colour(nowave::token::bg), 6));
 #endif
 }
 

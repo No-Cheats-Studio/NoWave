@@ -124,7 +124,7 @@ TEST_CASE("Viewport GL: a room of 1 000 000 triangles, load time, peak RAM and V
     {
         auto editor = std::make_unique<NoWaveAudioProcessorEditor>(processor);
         editor->setSize(1280, 800);
-        juce::DocumentWindow window("NoWave GL bench", nowave::palette::background, 0);
+        juce::DocumentWindow window("NoWave GL bench", juce::Colour(nowave::token::bg), 0);
         window.setContentNonOwned(editor.get(), true);
         window.setTopLeftPosition(-10000, -10000);
         window.setVisible(true);

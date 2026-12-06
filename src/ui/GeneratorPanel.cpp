@@ -1181,14 +1181,21 @@ void GeneratorPanel::generate()
         updateStatus();
         return;
     }
-    if (!drops)
+    // A room loaded from a file is only a mesh: generating replaces it with a generated scene (it
+    // cannot come back except by opening the file again). Asked once per room: afterwards the room
+    // is a scene, so the question about furniture changes (P5-Q5) is the only one left.
+    const bool replacesFile = audioProcessor.getRoomView().block == RoomEditBlock::roomFile;
+    if (!drops && !replacesFile)
     {
         applyGenerated();
         return;
     }
 
-    const auto message = "Generating again drops your " + juce::String(count) + (count == 1 ? " furniture change" : " furniture changes")
-                         + ": the pieces get new ids.";
+    const auto title = replacesFile ? juce::String("Replace the room file?") : juce::String("Replace furniture changes?");
+    const auto message = replacesFile
+                             ? juce::String("Generating replaces the room you opened from a file. Open the file again to get it back.")
+                             : "Generating again drops your " + juce::String(count) + (count == 1 ? " furniture change" : " furniture changes")
+                                   + ": the pieces get new ids.";
     auto answer = [safe = juce::Component::SafePointer<GeneratorPanel>(this)](bool generateAnyway)
     {
         if (generateAnyway && safe.getComponent() != nullptr)
@@ -1201,7 +1208,7 @@ void GeneratorPanel::generate()
     }
     updateStatus();
     juce::AlertWindow::showAsync(juce::MessageBoxOptions::makeOptionsOkCancel(juce::MessageBoxIconType::NoIcon,
-                                                                              "Replace furniture changes?", message, "Generate",
+                                                                              title, message, "Generate",
                                                                               "Cancel", this),
                                  [answer](int button) { answer(button == 1); }); // 1: first button, 0: second
 }

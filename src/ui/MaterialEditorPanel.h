@@ -17,7 +17,8 @@
 //   Apply      embeds the material in the scene document and hands the document to the processor
 //              (setRoomScene, P5-Q6); only for a preset or a scene, never for a room file.
 // Messages are short English sentences without paths, in the status line above the buttons (the
-// full text is its tooltip).
+// full text is its tooltip). A new problem scrolls the control that holds it into the visible part
+// of the body (a small dock shows only a few rows, P5-14), a focused control does the same.
 //
 // The catalogue is read again when the panel is shown, and the scene is compared twice a second
 // while it is shown (another room, the Generator embedding materials). The panel never watches the

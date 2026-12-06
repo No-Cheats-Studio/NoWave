@@ -819,11 +819,6 @@ void BottomControlBar::paint(juce::Graphics& g)
     g.drawLine(secondX, top, secondX, bottom, 1.0f);
 }
 
-int BottomControlBar::getPreferredHeight() const
-{
-    return getPreferredHeight(getWidth() > 0 ? getWidth() : 4096);
-}
-
 int BottomControlBar::getPreferredHeight(int width) const
 {
     const int rows = std::max(1, getStripRows(width));

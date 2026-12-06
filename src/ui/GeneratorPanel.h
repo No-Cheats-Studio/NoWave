@@ -24,6 +24,9 @@
 // such changes, "Generate" asks first (confirmation function, see setConfirmFunction) and drops them
 // on "Generate"; "Cancel" leaves everything as it was. A change of the name alone keeps them without a
 // question. "Export JSON..." writes what "Generate" would store (changes dropped if they would be).
+// A room opened from a file (OBJ/FBX) is only a mesh: "Generate" asks once ("Replace the room file?")
+// before it replaces it by a generated scene (P5-14); afterwards the room is a scene and nothing more
+// is asked about the file.
 //
 // Errors: short English texts without paths in the status line (the first problem of the document, the
 // error of setRoomScene, "The file could not be written."). Typed numbers are clamped to their range;

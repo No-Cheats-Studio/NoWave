@@ -4,6 +4,9 @@
 // the editor shows its start screen, so no OpenGL context is attached and no GPU is needed.
 // A test device type in the host's device manager stands in for the audio hardware (pattern of
 // StandaloneHostTest.cpp): 2 inputs and 2 outputs like the app's default, never a real device.
+// A window outside the screen is not always the active one, and JUCE dims the menu bar of an inactive
+// window (45 %); the pictures show the app in use, so the harness enables the menu bar before each
+// snapshot (P5-14: without it two runs differed in the menu bar only).
 //
 // P5-13: u09 is now the editor with the routing panel open (the tool window is gone); u08 is the same
 // view as before, with the banner. The file made the "before" set (P5-01, interface of 0cbbabf) and
@@ -157,6 +160,12 @@ TEST_CASE("UI screenshots of the standalone (muted input after the start, routin
         nowave::plugintest::pumpMessagesUntil([] { return false; }, 200ms); // pending layout and repaints
 
         // u08: the client area of the window (menu bar and editor; the title bar is native).
+        const auto showMenuBarInUse = [&window]
+        {
+            if (auto* bar = window.getMenuBarComponent())
+                bar->setEnabled(true);
+        };
+        showMenuBarInUse();
         const auto main = window.createComponentSnapshot(window.getLocalBounds(), true, 1.0f);
         const auto u08 = nowave::plugintest::writeSnapshot(main, "u08-standalone-input-muted");
         REQUIRE(u08.existsAsFile());
@@ -165,6 +174,7 @@ TEST_CASE("UI screenshots of the standalone (muted input after the start, routin
         // u09: the routing view (before phase 5 the tool window "Routing...", since P5-13 the panel in the dock).
         window.perform(StandaloneWindow::routing);
         nowave::plugintest::pumpMessagesUntil([] { return false; }, 200ms);
+        showMenuBarInUse();
         const auto routingImage = window.createComponentSnapshot(window.getLocalBounds(), true, 1.0f);
         const auto u09 = nowave::plugintest::writeSnapshot(routingImage, "u09-standalone-routing");
         REQUIRE(u09.existsAsFile());

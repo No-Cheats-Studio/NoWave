@@ -1177,6 +1177,83 @@ TEST_CASE("Material editor panel: nothing overflows, overlaps or hides at the ed
     }
 }
 
+TEST_CASE("Material editor panel: a new problem scrolls its control into view in a small dock (P5-14)",
+          "[plugin][materialeditor]")
+{
+    PanelRig rig("scrollproblem");
+    auto& panel = rig.panel;
+    panel.setSize(339, 300); // the dock at 880 x 560: only a few rows show
+    auto& scroll = control<juce::Viewport>(panel, "scroll");
+    REQUIRE(panel.duplicateMaterial().wasOk());
+    REQUIRE(scroll.getViewedComponent()->getHeight() > scroll.getMaximumVisibleHeight() + 200); // there is something to scroll
+
+    const auto visible = [&scroll](juce::Component& item)
+    {
+        const auto area = scroll.getViewedComponent()->getLocalArea(&item, item.getLocalBounds());
+        return scroll.getViewArea().contains(area);
+    };
+    const auto scrollToEnd = [&scroll] { scroll.setViewPosition(0, scroll.getViewedComponent()->getHeight()); };
+
+    SECTION("a bad ID: the ID field comes into view at every dock height")
+    {
+        // Dock heights of the common editors (1920 x 1080 ... 1280 x 720) and of 880 x 560.
+        for (const int height : { 220, 300, 420, 640, 688, 784 })
+        {
+            INFO("panel height " << height);
+            panel.setSize(339, height);
+            auto& idField = control<juce::TextEditor>(panel, "id");
+            setText(idField, "good_id");
+            REQUIRE_FALSE(panel.isStatusError());
+            scrollToEnd();
+            if (height <= 420)
+                REQUIRE_FALSE(visible(idField)); // a small dock: the problem would be out of sight
+            setText(idField, "Bad Id");
+            REQUIRE(panel.isStatusError());
+            CHECK(visible(idField));
+        }
+    }
+    SECTION("no surface: the first surface button comes into view")
+    {
+        scrollToEnd();
+        for (const char* id : { "surface-wall", "surface-floor", "surface-ceiling", "surface-furniture" })
+        {
+            auto& chip = control<juce::TextButton>(panel, id);
+            if (chip.getToggleState())
+            {
+                scrollToEnd();
+                chip.setToggleState(false, juce::dontSendNotification); // a click: the state, then the action
+                REQUIRE(static_cast<bool>(chip.onClick));
+                chip.onClick();
+            }
+        }
+        REQUIRE(panel.isStatusError());
+        CHECK(visible(control<juce::TextButton>(panel, "surface-wall")));
+    }
+    SECTION("a band with its top below its bottom: the top slider comes into view")
+    {
+        setCombo(panel, "rule", static_cast<int>(nowave::PlacementRule::Band) + 1);
+        auto& from = control<juce::Slider>(panel, "placement-heightFrom");
+        auto& to = control<juce::Slider>(panel, "placement-heightTo");
+        from.setValue(from.getMinimum(), juce::sendNotificationSync);
+        to.setValue(to.getMaximum(), juce::sendNotificationSync);
+        REQUIRE_FALSE(panel.isStatusError()); // a valid band: the top is above the bottom
+        scroll.setViewPosition(0, 0);
+        REQUIRE_FALSE(visible(to));
+        to.setValue(to.getMinimum(), juce::sendNotificationSync);
+        REQUIRE(panel.isStatusError());
+        CHECK(visible(to));
+    }
+    SECTION("an unchanged problem does not pull the view back while the user scrolls")
+    {
+        auto& idField = control<juce::TextEditor>(panel, "id");
+        setText(idField, "Bad Id");
+        REQUIRE(visible(idField));
+        scrollToEnd();
+        setSlider(panel, "absorption-0", 0.5); // another edit; the problem is the same
+        CHECK_FALSE(visible(idField));
+    }
+}
+
 TEST_CASE("Material editor panel: Tab visits the controls in reading order", "[plugin][materialeditor]")
 {
     PanelRig rig("tab");

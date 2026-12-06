@@ -268,7 +268,7 @@ constexpr float kRotateStepDeg = 15.0f;   // R in edit mode (plan 3.3)
 constexpr float kOutlineGrowth = 1.03f;   // the selection outline lies just outside the hull
 constexpr float kSameBoundsM = 0.001f;    // rooms with bounds this close count as the same room
 constexpr float kMovedM = 0.0001f;        // a drag shorter than this is a click (no edit)
-static_assert(kMaxSourceGroups == 4, "palette::argb::sourceGroups holds one colour per source group");
+static_assert(kMaxSourceGroups == 4, "token::sourceGroups holds one colour per source group");
 
 /** Points the attributes 0..4 of the bound VAO at viewport::DrawVertex (kRoomVertexShader). */
 void setDrawVertexAttributes()
@@ -421,13 +421,13 @@ Viewport3DComponent::Viewport3DComponent(const ParameterPointers& paramPointers,
     addChildComponent(levelLegend);
     roomNameLabel.setText("No Room Loaded", juce::dontSendNotification);
     roomNameLabel.setFont(juce::FontOptions(14.0f, juce::Font::bold));
-    roomNameLabel.setColour(juce::Label::textColourId, palette::text);
-    roomNameLabel.setColour(juce::Label::backgroundColourId, palette::overlay);
+    roomNameLabel.setColour(juce::Label::textColourId, juce::Colour(token::textPrimary));
+    roomNameLabel.setColour(juce::Label::backgroundColourId, juce::Colour(token::scrim));
     addAndMakeVisible(roomNameLabel);
 
     cameraHintLabel.setFont(juce::FontOptions(11.5f));
-    cameraHintLabel.setColour(juce::Label::textColourId, palette::textLabel);
-    cameraHintLabel.setColour(juce::Label::backgroundColourId, palette::overlay);
+    cameraHintLabel.setColour(juce::Label::textColourId, juce::Colour(token::textSecondary));
+    cameraHintLabel.setColour(juce::Label::backgroundColourId, juce::Colour(token::scrim));
     cameraHintLabel.setJustificationType(juce::Justification::centred);
     cameraHintLabel.setInterceptsMouseClicks(false, false);
     addAndMakeVisible(cameraHintLabel);
@@ -454,8 +454,8 @@ Viewport3DComponent::Viewport3DComponent(const ParameterPointers& paramPointers,
     toolbar.onAddFurniture = [this](const std::string& item) { addFurniture(item); };
     addAndMakeVisible(toolbar);
 
-    changeRoomButton.setColour(juce::TextButton::buttonColourId, palette::viewportButton);
-    changeRoomButton.setColour(juce::TextButton::textColourOffId, palette::text);
+    changeRoomButton.setColour(juce::TextButton::buttonColourId, juce::Colour(token::panelElevated));
+    changeRoomButton.setColour(juce::TextButton::textColourOffId, juce::Colour(token::textPrimary));
     changeRoomButton.onClick = std::move(onChangeRoomRequested);
     addAndMakeVisible(changeRoomButton);
 
@@ -592,8 +592,8 @@ void Viewport3DComponent::rebuildEmitters(const MultiSourceSetup& setup)
     auto scene = std::make_shared<EmitterScene>();
     viewport::EmitterColours colours;
     for (std::size_t g = 0; g < colours.sourceGroups.size(); ++g)
-        colours.sourceGroups[g] = glm::vec4(palette::rgb(palette::argb::sourceGroups[g]), 1.0f);
-    colours.receiver = glm::vec4(palette::rgb(palette::argb::receiver), 1.0f);
+        colours.sourceGroups[g] = glm::vec4(palette::rgb(token::sourceGroups[g]), 1.0f);
+    colours.receiver = glm::vec4(palette::rgb(token::groupReceiver), 1.0f);
     scene->models = viewport::emitterDrawData(setup, shownFloorY, colours).vertices;
     scene->hulls = viewport::emitterHulls(scene->models, viewport::emitterPlacements(setup, shownFloorY));
 
@@ -613,10 +613,10 @@ void Viewport3DComponent::rebuildEmitters(const MultiSourceSetup& setup)
         if (!active)
             continue;
         const int group = layout->slots.empty() ? 0 : std::min<int>(layout->slots[i].group, kMaxSourceGroups - 1);
-        addLine(layout->sources[i], palette::argb::sourceGroups[group]);
+        addLine(layout->sources[i], token::sourceGroups[group]);
     }
     for (const Emitter& receiver : layout->receivers)
-        addLine(receiver, palette::argb::receiver);
+        addLine(receiver, token::groupReceiver);
     scene->layout = std::move(layout);
 
     const std::lock_guard<std::mutex> lock(sceneMutex);
@@ -994,7 +994,7 @@ void Viewport3DComponent::newOpenGLContextCreated()
         std::array<float, 15> ramp {};
         for (size_t i = 0; i < 5; ++i)
         {
-            const auto colour = palette::rgb(palette::argb::levelRamp[i]);
+            const auto colour = palette::rgb(token::levelRamp[i]);
             ramp[i * 3] = colour.r;
             ramp[i * 3 + 1] = colour.g;
             ramp[i * 3 + 2] = colour.b;
@@ -1736,7 +1736,7 @@ void Viewport3DComponent::drawScene(int width, int height)
     glViewport(0, 0, width, height);
     // Review R4b N7: since 14313ae the palette colours of background, wireframe and rays were
     // computed but never set (black background, white wireframe and rays).
-    const glm::vec3 clear = palette::rgb(palette::argb::background);
+    const glm::vec3 clear = palette::rgb(token::bg);
     glClearColor(clear.r, clear.g, clear.b, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glEnable(GL_DEPTH_TEST);
@@ -1840,7 +1840,7 @@ void Viewport3DComponent::drawScene(int width, int height)
             // Subtle wireframe on the surfaces (culled like them).
             glUniformMatrix4fv(uMvpLoc, 1, GL_FALSE, glm::value_ptr(vp));
             glUniformMatrix4fv(uModelLoc, 1, GL_FALSE, glm::value_ptr(identity));
-            const glm::vec3 wire = palette::rgb(palette::argb::roomWireframe);
+            const glm::vec3 wire = palette::rgb(token::roomWireframe);
             glUniform3f(uColorLoc, wire.r, wire.g, wire.b);
             glUniform1f(uAlphaLoc, 0.45f);
             if (wireVao != 0 && wireVertexCount > 0)
@@ -1863,7 +1863,7 @@ void Viewport3DComponent::drawScene(int width, int height)
             const glm::mat4 mvp = vp * model;
             glUniformMatrix4fv(uMvpLoc, 1, GL_FALSE, glm::value_ptr(mvp));
             glUniformMatrix4fv(uModelLoc, 1, GL_FALSE, glm::value_ptr(model));
-            const glm::vec3 colour = palette::rgb(palette::argb::selection);
+            const glm::vec3 colour = palette::rgb(token::selection);
             glUniform3f(uColorLoc, colour.r, colour.g, colour.b);
             glUniform1f(uAlphaLoc, 1.0f);
             GLfloat widths[2] { 1.0f, 1.0f };
@@ -1938,7 +1938,7 @@ void Viewport3DComponent::drawScene(int width, int height)
             glDisable(GL_DEPTH_TEST);
             if (showRays)
             {
-                const glm::vec3 rayColour = palette::rgb(palette::argb::rayPath); // N7, see above
+                const glm::vec3 rayColour = palette::rgb(token::groupReceiver); // N7, see above
                 glUniform3f(uColorLoc, rayColour.r, rayColour.g, rayColour.b);
                 glUniform1f(uAlphaLoc, 0.9f);
                 glUniform1i(uRayModeLoc, 1);

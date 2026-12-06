@@ -671,6 +671,49 @@ TEST_CASE("Generator panel: generating again asks before furniture changes are d
     }
 }
 
+TEST_CASE("Generator panel: generating over a room opened from a file asks once (P5-14)", "[plugin][generator]")
+{
+    PanelFixture f(false);
+    f.processor.setRoomMesh(nowave::RoomPresets::createMesh(nowave::RoomPresetId::Studio), "file", "room.obj");
+    f.panel->reloadFromRoom();
+    REQUIRE(f.processor.getRoomView().block == nowave::RoomEditBlock::roomFile);
+    const auto generation = f.processor.getRoomView().generation;
+
+    int asked = 0;
+    juce::String question;
+    std::function<void(bool)> pending;
+    f.panel->setConfirmFunction(
+        [&](const juce::String& message, std::function<void(bool)> answer)
+        {
+            ++asked;
+            question = message;
+            pending = std::move(answer);
+        });
+
+    f.panel->generate();
+    REQUIRE(asked == 1);
+    CHECK(question.contains("room you opened from a file"));
+    CHECK_FALSE(question.contains(":\\"));
+    CHECK_FALSE(question.contains("room.obj")); // no file name or path in the question
+    CHECK(f.processor.getRoomView().generation == generation); // nothing happens before the answer
+
+    pending(false); // Cancel: the file room stays
+    CHECK(f.processor.getRoomView().generation == generation);
+    CHECK(f.processor.getRoomView().block == nowave::RoomEditBlock::roomFile);
+
+    f.panel->generate(); // asks again after a Cancel
+    REQUIRE(asked == 2);
+    pending(true);
+    CHECK(f.processor.getRoomView().block == nowave::RoomEditBlock::none); // now a generated scene
+    CHECK(f.processor.getRoomView().generation != generation);
+    CHECK(f.panel->getStatusText() == "Room generated.");
+
+    f.type("width", "7"); // once: the room is a scene now, generating asks nothing
+    f.panel->generate();
+    CHECK(asked == 2);
+    CHECK(f.roomScene().room.width == 7.0f);
+}
+
 // === Unsaved changes and following the room =================================================================
 
 TEST_CASE("Generator panel: unsaved changes follow the edits", "[plugin][generator]")

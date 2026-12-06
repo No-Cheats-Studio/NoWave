@@ -13,9 +13,9 @@
 //                      every value against a table, and a local script compares both tables with the
 //                      file. Where the design system has no token, the NoWave extension below says so
 //                      (group colours, P5-Q13; domain colours).
-//   nowave::palette::* the names of the code before phase 5. Their colours are aliases of tokens (or
-//                      domain colours); they stay until P5-14 so that the other packages compile,
-//                      P5-14 checks that no alias is used any more and deletes them.
+//   nowave::palette::* helpers only (level range, 0..1 RGB for OpenGL, the level colour ramp). The
+//                      names of the code before phase 5 (palette::argb::*, palette::text ...) are gone
+//                      since P5-14: every colour is a token.
 //
 // Colour literals belong here and nowhere else (plan invariant 9). Threads: constants only.
 namespace nowave::token
@@ -115,6 +115,9 @@ constexpr uint32_t groupSidechain1 = 0xffa3e635; // group-sidechain-1
 constexpr uint32_t groupSidechain2 = 0xffa78bfa; // group-sidechain-2
 constexpr uint32_t groupSidechain3 = 0xfff87171; // group-sidechain-3
 constexpr uint32_t groupReceiver = 0xff22d3ee;   // group-receiver (= --accent-teal)
+// The four source groups in group order (main input, sidechains 1..3); kMaxSourceGroups (EmitterLayout.h) is 4.
+// Source models and their direction lines take the colour of their group (P4-07), receivers groupReceiver.
+constexpr uint32_t sourceGroups[4] { groupSource, groupSidechain1, groupSidechain2, groupSidechain3 };
 
 // --- NoWave extension: domain colours -----------------------------------------------------------
 constexpr uint32_t groupSourceAlt = 0xfffb923c;           // right channel of the PA speakers (lighter orange)
@@ -131,88 +134,9 @@ constexpr uint32_t levelRamp[5] { accentFillPressed, accent, success, warning, d
 
 namespace nowave::palette
 {
-// Aliases of the names used before phase 5 (P5-14 deletes them once nothing uses them).
-namespace argb
-{
-constexpr uint32_t background = token::bg;
-constexpr uint32_t panel = token::panel;
-constexpr uint32_t surface = token::panel;
-constexpr uint32_t surfaceRaised = token::panelElevated;
-constexpr uint32_t surfaceActive = token::surface3;
-constexpr uint32_t viewportButton = token::panelElevated;
-constexpr uint32_t dropHighlight = token::accentSoft;
-constexpr uint32_t field = token::fieldBg;
-constexpr uint32_t fieldOutline = token::fieldBorder;
-constexpr uint32_t divider = token::borderSoft;
-constexpr uint32_t border = token::border;
-constexpr uint32_t overlay = token::scrim;
-
-constexpr uint32_t textStrong = token::textPrimary;
-constexpr uint32_t text = token::textPrimary;
-constexpr uint32_t textLabel = token::textSecondary;
-constexpr uint32_t textMuted = token::textSecondary;
-constexpr uint32_t textSubtle = token::textDim;
-
-constexpr uint32_t source = token::groupSource;
-constexpr uint32_t sourceAlt = token::groupSourceAlt;
-constexpr uint32_t sourceDirection = token::groupSourceDirection;
-constexpr uint32_t receiver = token::groupReceiver;
-constexpr uint32_t receiverAlt = token::groupReceiverAlt;
-constexpr uint32_t receiverDirection = token::groupReceiverDirection;
-constexpr uint32_t receiverDirectionAlt = token::groupReceiverDirectionAlt;
-constexpr uint32_t accentSky = token::accent;
-constexpr uint32_t accentViolet = token::groupSidechain2;
-constexpr uint32_t error = token::danger;
-
-constexpr uint32_t roomWireframe = token::roomWireframe;
-constexpr uint32_t rayPath = receiver;
-
-// 3D models (P4-07): the parts of tint (1, 1, 1, 1) of a source model and its direction line take
-// the colour of its source group (main input, sidechains 1..3; the marker colours since P3-12),
-// receiver models and their lines take `receiver`. kMaxSourceGroups (EmitterLayout.h) is 4.
-constexpr uint32_t sourceGroupLime = token::groupSidechain1;
-constexpr uint32_t sourceGroups[4] { token::groupSource, token::groupSidechain1, token::groupSidechain2,
-                                     token::groupSidechain3 };
-constexpr uint32_t selection = token::selection; // the selected piece of furniture in edit mode
-constexpr uint32_t warning = token::warning;     // the hint line of the editor (F13a)
-
-// Sound level colour scale, quietest to loudest (shared by the 3D cloud and its legend).
-constexpr uint32_t levelRamp[5] { token::levelRamp[0], token::levelRamp[1], token::levelRamp[2],
-                                  token::levelRamp[3], token::levelRamp[4] };
-} // namespace argb
-
 // Level range mapped onto the colour scale (dB, amplitude based).
 constexpr float kLevelFloorDb = -60.0f;
 constexpr float kLevelCeilingDb = 0.0f;
-
-inline const juce::Colour background { argb::background };
-inline const juce::Colour panel { argb::panel };
-inline const juce::Colour surface { argb::surface };
-inline const juce::Colour surfaceRaised { argb::surfaceRaised };
-inline const juce::Colour surfaceActive { argb::surfaceActive };
-inline const juce::Colour viewportButton { argb::viewportButton };
-inline const juce::Colour dropHighlight { argb::dropHighlight };
-inline const juce::Colour field { argb::field };
-inline const juce::Colour fieldOutline { argb::fieldOutline };
-inline const juce::Colour divider { argb::divider };
-inline const juce::Colour border { argb::border };
-inline const juce::Colour overlay { argb::overlay };
-
-inline const juce::Colour textStrong { argb::textStrong };
-inline const juce::Colour text { argb::text };
-inline const juce::Colour textLabel { argb::textLabel };
-inline const juce::Colour textMuted { argb::textMuted };
-inline const juce::Colour textSubtle { argb::textSubtle };
-
-inline const juce::Colour source { argb::source };
-inline const juce::Colour sourceAlt { argb::sourceAlt };
-inline const juce::Colour receiver { argb::receiver };
-inline const juce::Colour accentSky { argb::accentSky };
-inline const juce::Colour receiverDirectionAlt { argb::receiverDirectionAlt };
-inline const juce::Colour accentViolet { argb::accentViolet };
-inline const juce::Colour error { argb::error };
-inline const juce::Colour selection { argb::selection };
-inline const juce::Colour warning { argb::warning };
 
 // Linear 0..1 RGB for OpenGL uniforms.
 constexpr glm::vec3 rgb(uint32_t colour) noexcept
@@ -228,8 +152,8 @@ inline juce::Colour levelColour(float t) noexcept
     constexpr int stops = 5;
     const float scaled = juce::jlimit(0.0f, 1.0f, t) * static_cast<float>(stops - 1);
     const int index = juce::jmin(static_cast<int>(scaled), stops - 2);
-    return juce::Colour(argb::levelRamp[index])
-        .interpolatedWith(juce::Colour(argb::levelRamp[index + 1]),
+    return juce::Colour(token::levelRamp[index])
+        .interpolatedWith(juce::Colour(token::levelRamp[index + 1]),
                           scaled - static_cast<float>(index));
 }
 } // namespace nowave::palette
