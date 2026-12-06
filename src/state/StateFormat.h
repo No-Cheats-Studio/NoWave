@@ -5,7 +5,7 @@
 // text length, UTF-8 XML, NUL), so hosts and the 0.9.2 reader see the same container.
 //
 // Format 1:
-//   <NOWAVE_STATE stateFormat="1" nowaveVersion="0.9.4" gpuDevice="auto">
+//   <NOWAVE_STATE stateFormat="1" nowaveVersion="1.0.0" gpuDevice="auto">
 //                 optional on the root (P5-04, additive): editorWidth="1280" editorHeight="800"
 //     <PARAM id="gain" value="-6.0"/> ...            the parameter children of the APVTS state
 //     <RoomAudioSettings><Room roomKey="preset|studio" src_x="1.5" .../></RoomAudioSettings>

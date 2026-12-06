@@ -17,15 +17,15 @@ It comes in three forms from one code base:
 - **`NoWave::c` / `NoWave::c_shared`**: a C API (`nw_` prefix) over the engine, as a static and
   a shared library.
 
-> **Status: 0.9.x, on the way to 1.0.** The current version is 0.9.4 (end of phase 4 of the
-> 1.0 roadmap). Interfaces may still change; the C API makes no ABI or API promise before 2.0.
-> Build and tests are verified on Windows. Linux and macOS are set up in CI and in the presets
-> but are not yet verified on real systems. Anything not listed under *Features* is not
-> implemented yet.
+> **Status: version 1.0.0.** Built and tested on Windows. Linux and macOS builds are set up in
+> CI and in the presets, but CI has not run on them yet and the Linux and macOS packages have not
+> been tried on real systems; treat those two platforms as unverified. The optional sidechain
+> inputs have not been tried in real DAWs either (see *Sidechains and hosts*). The C API makes no
+> ABI or API promise before 2.0. Anything not listed under *Features* is not implemented; see
+> *Known limitations* and [`roadmap.md`](roadmap.md).
 
 ## Features
 
-State of phase 4:
 
 - **Raytracing** of the room on a Vulkan GPU or on the CPU. NoWave has its own CPU raytracer
   that mirrors the compute shader, so it also runs on machines without a usable GPU. Vulkan is
@@ -33,7 +33,11 @@ State of phase 4:
 - **Six octave bands** (125 Hz to 4 kHz) for the energy of the simulation. The impulse response
   is synthesised from the band energies with unbiased energy estimators.
 - **Zero-latency convolution** (partitioned FFT with PFFFT) with a lock-free handover of new
-  impulse responses and a 25 ms crossfade.
+  impulse responses. In the plugin, a switch to a new impulse response is a 200 ms crossfade,
+  level-compensated, and every kernel set plays with its own receiver routing while it fades.
+- **Reverb tail**: the raytracer gives the early part of the impulse response; the late reverb
+  continues as a statistical decay with the Eyring decay rate of the room, per band. The maximum
+  number of bounces therefore sets the traced part, not the length of the reverb.
 - **Level-neutral output**: the impulse response is normalised per receiver.
 - **Up to 8 sources and 8 receivers** in the core and the C API. The plugin has a main input
   (mono or stereo) and up to three optional stereo **sidechain inputs**, each a separate source
@@ -49,25 +53,33 @@ State of phase 4:
   ambientCG, CC0, see *License*); the others (glass, linoleum, audience) get a flat colour. Textures
   only change the picture: the simulation uses the acoustic values of the materials.
 - **Edit the furniture in the 3D view**: switch the furniture of a preset or scene room on or off,
-  move, turn and remove single pieces with the mouse, reset them to the generator's layout. The
+  add pieces from the catalogue (*Add...*), move, turn and remove single pieces with the mouse,
+  reset them to the generator's layout. The
   furniture, the sources and the receivers are drawn as 3D models. A hint line shows warnings
   about the room file (for example that its material file lies on a network share and was not loaded).
 - **Room generator**: a regular polygon with 3 to 32 walls, material shares in percent per
   surface with placement rules, furniture, all reproducible from seeds. The presets are scenes
   of this generator.
 - **Scenes**: a JSON format (`nowave-scene`) that stores the parameters of a room, never the
-  geometry. In the plugin editor, **Open Scene...** loads a scene (`.json`) and uses it as the room;
-  the state embeds it.
+  geometry. In the plugin editor you open a scene (`.json`) like a room file: through the Open
+  menu, *Browse* or drag and drop on the start screen; the state embeds it.
 - **Materials**: 24 built-in acoustic materials in 18 classes with absorption and scattering per
   band, a JSON format (`nowave-material`), a user folder for your own materials and an estimate
   of the scattering from height or normal maps (PBR); the scattering of the 20 textured materials
   was estimated from the height maps of their textures.
 - **Device choice**: automatic, a specific GPU or the CPU; a status line shows what ran.
 - **Plugin**: 3D room view with optional ray display, ray density and bounce settings,
-  per-channel EQ, input and output gain, dry/wet.
+  per-channel EQ, input and output gain, dry/wet. The editor has its own look (No Cheats design
+  system, light-on-dark, Space Grotesk and JetBrains Mono) and a free window size from 880 x 560
+  up; the size is part of the plugin state.
+- **Side panels** in the editor: a **Generator** panel (room name, seed, size, floor plan, patch
+  size, material shares per surface, furniture style, density and seed, *Generate*, *Export
+  JSON...*) and a **Material editor** (list of built-in, user and scene materials; create,
+  duplicate, import, export, save and apply; built-in materials are read-only).
 - **Standalone** with its own audio host, a routing matrix and level meters, see below.
 - **`nowave-cli`**: renders audio files through a room without a window, see below.
-- **Versioned plugin state** (format 1) that embeds generated rooms and still reads 0.9.2 states.
+- **Versioned plugin state** (format 1) that embeds generated rooms, your edits and the editor
+  size, and still reads 0.9.2 states.
 - **C API** with a C11 round-trip test.
 - **Library SDK**: an installable CMake package (`find_package(NoWave)`) for Windows, Linux and
   macOS, see below.
@@ -529,8 +541,14 @@ for `nw_engine_set_scene()`; every change makes the build stale. The header
 
 ## Using the plugin
 
-- **Room**: choose a preset or drop or browse for a `.obj` or `.fbx` file. The settings of a
-  custom room are stored per room in the plugin state.
+- **Room**: choose a preset, or drop or browse for a `.obj`, `.fbx` or scene `.json` file on the
+  start screen (the Open menu does the same in the editor). The settings of a custom room are
+  stored per room in the plugin state.
+- **Side panels**: open the *Generator* or the *Material editor* from the rail of the side-panel
+  dock; **Esc** or the close button closes the panel. *Generate* builds the room from the panel and
+  makes it the current room; if you moved or removed furniture, you are asked before it is
+  regenerated. In the Material editor, *Apply* uses the edited material in the
+  current scene and *Save* writes it to your user folder (see *Materials*).
 - **Output / Input**: *Vocal* is a directional single source, *Speaker Box* two sources at
   +/-30 degrees, *PA* two separate stereo speakers. Inputs are a microphone with a selectable
   pattern, two slightly angled ears, or two independent PA microphones.
@@ -581,7 +599,7 @@ the host does not enable stays silent.
 The Standalone application has its own audio host (not the generic JUCE wrapper) with a menu
 bar:
 
-- **Audio**: audio settings, a **routing matrix** from the device inputs to the plugin's 8 input
+- **Audio**: audio settings, a **routing matrix** (also in the dock) from the device inputs to the plugin's 8 input
   channels (main input and sidechains) and from the plugin to the device outputs, and **level
   meters** at the device inputs, the 8 source channels and the outputs.
 - **File**: render an audio file or a batch of files through the current room, save and load
@@ -591,7 +609,9 @@ bar:
 - **ASIO is not supported.** NoWave does not include the ASIO SDK.
 - `NoWave --smoke` starts the host without a window or a device and exits (used by the tests).
 
-The Standalone is functional but not designed yet; the interface follows in a later phase.
+The editor is the same as in the plugin, with a banner above it while the inputs are muted
+(**Unmute** switches them on) and the routing matrix and meters in the side-panel dock. The window
+can be resized from 880 x 560 up to 3840 x 2160, and the start size fits your display.
 
 ## Command line: `nowave-cli`
 
@@ -659,9 +679,36 @@ from Homebrew) it runs on the CPU.
   and 126 MB at 192 kHz** per instance. Impulse responses and kernels come on top; their size
   depends on the room and is limited by the memory budget.
 - **State.** The plugin state has a version (`stateFormat`, now 1) and embeds generated rooms.
-  It reads states of NoWave 0.9.2, always saves format 1 and loads a state of a newer format as
-  far as it understands it, with a warning in the log. Older versions may not read a state you
-  saved with 0.9.4.
+  It reads states of NoWave 0.9.2 and later, always saves format 1 and loads a state of a newer
+  format as far as it understands it, with a warning in the log. Older versions may not read a
+  state you saved with 1.0.0.
+- **RAM for large room files.** Opening a room file near the limit of 1 million triangles needs
+  about **1.2 GiB** of RAM at the peak (measured: 1185 MiB for the process, plus about 350 MiB of
+  video memory, 5.6 ms per frame in the 3D view).
+- **Fonts and textures.** The editor embeds Space Grotesk and JetBrains Mono (SIL Open Font
+  License 1.1) and 20 colour maps from ambientCG (CC0 1.0), see *License*. `nowave-cli` carries
+  neither.
+- **Platforms.** Built and tested on Windows. Linux and macOS builds come from CI, which has not
+  run yet; the OpenGL view (textures, furniture models) and the POSIX code paths are unverified
+  there.
+
+## Known limitations
+
+- **Linux and macOS are unverified.** CI and the packages for both have not run on real systems
+  yet, and nobody has tried the plugin in a real DAW. The sidechain inputs and the Standalone's
+  live audio I/O are untested on real hardware, as is a window move between monitors with
+  different DPI.
+- **A single late echo at high bounce counts.** With a high number of bounces (for example 16 in
+  the concert hall) a specular path can show up as one echo late in the tail (about 470 ms
+  there). Lower *Max bounces* or add rays if you hear it. A fix is planned after 1.0.
+- **Level while a source moves.** The next impulse response of a moving source takes effect after
+  the crossfade (200 ms in the plugin); a shorter fade per kernel set is planned after 1.0.
+- **Large room files.** See *RAM for large room files*; reducing the load peak is planned.
+- **Materials.** There is no delete button and no *open folder* button for your own materials
+  yet, and importing a material from a height or normal map (PBR) is available in the library and
+  the C API but not in the editor. The scattering of textiles is an estimate.
+- **ASIO** is not supported in the Standalone.
+- **Not implemented:** a limiter on the output, and any promise for the C API before 2.0.
 
 ## Security notes
 
@@ -678,7 +725,7 @@ and structure before they are parsed.
 ## Releases
 
 *Actions, Build and publish release, Run workflow* builds for Windows, Linux and macOS. The tag
-(for example `v0.9.4`, also `v0.9.4-rc1`) must match the project version in `CMakeLists.txt`.
+(for example `v1.0.0`, also `v1.0.0-rc1`) must match the project version in `CMakeLists.txt`.
 The workflow publishes:
 
 - Windows: a ZIP, an installer (`.exe`) and an SDK ZIP.
@@ -699,7 +746,9 @@ packages it is used in, is listed in [`packaging/THIRD_PARTY.txt`](packaging/THI
 SheenBidi, GLEW with Mesa and Khronos notices), MoltenVK with the components inside it (cereal,
 SPIRV-Cross, SPIRV-Tools, SPIRV-Headers), Vulkan-Headers, volk, PFFFT, glm, tinyobjloader, ufbx,
 nlohmann/json and the notice for the pyroomacoustics data (MIT) behind the built-in absorption
-values. The 20 textures in the 3D view are colour maps from [ambientCG](https://ambientcg.com)
+values. The editor embeds two font families under the **SIL Open Font License 1.1**, **Space
+Grotesk** (Medium, Bold) and **JetBrains Mono** (Regular, Medium), unmodified; their licence texts
+are `packaging/licenses/SpaceGrotesk-OFL.txt` and `packaging/licenses/JetBrainsMono-OFL.txt`. The 20 textures in the 3D view are colour maps from [ambientCG](https://ambientcg.com)
 under **CC0 1.0** (public domain dedication, no attribution required; the legal code is
 `packaging/licenses/CC0-1.0.txt`, the list and the download pins are in
 `resources/textures/manifest.json`). The 3D models of furniture, sources and receivers are
@@ -708,6 +757,7 @@ repository are in `packaging/licenses/`.
 
 ## About
 
-NoWave is a product of [No Cheats](https://no-cheats.de).
+NoWave is a product of [No Cheats](https://no-cheats.de). Maintainer contact:
+contact@no-cheats.de.
 
 **Development:** The project was developed with the support of **ChatGPT Luna 6**.
