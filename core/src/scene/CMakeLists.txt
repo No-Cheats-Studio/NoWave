@@ -2,6 +2,7 @@
 # presets in nowave_generator (phase 2). Imported material names are matched against the built-in
 # material library (ImportedMaterial.h). PathPolicy decides which paths from foreign data may be
 # opened (plugin states, OBJ mtllib); the loaders open a path as it is (Windows: wide APIs).
+# RoomStatistics (private, P5-07b): volume, surface, mean absorption and Eyring time of a mesh.
 
 set(NOWAVE_SCENE_PUBLIC_DIR "${NoWave_SOURCE_DIR}/core/include/nowave/scene")
 
@@ -17,6 +18,8 @@ add_library(nowave_scene STATIC
     ObjSceneLoader.h
     PathPolicy.cpp
     RoomMesh.cpp
+    RoomStatistics.cpp
+    RoomStatistics.h
     SceneFileLoader.cpp
     SceneLoadSupport.h
 )

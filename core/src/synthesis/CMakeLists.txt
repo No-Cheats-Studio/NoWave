@@ -11,6 +11,8 @@ add_library(nowave_synthesis STATIC
     LevelNormalizer.cpp
     OctaveFilterBank.cpp
     OctaveFilterBank.h
+    ReceiverDecorrelation.cpp
+    ReceiverDecorrelation.h
 )
 set_target_properties(nowave_synthesis PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

@@ -1,12 +1,14 @@
 #include <nowave/synthesis/IrSynthesizer.h>
 
 #include "synthesis/OctaveFilterBank.h"
+#include "synthesis/ReceiverDecorrelation.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <numbers>
+#include <utility>
 
 namespace nowave
 {
@@ -171,10 +173,18 @@ void fitEnergy(std::vector<float>& y, const std::vector<double>& target, int blo
     }
 }
 
-std::vector<float> synthesizeBandWith(OctaveFilterBank& bank, const EnergyResponse& energy, int source,
-                                      int receiver, int band, const SynthesisSettings& settings, int length)
+int fitBlockSamples(int band, const SynthesisSettings& settings)
 {
-    const auto variance = sampleVariance(energy, source, receiver, band, settings.sampleRate, length);
+    const double blockSeconds = kFitBlockSeconds[static_cast<std::size_t>(band)];
+    return static_cast<int>(std::lround(blockSeconds * settings.sampleRate));
+}
+
+/** One band of one path, fitted to its histogram; `variance` receives the target per sample (for a refit). */
+std::vector<float> synthesizeBandWith(OctaveFilterBank& bank, const EnergyResponse& energy, int source,
+                                      int receiver, int band, const SynthesisSettings& settings, int length,
+                                      std::vector<double>& variance)
+{
+    variance = sampleVariance(energy, source, receiver, band, settings.sampleRate, length);
 
     // Uniform noise with unit variance (no libm, identical on every platform).
     SplitMix64 rng { pathSeed(settings.seed, source, receiver, band) };
@@ -190,20 +200,55 @@ std::vector<float> synthesizeBandWith(OctaveFilterBank& bank, const EnergyRespon
     std::vector<float> y(x.size());
     bank.apply(band, x, y);
 
-    const double blockSeconds = kFitBlockSeconds[static_cast<std::size_t>(band)];
-    fitEnergy(y, variance, static_cast<int>(std::lround(blockSeconds * settings.sampleRate)), settings);
+    fitEnergy(y, variance, fitBlockSamples(band, settings), settings);
     return y;
+}
+
+/**
+ * The band signals of source k at all receivers, each fitted to its histogram and decorrelated
+ * from the others (P5-07c). One pass of decorrelateReceivers is not enough: its weights follow
+ * the early, strong part of the band, so the quiet late part, where the receivers are correlated
+ * differently, can rise by up to 1 / (1 - rho^2) (two receivers) and the decay bends. Hence fit,
+ * decorrelate, fit again and decorrelate the small remainder: measured against the plain fit, the
+ * second pass adds at most 0.12 dB to the energy of a 10 ms window (one pass: up to 2.0 dB) and
+ * the receivers end uncorrelated to 1e-8. A single active receiver keeps exactly the samples of
+ * the plain fit. Empty if the synthesis was cancelled on the way.
+ */
+std::vector<std::vector<float>> synthesizeSourceBand(OctaveFilterBank& bank, const EnergyResponse& energy,
+                                                     int source, int band, const SynthesisSettings& settings,
+                                                     int length)
+{
+    std::vector<std::vector<float>> signals(static_cast<std::size_t>(std::max(energy.numReceivers, 0)));
+    std::vector<std::vector<double>> variance(signals.size());
+    for (std::size_t m = 0; m < signals.size(); ++m)
+    {
+        if (cancelled(settings))
+            return {};
+        signals[m] = synthesizeBandWith(bank, energy, source, static_cast<int>(m), band, settings, length, variance[m]);
+    }
+    if (!cancelled(settings) && decorrelateReceivers(signals))
+    {
+        for (std::size_t m = 0; m < signals.size(); ++m)
+            fitEnergy(signals[m], variance[m], fitBlockSamples(band, settings), settings);
+        decorrelateReceivers(signals);
+    }
+    if (cancelled(settings))
+        return {};
+    return signals;
 }
 } // namespace
 
 std::vector<float> synthesizeBand(const EnergyResponse& energy, int source, int receiver, int band,
                                   const SynthesisSettings& settings)
 {
+    if (source < 0 || source >= energy.numSources || receiver < 0 || receiver >= energy.numReceivers || band < 0
+        || band >= kBandCount)
+        return {};
     OctaveFilterBank bank(settings.sampleRate);
-    auto y = synthesizeBandWith(bank, energy, source, receiver, band, settings, resolveLength(energy, settings));
-    if (cancelled(settings))
-        y.clear();
-    return y;
+    auto signals = synthesizeSourceBand(bank, energy, source, band, settings, resolveLength(energy, settings));
+    if (cancelled(settings) || signals.empty())
+        return {};
+    return std::move(signals[static_cast<std::size_t>(receiver)]);
 }
 
 ImpulseResponseSet synthesizeIr(const EnergyResponse& energy, const SynthesisSettings& settings)
@@ -218,20 +263,28 @@ ImpulseResponseSet synthesizeIr(const EnergyResponse& energy, const SynthesisSet
     irs.resize(energy.numReceivers, energy.numSources, length);
     OctaveFilterBank bank(settings.sampleRate);
 
-    for (int m = 0; m < energy.numReceivers; ++m)
+    // Source by source: the receivers of a source are decorrelated per band (P5-07c). Every path
+    // still adds its bands in order 0..5 and then the direct sound, so one receiver gives the very
+    // same samples as before.
+    for (int k = 0; k < energy.numSources; ++k)
     {
-        for (int k = 0; k < energy.numSources; ++k)
+        for (int band = 0; band < kBandCount; ++band)
         {
-            float* out = irs.path(m, k);
-            for (int band = 0; band < kBandCount; ++band)
+            const auto signals = synthesizeSourceBand(bank, energy, k, band, settings, length);
+            if (cancelled(settings) || signals.empty())
+                return ImpulseResponseSet {};
+            for (int m = 0; m < energy.numReceivers; ++m)
             {
-                if (cancelled(settings))
-                    return ImpulseResponseSet {};
-                const auto y = synthesizeBandWith(bank, energy, k, m, band, settings, length);
+                float* out = irs.path(m, k);
+                const std::vector<float>& y = signals[static_cast<std::size_t>(m)];
                 for (int n = 0; n < length; ++n)
                     out[n] += y[static_cast<std::size_t>(n)];
             }
+        }
 
+        for (int m = 0; m < energy.numReceivers; ++m)
+        {
+            float* out = irs.path(m, k);
             const DirectPath& direct = energy.directAt(k, m);
             if (direct.visible && direct.energy > 0.0f)
             {

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "engine/AudioPath.h"
+#include "scene/RoomStatistics.h"
 
 #include <nowave/EnergyResponse.h>
 #include <nowave/ImpulseResponseSet.h>
@@ -173,6 +174,8 @@ private:
     std::unique_ptr<RaytraceBackend> backend;
     std::uint64_t appliedDeviceGeneration = 0;    // device wish the backend (or the last pass) used
     std::shared_ptr<const RoomMesh> sceneOnBackend;
+    std::shared_ptr<const RoomMesh> statisticsScene; // scene of roomStatistics (P5-07b late decay)
+    RoomStatistics sceneStatistics;
     std::optional<SimulationInputs> lastTraced;
     std::shared_ptr<const EnergyResponse> energy; // cached for the resynthesis at a new rate
     std::vector<SourceSlot> energySlots;          // slots of the inputs `energy` was traced for

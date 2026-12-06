@@ -1,6 +1,9 @@
 // RT60 diagnosis of the furnished presets (phase-5 plan P5-07, decision P4-12-5). Registered by
 // P5-01; P5-07 adds the hidden case [.rt60diag] (hypotheses H1-H5, report phase-5-rt60.md).
 // Hidden: runs only on request (`nowave_tests_engine "[.rt60diag]"`, about 40 s Release).
+// P5-07b (decision P5-Q11 A2) adds the registered cases [engine][rt60] at the end: the room
+// statistics behind the statistical late decay (scene/RoomStatistics.h) and the engine T30 of the
+// five furnished presets at the default bounces within +-20 % of Eyring V1 (garage informative).
 //
 // Per preset:
 // - engine: Engine::simulate() on the CPU (default emitters = the preset's keep-clear positions,
@@ -34,6 +37,7 @@
 #include <nowave/synthesis/IrSynthesizer.h>
 
 #include "SimTestScenes.h"
+#include "scene/RoomStatistics.h"
 #include "support/Schroeder.h"
 #include "support/Shoebox.h"
 
@@ -45,13 +49,16 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rt60diag
@@ -80,81 +87,11 @@ std::string env(const char* name)
 }
 
 // ------------------------------------------------------------------ octave filter (IIR)
-struct Biquad
-{
-    double a1 = 0.0, a2 = 0.0; // b = {1, 0, -1} for every section
-};
-
-struct OctaveFilter
-{
-    std::array<Biquad, 4> sections {};
-    double gain = 1.0;
-};
-
-/** Digital Butterworth band pass of order 2 x 4 between centre/sqrt2 and centre*sqrt2 (bilinear,
- *  prewarped), the design of scipy.signal.butter(4, [lo, hi], 'band'). */
-OctaveFilter octaveFilter(double centre, double rate)
-{
-    constexpr int kOrder = 4;
-    const double fs2 = 2.0 * rate;
-    const double wl = fs2 * std::tan(std::numbers::pi * centre / std::numbers::sqrt2 / rate);
-    const double wh = fs2 * std::tan(std::numbers::pi * centre * std::numbers::sqrt2 / rate);
-    const double bw = wh - wl;
-    const double w0sq = wl * wh;
-    std::complex<double> denominator = 1.0;
-    std::vector<std::complex<double>> upper;
-    for (int k = 0; k < kOrder; ++k)
-    {
-        const std::complex<double> p =
-            std::polar(1.0, std::numbers::pi * (2.0 * k + kOrder + 1) / (2.0 * kOrder));
-        const std::complex<double> a = p * (bw / 2.0);
-        const std::complex<double> d = std::sqrt(a * a - w0sq);
-        for (const std::complex<double> s : { a + d, a - d })
-        {
-            denominator *= (fs2 - s);
-            const std::complex<double> z = (fs2 + s) / (fs2 - s);
-            if (z.imag() > 0.0)
-                upper.push_back(z);
-        }
-    }
-    OctaveFilter filter;
-    filter.gain = std::real(std::pow(bw, kOrder) * std::pow(fs2, kOrder) / denominator);
-    for (std::size_t i = 0; i < upper.size() && i < filter.sections.size(); ++i)
-        filter.sections[i] = Biquad { -2.0 * upper[i].real(), std::norm(upper[i]) };
-    return filter;
-}
-
-double magnitude(const OctaveFilter& filter, double frequency, double rate)
-{
-    const std::complex<double> z1 = std::polar(1.0, -2.0 * std::numbers::pi * frequency / rate);
-    std::complex<double> h = filter.gain;
-    for (const Biquad& s : filter.sections)
-        h *= (1.0 - z1 * z1) / (1.0 + s.a1 * z1 + s.a2 * z1 * z1);
-    return std::abs(h);
-}
-
+// test::octaveBand (support/Schroeder): digital Butterworth band pass of order 2 x 4 between
+// centre/sqrt2 and centre*sqrt2 (bilinear, prewarped), the design of scipy.signal.butter(4, band).
 std::vector<float> bandFilter(std::span<const float> x, double centre, double rate)
 {
-    const OctaveFilter filter = octaveFilter(centre, rate);
-    std::vector<double> y(x.begin(), x.end());
-    for (double& v : y)
-        v *= filter.gain;
-    for (const Biquad& s : filter.sections)
-    {
-        double z1 = 0.0, z2 = 0.0; // transposed direct form II
-        for (double& v : y)
-        {
-            const double in = v;
-            const double out = in + z1;
-            z1 = z2 - s.a1 * out;
-            z2 = -in - s.a2 * out;
-            v = out;
-        }
-    }
-    std::vector<float> result(y.size());
-    for (std::size_t i = 0; i < y.size(); ++i)
-        result[i] = static_cast<float>(y[i]);
-    return result;
+    return test::octaveBand(x, centre, rate);
 }
 
 // ------------------------------------------------------------------ decay values
@@ -623,18 +560,19 @@ BuiltScene buildPreset(RoomPresetId id, bool furnished)
 }
 } // namespace rt60diag
 
-TEST_CASE("RT60 diagnosis: octave filter of the diagnosis matches the Butterworth design", "[engine][.rt60diag]")
+// Registered since P5-07b (the filter moved to support/Schroeder and serves the [rt60] cases).
+TEST_CASE("RT60: the IIR octave filter of the RT60 tests matches the Butterworth design", "[engine][rt60]")
 {
     using namespace rt60diag;
     for (const double centre : kOctaves)
     {
-        const OctaveFilter filter = octaveFilter(centre, kRate);
+        const test::OctaveBandFilter filter = test::octaveBandFilter(centre, kRate);
         INFO("centre " << centre);
-        CHECK(std::abs(magnitude(filter, centre, kRate) - 1.0) < 0.02);
-        CHECK(std::abs(magnitude(filter, centre / std::numbers::sqrt2, kRate) - std::numbers::sqrt2 / 2.0) < 0.02);
-        CHECK(std::abs(magnitude(filter, centre * std::numbers::sqrt2, kRate) - std::numbers::sqrt2 / 2.0) < 0.02);
-        CHECK(magnitude(filter, centre * 4.0, kRate) < 0.01);
-        CHECK(magnitude(filter, centre / 4.0, kRate) < 0.01);
+        CHECK(std::abs(filter.magnitude(centre, kRate) - 1.0) < 0.02);
+        CHECK(std::abs(filter.magnitude(centre / std::numbers::sqrt2, kRate) - std::numbers::sqrt2 / 2.0) < 0.02);
+        CHECK(std::abs(filter.magnitude(centre * std::numbers::sqrt2, kRate) - std::numbers::sqrt2 / 2.0) < 0.02);
+        CHECK(filter.magnitude(centre * 4.0, kRate) < 0.01);
+        CHECK(filter.magnitude(centre / 4.0, kRate) < 0.01);
     }
 }
 
@@ -787,5 +725,280 @@ TEST_CASE("RT60 diagnosis: raytraced T30 of the furnished presets against Eyring
         INFO(v.preset << ": T30 " << v.t500 << " / " << v.t1k << " s, Eyring " << v.e500 << " / " << v.e1k << " s");
         CHECK(std::abs(v.t500 / v.e500 - 1.0) <= 0.15);
         CHECK(std::abs(v.t1k / v.e1k - 1.0) <= 0.15);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Registered (P5-07b, decision P5-Q11 A2): the engine continues the late decay with the Eyring
+// rate of the scene, so the product path reaches Eyring at the default bounces.
+
+namespace rt60diag
+{
+constexpr double kRt60Tolerance = 0.20; // prototype at most 12 %, synthesis spread (H7) up to 10 %
+
+/** T30 of the engine IR at 500 Hz and 1 kHz (IIR octave filter as the diagnosis). */
+std::pair<double, double> engineT30(const std::shared_ptr<const RoomMesh>& mesh, int bounces, double* seconds = nullptr)
+{
+    const std::vector<float> ir = engineIr(mesh, bounces);
+    if (seconds != nullptr)
+        *seconds = static_cast<double>(ir.size()) / kRate;
+    return { decayOf(bandFilter(ir, 500.0, kRate), kRate).t30, decayOf(bandFilter(ir, 1000.0, kRate), kRate).t30 };
+}
+
+/** The continuation of the engine for a mesh (as SimulationLoop: Eyring of the room statistics). */
+DecayContinuation sceneContinuation(const RoomMesh& mesh)
+{
+    const RoomStatistics room = roomStatistics(mesh);
+    DecayContinuation c;
+    c.t60Seconds = eyringReverbTimes(room, kDefaultSpeedOfSound);
+    c.meanFreeTimeSeconds = meanFreePath(room) / kDefaultSpeedOfSound;
+    return c;
+}
+
+/**
+ * Level step where the continuation starts, path (0, 0): energy of the first tau of continued
+ * bins against the last tau of traced bins of the fit window, corrected by the Eyring decay over
+ * tau, in dB (0 = the continuation goes on at the level of the traced decay). The window end
+ * follows continueDecay (IrLength.h).
+ */
+double continuationStepDb(const EnergyResponse& traced, const EnergyResponse& continued, int band,
+                          const DecayContinuation& c)
+{
+    const double dt = traced.binSeconds;
+    const double tau = c.meanFreeTimeSeconds;
+    const double lastOrder = std::max(traced.bounces - 3.0, 0.5 * traced.bounces);
+    const double firstOrder = std::max(lastOrder - 2.0, 0.0);
+    const auto binAt = [&](double seconds) { return static_cast<int>(std::ceil(seconds / dt - 0.5)); };
+    const float* before = traced.histogram(0, 0, band);
+    int firstEnergy = 0;
+    while (firstEnergy < traced.numBins && !(before[firstEnergy] > 0.0f))
+        ++firstEnergy;
+    const int span = std::max(binAt(lastOrder * tau) - binAt(firstOrder * tau), kMinFitBins);
+    const int to = std::max(binAt(lastOrder * tau) - span, firstEnergy) + span;
+    const int width = std::max(kMinFitBins, static_cast<int>(std::lround(tau / dt)));
+    double tracedEnergy = 0.0, continuedEnergy = 0.0;
+    for (int j = 0; j < width; ++j)
+    {
+        tracedEnergy += before[to - width + j];
+        continuedEnergy += continued.energyAt(0, 0, band, to + j);
+    }
+    return 10.0 * std::log10(continuedEnergy / tracedEnergy)
+           + 60.0 * width * dt / c.t60Seconds[static_cast<std::size_t>(band)];
+}
+} // namespace rt60diag
+
+namespace rt60diag
+{
+/** Box (min .. min + size) of 12 triangles, wound so that the normals point inwards (a room
+ *  shell) or outwards (a furniture hull, normals into the air). test::makeShoeboxMesh winds the
+ *  opposite walls alike (the raytracer is two-sided), so the winding is set here per triangle. */
+RoomMesh boxMesh(glm::vec3 min, const test::Shoebox& box, bool inwards, float absorption = 0.2f)
+{
+    RoomMesh mesh = test::makeShoeboxMesh(box, test::uniformMaterial(absorption, 0.1f));
+    const glm::vec3 centre = 0.5f * glm::vec3(box.sizeX, box.sizeY, box.sizeZ);
+    for (Triangle& t : mesh.triangles)
+    {
+        const glm::vec3& a = mesh.vertices[t.i0].position;
+        const glm::vec3 n = glm::cross(mesh.vertices[t.i1].position - a, mesh.vertices[t.i2].position - a);
+        if ((glm::dot(n, centre - a) > 0.0f) != inwards)
+            std::swap(t.i1, t.i2);
+    }
+    for (Vertex& v : mesh.vertices)
+        v.position += min;
+    mesh.recomputeBounds();
+    return mesh;
+}
+
+/** `part` appended to `mesh` (same material table), without the faces at y = min.y if asked. */
+void append(RoomMesh& mesh, const RoomMesh& part, bool withBottom = true)
+{
+    const auto offset = static_cast<std::uint32_t>(mesh.vertices.size());
+    mesh.vertices.insert(mesh.vertices.end(), part.vertices.begin(), part.vertices.end());
+    for (const Triangle& t : part.triangles)
+    {
+        const float bottom = part.bounds.min.y;
+        if (!withBottom && part.vertices[t.i0].position.y == bottom && part.vertices[t.i1].position.y == bottom
+            && part.vertices[t.i2].position.y == bottom)
+            continue;
+        mesh.triangles.push_back({ t.i0 + offset, t.i1 + offset, t.i2 + offset, t.materialId });
+    }
+    mesh.recomputeBounds();
+}
+} // namespace rt60diag
+
+TEST_CASE("RT60: room statistics of a closed shoebox, reversed, welded, open and mixed ones", "[engine][rt60]")
+{
+    using namespace rt60diag;
+    const test::Shoebox box { 6.0f, 4.0f, 5.0f };
+    const RoomMesh closed = boxMesh(glm::vec3(0.0f), box, true);
+    const RoomStatistics room = roomStatistics(closed);
+    CHECK(room.closed);
+    CHECK(std::abs(room.volume - 120.0) < 1e-6);
+    CHECK(std::abs(room.surface - 148.0) < 1e-6);
+    for (const double alpha : room.meanAbsorption)
+        CHECK(std::abs(alpha - 0.2) < 1e-6);
+    CHECK(std::abs(meanFreePath(room) - 4.0 * 120.0 / 148.0) < 1e-9);
+    for (const double t : eyringReverbTimes(room, 343.0))
+        CHECK(std::abs(t / test::eyringRt60(120.0, 148.0, 0.2) - 1.0) < 1e-3);
+
+    // Wound the other way (normals outwards): the same room.
+    const RoomStatistics outwards = roomStatistics(boxMesh(glm::vec3(0.0f), box, false));
+    CHECK(outwards.closed);
+    CHECK(std::abs(outwards.volume - 120.0) < 1e-6);
+
+    // Every triangle with its own vertices: welded by position, the same room.
+    RoomMesh loose;
+    loose.materials = closed.materials;
+    for (const Triangle& t : closed.triangles)
+    {
+        const auto first = static_cast<std::uint32_t>(loose.vertices.size());
+        for (const std::uint32_t i : { t.i0, t.i1, t.i2 })
+            loose.vertices.push_back(closed.vertices[i]);
+        loose.triangles.push_back({ first, first + 1, first + 2, 0 });
+    }
+    loose.recomputeBounds();
+    const RoomStatistics welded = roomStatistics(loose);
+    CHECK(welded.closed);
+    CHECK(std::abs(welded.volume - 120.0) < 1e-6);
+
+    // Mixed winding: one triangle flipped, or test::makeShoeboxMesh (opposite walls alike): not
+    // closed, so the engine keeps the traced decay for such meshes.
+    RoomMesh flipped = closed;
+    std::swap(flipped.triangles[0].i1, flipped.triangles[0].i2);
+    CHECK_FALSE(roomStatistics(flipped).closed);
+    CHECK_FALSE(roomStatistics(test::makeShoeboxMesh(box, test::uniformMaterial(0.2f, 0.1f))).closed);
+
+    // Ceiling removed: not closed, no volume, no statistical decay.
+    RoomMesh open = closed;
+    std::erase_if(open.triangles, [&](const Triangle& t) {
+        return open.vertices[t.i0].position.y == box.sizeY && open.vertices[t.i1].position.y == box.sizeY
+               && open.vertices[t.i2].position.y == box.sizeY;
+    });
+    REQUIRE(open.triangles.size() == 10);
+    const RoomStatistics roof = roomStatistics(open);
+    CHECK_FALSE(roof.closed);
+    CHECK(roof.volume == 0.0);
+    CHECK(meanFreePath(roof) == 0.0);
+    for (const double t : eyringReverbTimes(roof, 343.0))
+        CHECK(t == 0.0);
+
+    // Furniture: a closed 1 m cube takes its volume off (either winding); a cube without its
+    // bottom face (as the generator's furniture) is open and counts for the surface only; a closed
+    // cube in an open room is no shell (it does not span the mesh).
+    const test::Shoebox cube { 1.0f, 1.0f, 1.0f };
+    for (const bool inwards : { false, true })
+    {
+        RoomMesh furnished = closed;
+        append(furnished, boxMesh(glm::vec3(1.0f, 0.0f, 1.0f), cube, inwards));
+        const RoomStatistics r = roomStatistics(furnished);
+        CHECK(r.closed);
+        CHECK(std::abs(r.volume - 119.0) < 1e-6);
+        CHECK(std::abs(r.surface - 154.0) < 1e-6);
+    }
+    RoomMesh bottomless = closed;
+    append(bottomless, boxMesh(glm::vec3(1.0f, 0.0f, 1.0f), cube, false), false);
+    const RoomStatistics r = roomStatistics(bottomless);
+    CHECK(r.closed);
+    CHECK(std::abs(r.volume - 120.0) < 1e-6);
+    CHECK(std::abs(r.surface - 153.0) < 1e-6);
+    RoomMesh openWithCube = open;
+    append(openWithCube, boxMesh(glm::vec3(1.0f, 0.0f, 1.0f), cube, false));
+    CHECK_FALSE(roomStatistics(openWithCube).closed);
+
+    // A triangle with a non-finite vertex or an index out of range is skipped.
+    RoomMesh broken = closed;
+    broken.vertices.push_back(Vertex { glm::vec3(std::numeric_limits<float>::quiet_NaN()), glm::vec3(0.0f, 1.0f, 0.0f) });
+    broken.triangles.push_back({ 0, 1, static_cast<std::uint32_t>(broken.vertices.size() - 1), 0 });
+    broken.triangles.push_back({ 0, 1, 999u, 0 });
+    const RoomStatistics skipped = roomStatistics(broken);
+    CHECK(skipped.closed);
+    CHECK(std::abs(skipped.volume - 120.0) < 1e-6);
+
+    // Absorption 0 or 1 has no Eyring decay; an empty mesh has nothing.
+    CHECK(eyringReverbTimes(roomStatistics(boxMesh(glm::vec3(0.0f), box, true, 0.0f)), 343.0)[2] == 0.0);
+    CHECK(eyringReverbTimes(roomStatistics(boxMesh(glm::vec3(0.0f), box, true, 1.0f)), 343.0)[2] == 0.0);
+    const RoomStatistics empty = roomStatistics(RoomMesh {});
+    CHECK_FALSE(empty.closed);
+    CHECK(empty.surface == 0.0);
+}
+
+TEST_CASE("RT60: room statistics of the furnished presets match the Eyring inputs of the diagnosis", "[engine][rt60]")
+{
+    using namespace rt60diag;
+    for (const RoomPresetId preset : { RoomPresetId::Studio, RoomPresetId::LivingRoom, RoomPresetId::Classroom,
+                                       RoomPresetId::ConcertHall, RoomPresetId::GlassAtrium, RoomPresetId::ParkingGarage })
+    {
+        const BuiltScene built = buildPreset(preset, true);
+        const RoomStatistics room = roomStatistics(*built.mesh);
+        const Eyring v1 = eyringV1(*built.mesh);
+        const Eyring v2 = eyringV2(built);
+        const RoomBandValues t60 = eyringReverbTimes(room, kDefaultSpeedOfSound);
+        std::printf("rt60 statistics %d: V %.1f (V1 %.1f, V2 %.1f) m3, S %.1f m2, Eyring %.3f / %.3f s (V1 %.3f / %.3f s)\n",
+                    static_cast<int>(preset), room.volume, v1.volume, v2.volume, room.surface, t60[2], t60[3], v1.t500,
+                    v1.t1k);
+        INFO("preset " << static_cast<int>(preset));
+        CHECK(room.closed);
+        // Between the air volume (V2) and the shell volume (V1): the generator's furniture is open
+        // (no bottom face) and stays in; closed parts come off.
+        CHECK(room.volume >= v2.volume);
+        CHECK(room.volume <= v1.volume * (1.0 + 1e-6));
+        CHECK(std::abs(room.surface / v1.surface - 1.0) <= 1e-6);
+        CHECK(std::abs(t60[2] / v1.t500 - 1.0) <= 0.03);
+        CHECK(std::abs(t60[3] / v1.t1k - 1.0) <= 0.03);
+    }
+}
+
+TEST_CASE("RT60: engine T30 of the furnished presets at the default bounces lies within +-20 % of Eyring",
+          "[engine][rt60]")
+{
+    using namespace rt60diag;
+    const std::array<std::pair<RoomPresetId, const char*>, 6> presets {
+        std::pair { RoomPresetId::Studio, "studio" },
+        std::pair { RoomPresetId::LivingRoom, "living_room" },
+        std::pair { RoomPresetId::Classroom, "classroom" },
+        std::pair { RoomPresetId::ConcertHall, "concert_hall" },
+        std::pair { RoomPresetId::GlassAtrium, "glass_atrium" },
+        std::pair { RoomPresetId::ParkingGarage, "parking_garage" }, // informative
+    };
+    for (const auto& [preset, key] : presets)
+    {
+        const BuiltScene built = buildPreset(preset, true);
+        const Eyring v1 = eyringV1(*built.mesh);
+        double seconds = 0.0;
+        const auto [t500, t1k] = engineT30(built.mesh, kDefaultRayBounces, &seconds);
+        std::printf("rt60 engine %-14s: T30 %.3f / %.3f s, Eyring V1 %.3f / %.3f s (%+.0f / %+.0f %%), IR %.2f s\n", key,
+                    t500, t1k, v1.t500, v1.t1k, (t500 / v1.t500 - 1.0) * 100.0, (t1k / v1.t1k - 1.0) * 100.0, seconds);
+        if (preset == RoomPresetId::ParkingGarage)
+            continue;
+        INFO(key << ": T30 " << t500 << " / " << t1k << " s, Eyring V1 " << v1.t500 << " / " << v1.t1k << " s");
+        CHECK(std::abs(t500 / v1.t500 - 1.0) <= kRt60Tolerance);
+        CHECK(std::abs(t1k / v1.t1k - 1.0) <= kRt60Tolerance);
+    }
+}
+
+// Over the fit window (the last two mean free times) the continuation carries the traced energy by
+// construction. Measured over one mean free time on each side, the product histograms (1024 rays,
+// receiver 0.2 m) scatter by a few dB because single specular sphere hits carry much of the energy
+// (H6); a fit over [2, K] tau (plan draft 5.3) put the studio +11 dB and the classroom -7 dB off.
+TEST_CASE("RT60: the continuation of the furnished presets starts at the level of the traced decay", "[engine][rt60]")
+{
+    using namespace rt60diag;
+    constexpr double kMaxStepDb = 6.0;
+    for (const RoomPresetId preset : { RoomPresetId::Studio, RoomPresetId::LivingRoom, RoomPresetId::Classroom,
+                                       RoomPresetId::ConcertHall, RoomPresetId::GlassAtrium })
+    {
+        const BuiltScene built = buildPreset(preset, true);
+        const EnergyResponse traced = traceResponse(*built.mesh, kDefaultRayBounces);
+        EnergyResponse continued = traced;
+        const DecayContinuation c = sceneContinuation(*built.mesh);
+        CHECK(continueDecay(continued, c, 60.0) == kBandCount);
+        for (const int band : { 2, 3 })
+        {
+            const double step = continuationStepDb(traced, continued, band, c);
+            std::printf("rt60 continuation %d band %d: step %+.2f dB (tau %.1f ms)\n", static_cast<int>(preset), band, step,
+                        c.meanFreeTimeSeconds * 1000.0);
+            INFO("preset " << static_cast<int>(preset) << " band " << band);
+            CHECK(std::abs(step) <= kMaxStepDb);
+        }
     }
 }

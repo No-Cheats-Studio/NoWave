@@ -72,66 +72,11 @@ std::string environment(const char* name)
 #endif
 }
 
-// Octave band filter (P5-07, H2): digital Butterworth band pass of order 2 x 4 between
-// centre/sqrt2 and centre*sqrt2 (bilinear transform, prewarped; the design of
-// scipy.signal.butter(4, band)). Until P5-07 this test masked the spectrum with an ideal band
-// (FFT length = next power of two): the sinc tails of the mask and the circular wrap raised the
-// end of short IRs (studio 500 Hz: 0.47 s reported, 0.17 s with this filter; phase-5-rt60.md).
-struct OctaveSection
-{
-    double a1 = 0.0, a2 = 0.0; // numerator 1 - z^-2 for every section
-};
-
-std::vector<float> octaveBand(std::span<const float> x, double centre, double rate)
-{
-    constexpr int kOrder = 4;
-    const double fs2 = 2.0 * rate;
-    const double wl = fs2 * std::tan(std::numbers::pi * centre / std::numbers::sqrt2 / rate);
-    const double wh = fs2 * std::tan(std::numbers::pi * centre * std::numbers::sqrt2 / rate);
-    const double bw = wh - wl;
-    std::complex<double> denominator = 1.0;
-    std::vector<OctaveSection> sections;
-    for (int k = 0; k < kOrder; ++k)
-    {
-        const std::complex<double> p = std::polar(1.0, std::numbers::pi * (2.0 * k + kOrder + 1) / (2.0 * kOrder));
-        const std::complex<double> a = p * (bw / 2.0);
-        const std::complex<double> d = std::sqrt(a * a - wl * wh);
-        for (const std::complex<double> s : { a + d, a - d })
-        {
-            denominator *= fs2 - s;
-            const std::complex<double> z = (fs2 + s) / (fs2 - s);
-            if (z.imag() > 0.0)
-                sections.push_back({ -2.0 * z.real(), std::norm(z) });
-        }
-    }
-    const double gain = std::real(std::pow(bw, kOrder) * std::pow(fs2, kOrder) / denominator);
-    std::vector<double> y(x.size());
-    for (std::size_t i = 0; i < x.size(); ++i)
-        y[i] = gain * static_cast<double>(x[i]);
-    for (const OctaveSection& s : sections)
-    {
-        double z1 = 0.0, z2 = 0.0; // transposed direct form II
-        for (double& v : y)
-        {
-            const double in = v;
-            const double out = in + z1;
-            z1 = z2 - s.a1 * out;
-            z2 = -in - s.a2 * out;
-            v = out;
-        }
-    }
-    std::vector<float> result(y.size());
-    for (std::size_t i = 0; i < y.size(); ++i)
-        result[i] = static_cast<float>(y[i]);
-    return result;
-}
-
-/** T30 of the octave band around `centre`: IIR octave filter, Schroeder -5..-35 dB. */
-double bandT30(std::span<const float> ir, double rate, double centre)
-{
-    const std::vector<float> band = octaveBand(ir, centre, rate);
-    return test::measureRt60(std::span<const float>(band), rate, -5.0, -35.0);
-}
+// Octave band filter (P5-07, H2): the IIR Butterworth octave filter of support/Schroeder (order
+// 2 x 4, scipy.signal.butter(4, band); merged there by P5-07b). Until P5-07 this test masked the
+// spectrum with an ideal band (FFT length = next power of two): the sinc tails of the mask and
+// the circular wrap raised the end of short IRs (studio 500 Hz: 0.47 s reported, 0.17 s with
+// this filter; phase-5-rt60.md).
 
 struct Measured
 {
@@ -166,7 +111,7 @@ Measured render(const std::shared_ptr<const RoomMesh>& mesh)
     measured.seconds = irs.durationSeconds();
     measured.broadband = test::measureRt60(ir, irs.sampleRate, -5.0, -35.0);
     for (std::size_t band = 0; band < kCentres.size(); ++band)
-        measured.t30[band] = bandT30(ir, irs.sampleRate, kCentres[band]);
+        measured.t30[band] = test::octaveBandT30(ir, kCentres[band], irs.sampleRate);
     return measured;
 }
 

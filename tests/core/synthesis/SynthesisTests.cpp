@@ -2,6 +2,7 @@
 // decay, level normalisation and IR length. CPU only, no device needed.
 
 #include "synthesis/OctaveFilterBank.h"
+#include "synthesis/ReceiverDecorrelation.h"
 
 #include <nowave/synthesis/IrLength.h>
 #include <nowave/synthesis/IrSynthesizer.h>
@@ -13,17 +14,20 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <numbers>
 #include <random>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace nowave;
@@ -299,6 +303,307 @@ TEST_CASE("Synthesised decay reproduces T60 per octave", "[synthesis]")
     CHECK_THAT(broadband, WithinAbs(1.0, 0.03));
 }
 
+// ------------------------------------------------------------ receiver decorrelation (P5-07c)
+namespace
+{
+/** sum a b / sqrt(sum a^2 sum b^2). */
+double correlation(const std::vector<float>& a, const std::vector<float>& b)
+{
+    double ab = 0.0;
+    double aa = 0.0;
+    double bb = 0.0;
+    for (std::size_t n = 0; n < a.size(); ++n)
+    {
+        ab += static_cast<double>(a[n]) * b[n];
+        aa += static_cast<double>(a[n]) * a[n];
+        bb += static_cast<double>(b[n]) * b[n];
+    }
+    return ab / std::sqrt(aa * bb);
+}
+
+/** Largest deviation in dB of the energy per window of `windowBins` bins from the histogram. */
+double worstWindowDb(const std::vector<float>& y, const EnergyResponse& er, int source, int receiver, int band,
+                     int windowBins)
+{
+    double worst = 0.0;
+    for (int w = 0; w + windowBins <= er.numBins; w += windowBins)
+    {
+        double expected = 0.0;
+        for (int j = w; j < w + windowBins; ++j)
+            expected += er.energyAt(source, receiver, band, j);
+        const double measured = energyOf(y.data(), static_cast<std::size_t>(w) * 48,
+                                         static_cast<std::size_t>(w + windowBins) * 48);
+        worst = std::max(worst, std::abs(10.0 * std::log10(measured / expected)));
+    }
+    return worst;
+}
+
+double histogramEnergy(const EnergyResponse& er, int source, int receiver, int band)
+{
+    double sum = 0.0;
+    for (int j = 0; j < er.numBins; ++j)
+        sum += er.energyAt(source, receiver, band, j);
+    return sum;
+}
+} // namespace
+
+TEST_CASE("Receiver decorrelation: uncorrelated pairs, unchanged energies, symmetric, identical signals finite",
+          "[synthesis][decorrelation]")
+{
+    std::mt19937 random(11u);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    const auto noise = [&](std::size_t length)
+    {
+        std::vector<float> v(length);
+        for (float& x : v)
+            x = uniform(random);
+        return v;
+    };
+    const auto energy = [](const std::vector<float>& v) { return energyOf(v.data(), 0, v.size()); };
+    const auto distance = [](const std::vector<float>& a, const std::vector<float>& b)
+    {
+        double d = 0.0;
+        double e = 0.0;
+        for (std::size_t n = 0; n < a.size(); ++n)
+        {
+            d += (static_cast<double>(a[n]) - b[n]) * (static_cast<double>(a[n]) - b[n]);
+            e += static_cast<double>(b[n]) * b[n];
+        }
+        return std::sqrt(d / e); // relative to b
+    };
+
+    // Two signals with rho about -0.6 and four times the energy in the second.
+    const auto u = noise(4096);
+    const auto w = noise(4096);
+    std::vector<float> b(u.size());
+    for (std::size_t n = 0; n < b.size(); ++n)
+        b[n] = 2.0f * (-0.6f * u[n] + 0.8f * w[n]);
+    INFO("rho before " << correlation(u, b));
+    std::vector<std::vector<float>> pair { u, b };
+    REQUIRE(decorrelateReceivers(pair));
+    CHECK(std::abs(correlation(pair[0], pair[1])) <= 1e-6);
+    CHECK_THAT(energy(pair[0]) / energy(u), WithinAbs(1.0, 1e-6));
+    CHECK_THAT(energy(pair[1]) / energy(b), WithinAbs(1.0, 1e-6));
+    // Symmetric: both move by the same relative amount (Gram-Schmidt would keep the first), and
+    // swapped inputs give swapped outputs.
+    const double moved0 = distance(pair[0], u);
+    const double moved1 = distance(pair[1], b);
+    INFO("relative change " << moved0 << " / " << moved1);
+    CHECK(moved0 > 0.1);
+    CHECK_THAT(moved1, WithinAbs(moved0, 1e-6));
+    std::vector<std::vector<float>> swapped { b, u };
+    REQUIRE(decorrelateReceivers(swapped));
+    CHECK(distance(swapped[0], pair[1]) <= 1e-6);
+    CHECK(distance(swapped[1], pair[0]) <= 1e-6);
+
+    // Eight signals sharing a common part (rho about 0.2 between all of them).
+    const auto common = noise(2048);
+    std::vector<std::vector<float>> eight;
+    for (int i = 0; i < 8; ++i)
+    {
+        auto s = noise(2048);
+        for (std::size_t n = 0; n < s.size(); ++n)
+            s[n] = static_cast<float>(1 + i) * (s[n] + 0.5f * common[n]);
+        eight.push_back(std::move(s));
+    }
+    const auto before = eight;
+    REQUIRE(decorrelateReceivers(eight));
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        CHECK_THAT(energy(eight[i]) / energy(before[i]), WithinAbs(1.0, 1e-6));
+        for (std::size_t j = i + 1; j < 8; ++j)
+        {
+            INFO("signals " << i << "/" << j << ": rho before " << correlation(before[i], before[j]));
+            CHECK(std::abs(correlation(eight[i], eight[j])) <= 1e-6);
+        }
+    }
+
+    // Nearly collinear signals (rho 0.99): the eigenvalue floor decorrelates them only in part in
+    // one call (to about 0.8), so each moves by about a quarter of its amplitude; R^(-1/2) in full
+    // would replace both by their tenfold amplified difference (rho 0, moved by 0.7).
+    std::vector<float> close(u.size());
+    for (std::size_t n = 0; n < close.size(); ++n)
+        close[n] = 0.99f * u[n] + 0.141f * w[n];
+    std::vector<std::vector<float>> nearly { u, close };
+    INFO("nearly collinear: rho before " << correlation(u, close));
+    REQUIRE(decorrelateReceivers(nearly));
+    const double rhoNearly = correlation(nearly[0], nearly[1]);
+    const double movedNearly = distance(nearly[0], u);
+    INFO("rho after " << rhoNearly << ", relative change " << movedNearly);
+    CHECK(rhoNearly > 0.5);
+    CHECK(movedNearly < 0.4);
+    CHECK_THAT(energy(nearly[1]) / energy(close), WithinAbs(1.0, 1e-6));
+
+    // Identical and opposite signals cannot be decorrelated: the floor keeps them as they are
+    // (an eigenvalue of 0 inverted in full would make R^(-1/2) infinite and the result NaN).
+    std::vector<float> minusU(u.size());
+    std::transform(u.begin(), u.end(), minusU.begin(), [](float v) { return -v; });
+    std::vector<std::vector<float>> collinear { u, u, minusU };
+    decorrelateReceivers(collinear);
+    CHECK(distance(collinear[0], u) <= 1e-5);
+    CHECK(distance(collinear[1], u) <= 1e-5);
+    CHECK(distance(collinear[2], minusU) <= 1e-5);
+
+    // Silent and non-finite signals stay untouched and out; with fewer than two signals carrying
+    // energy nothing changes.
+    const std::vector<float> zeros(u.size(), 0.0f);
+    std::vector<float> invalid = w;
+    invalid[7] = std::numeric_limits<float>::quiet_NaN();
+    std::vector<std::vector<float>> mixed { u, zeros, invalid, b };
+    REQUIRE(decorrelateReceivers(mixed));
+    CHECK(mixed[1] == zeros);
+    CHECK(std::isnan(mixed[2][7]));
+    CHECK(std::equal(mixed[2].begin(), mixed[2].begin() + 7, w.begin()));
+    CHECK(std::abs(correlation(mixed[0], mixed[3])) <= 1e-6);
+    std::vector<std::vector<float>> lonely { u, zeros, invalid };
+    CHECK_FALSE(decorrelateReceivers(lonely));
+    CHECK(lonely[0] == u);
+    std::vector<std::vector<float>> none;
+    CHECK_FALSE(decorrelateReceivers(none));
+}
+
+TEST_CASE("Synthesis decorrelates the receivers of a source per band; each keeps its energy and decay (P5-07c)",
+          "[synthesis][decorrelation]")
+{
+    // 2 sources x 3 receivers, receiver r with (1 + r) times the energy. Independent noise per
+    // receiver alone leaves the receivers correlated by chance, most in the low bands (few degrees
+    // of freedom); the plugin's mono downmix of two receivers loses 10 log10(1 + rho) for rho < 0.
+    for (const double t60 : { 1.0, 0.3 })
+    {
+        const int bins = static_cast<int>(std::lround(1200.0 * t60));
+        auto er = exponentialDecay(t60, bins, 1.0e-3f, 2, 3);
+        for (int k = 0; k < 2; ++k)
+            for (int r = 0; r < 3; ++r)
+                for (int b = 0; b < kBandCount; ++b)
+                    for (int j = 0; j < bins; ++j)
+                        er.energyAt(k, r, b, j) *= static_cast<float>(1 + r);
+        er.directAt(1, 2) = { 0.004f, 0.2f, true };
+        SynthesisSettings settings;
+        settings.sampleRate = kSampleRate;
+        settings.lengthSamples = bins * 48;
+
+        const auto irs = synthesizeIr(er, settings);
+        double worstRho = 0.0;
+        std::array<double, kBandCount> worstBandDb {};
+        for (int k = 0; k < 2; ++k)
+        {
+            std::vector<std::vector<float>> path(3, std::vector<float>(static_cast<std::size_t>(settings.lengthSamples), 0.0f));
+            for (int band = 0; band < kBandCount; ++band)
+            {
+                std::vector<std::vector<float>> y;
+                for (int m = 0; m < 3; ++m)
+                    y.push_back(synthesizeBand(er, k, m, band, settings));
+                for (int a = 0; a < 3; ++a)
+                    for (int b = a + 1; b < 3; ++b)
+                    {
+                        const double rho = correlation(y[static_cast<std::size_t>(a)], y[static_cast<std::size_t>(b)]);
+                        worstRho = std::max(worstRho, std::abs(rho));
+                        INFO("T60 " << t60 << " s, source " << k << ", band " << band << ", receivers " << a << "/" << b
+                                    << ": rho " << rho);
+                        CHECK(std::abs(rho) <= 1e-4);
+                    }
+                for (int m = 0; m < 3; ++m)
+                {
+                    const auto& signal = y[static_cast<std::size_t>(m)];
+                    // Energy per window: 10 ms windows from 500 Hz within 0.5 dB as in "Synthesis follows
+                    // the energy histogram per band" (measured with the refit: <= 0.12 dB; one
+                    // decorrelation pass without it: up to 2.0 dB). 125/250 Hz in 50 ms windows within
+                    // 2 dB: the plain fit alone already reaches 1.0 dB (T60 1 s) and 1.66 dB (0.3 s) at
+                    // 250 Hz for these seeds.
+                    const int windowBins = band < 2 ? 50 : 10;
+                    const double toleranceDb = band < 2 ? 2.0 : 0.5;
+                    const double worstDb = worstWindowDb(signal, er, k, m, band, windowBins);
+                    const double totalDb = 10.0 * std::log10(energyOf(signal.data(), 0, signal.size())
+                                                             / histogramEnergy(er, k, m, band));
+                    INFO("T60 " << t60 << " s, source " << k << ", receiver " << m << ", band " << band
+                                << ": worst window " << worstDb << " dB, total " << totalDb << " dB");
+                    worstBandDb[static_cast<std::size_t>(band)] = std::max(worstBandDb[static_cast<std::size_t>(band)], worstDb);
+                    CHECK(worstDb <= toleranceDb);
+                    CHECK(std::abs(totalDb) <= 0.1);
+                    if (t60 == 1.0)
+                        CHECK_THAT(test::measureRt60(signal, kSampleRate, -5.0, -25.0), WithinAbs(1.0, 0.03));
+                    for (std::size_t n = 0; n < signal.size(); ++n)
+                        path[static_cast<std::size_t>(m)][n] += signal[n];
+                }
+            }
+            // synthesizeIr is the sum of the decorrelated bands plus the direct sound, bit for bit.
+            if (k == 1)
+                path[2][static_cast<std::size_t>(std::llround(0.004 * kSampleRate))] += static_cast<float>(std::sqrt(0.2));
+            for (int m = 0; m < 3; ++m)
+            {
+                INFO("source " << k << ", receiver " << m);
+                const auto& expected = path[static_cast<std::size_t>(m)];
+                CHECK(std::equal(expected.begin(), expected.end(), irs.path(m, k)));
+            }
+        }
+        std::printf("decorrelation, T60 %.1f s: largest |rho| between receivers %.2e, worst window per band (dB)",
+                    t60, worstRho);
+        for (const double d : worstBandDb)
+            std::printf(" %.2f", d);
+        std::printf("\n");
+    }
+}
+
+TEST_CASE("Decorrelation leaves a silent receiver silent and keeps short, nearly collinear bands finite",
+          "[synthesis][decorrelation]")
+{
+    // Receiver 1 has only its direct sound: its bands stay zero, receivers 0 and 2 are decorrelated.
+    auto er = exponentialDecay(0.5, 600, 1.0e-3f, 1, 3);
+    for (int b = 0; b < kBandCount; ++b)
+        std::fill(er.histogram(0, 1, b), er.histogram(0, 1, b) + er.numBins, 0.0f);
+    er.directAt(0, 1) = { 0.003f, 0.5f, true };
+    SynthesisSettings settings;
+    settings.sampleRate = kSampleRate;
+    settings.lengthSamples = 600 * 48;
+    for (int band = 0; band < kBandCount; ++band)
+    {
+        const auto y0 = synthesizeBand(er, 0, 0, band, settings);
+        const auto y1 = synthesizeBand(er, 0, 1, band, settings);
+        const auto y2 = synthesizeBand(er, 0, 2, band, settings);
+        INFO("band " << band);
+        CHECK(std::all_of(y1.begin(), y1.end(), [](float v) { return v == 0.0f; }));
+        CHECK(std::abs(correlation(y0, y2)) <= 1e-4);
+    }
+
+    // Out of range: empty, nothing synthesised.
+    CHECK(synthesizeBand(er, 1, 0, 0, settings).empty());
+    CHECK(synthesizeBand(er, 0, 3, 0, settings).empty());
+    CHECK(synthesizeBand(er, 0, -1, 0, settings).empty());
+    CHECK(synthesizeBand(er, 0, 0, kBandCount, settings).empty());
+
+    // One bin of energy per band: the low bands are little more than the band filter's response,
+    // so the two receivers are nearly collinear (rho +0.93, -0.85, +0.92 at 125 to 500 Hz without
+    // decorrelation). The eigenvalue floor limits the first pass (decorrelated in part, amplified
+    // by at most 3.2), the second pass after the refit removes the rest: finite, bounded, at their
+    // energy and uncorrelated.
+    EnergyResponse burst;
+    burst.resize(1, 2, 200);
+    for (int m = 0; m < 2; ++m)
+        for (int b = 0; b < kBandCount; ++b)
+            burst.energyAt(0, m, b, 20) = 1.0e-3f;
+    SynthesisSettings burstSettings = settings;
+    burstSettings.lengthSamples = 200 * 48;
+    for (int band = 0; band < kBandCount; ++band)
+    {
+        const auto y0 = synthesizeBand(burst, 0, 0, band, burstSettings);
+        const auto y1 = synthesizeBand(burst, 0, 1, band, burstSettings);
+        const double rho = correlation(y0, y1);
+        for (const auto* y : { &y0, &y1 })
+        {
+            const double energy = energyOf(y->data(), 0, y->size());
+            float peak = 0.0f;
+            for (const float v : *y)
+                peak = std::max(peak, std::abs(v));
+            INFO("band " << band << ": rho " << rho << ", energy " << energy << ", peak " << peak);
+            CHECK(std::isfinite(energy));
+            CHECK(std::abs(10.0 * std::log10(energy / 1.0e-3)) <= 0.5);
+            CHECK(peak <= 0.1f); // sqrt(1e-3) = 0.032 for all energy in one sample
+        }
+        CHECK(std::abs(rho) <= 1e-4);
+        std::printf("decorrelation, one-bin burst band %d: rho %+.3f\n", band, rho);
+    }
+}
+
 TEST_CASE("Normalisation sets the summed path energy per receiver to one", "[synthesis]")
 {
     EnergyResponse er;
@@ -455,4 +760,187 @@ TEST_CASE("IR length follows the -60 dB criterion, the 10 s cap and the budget",
     tiny.directAt(0, 0) = { 0.3f, 1.0f, true };
     length = estimateIrLength(tiny, 60.0, kMaxIrSeconds, kUnlimited, 1, kSampleRate);
     CHECK(length.samples > static_cast<int>(0.3 * kSampleRate));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Statistical continuation of the late decay (phase-5 P5-07b, decision P5-Q11 A2).
+
+namespace
+{
+/** exponentialDecay(t60) with every bin from `cut` on set to 0 (the traced orders run out). */
+EnergyResponse truncatedDecay(double t60, int bins, int cut, int bounces, float peak = 1.0e-3f)
+{
+    EnergyResponse er = exponentialDecay(t60, bins, peak);
+    er.bounces = bounces;
+    for (int b = 0; b < kBandCount; ++b)
+        std::fill(er.histogram(0, 0, b) + cut, er.histogram(0, 0, b) + bins, 0.0f);
+    return er;
+}
+
+DecayContinuation uniformContinuation(double t60, double meanFreeTime)
+{
+    DecayContinuation c;
+    c.t60Seconds.fill(t60);
+    c.meanFreeTimeSeconds = meanFreeTime;
+    return c;
+}
+
+double binTime(int j) { return (j + 0.5) * 0.001; }
+} // namespace
+
+TEST_CASE("Decay continuation: a truncated decay is continued at its rate and level from the window's end",
+          "[synthesis][rt60]")
+{
+    // T60 1 s, 10 bounces, mean free time 20 ms: window [5, 7] tau = bins 100 .. 139, continued from bin 140.
+    const EnergyResponse traced = truncatedDecay(1.0, 3000, 140, 10);
+    EnergyResponse er = traced;
+    CHECK(continueDecay(er, uniformContinuation(1.0, 0.020), 60.0) == kBandCount);
+    for (int b = 0; b < kBandCount; ++b)
+    {
+        INFO("band " << b);
+        const float* h = er.histogram(0, 0, b);
+        // Before the window's end nothing changes.
+        CHECK(std::equal(h, h + 140, traced.histogram(0, 0, b)));
+        // The continuation is the traced exponential itself (same rate, same level: no jump).
+        for (int j = 140; j < 990; ++j)
+        {
+            const double expected = 1.0e-3 * std::pow(10.0, -6.0 * binTime(j));
+            if (std::abs(h[j] / expected - 1.0) > 1e-4)
+            {
+                FAIL_CHECK("bin " << j << ": " << h[j] << " instead of " << expected);
+                break;
+            }
+        }
+        // It ends 60 dB under the maximum (bin 0 at 1e-3): t60 = 1 s.
+        const int last = static_cast<int>(std::find(h + 140, h + 3000, 0.0f) - h) - 1;
+        CHECK(std::abs(binTime(last) - 1.0) <= 0.002);
+    }
+    // The IR length follows the continuation: 0.154 s traced, 1.1 s continued.
+    const auto lengthTraced = estimateIrLength(traced, 60.0, kMaxIrSeconds, std::size_t(1) << 30, 1, kSampleRate);
+    const auto lengthContinued = estimateIrLength(er, 60.0, kMaxIrSeconds, std::size_t(1) << 30, 1, kSampleRate);
+    CHECK(std::abs(lengthTraced.samples - static_cast<int>(0.154 * kSampleRate)) <= 96);
+    CHECK(std::abs(lengthContinued.samples - static_cast<int>(1.1 * kSampleRate)) <= 96);
+
+    // Deterministic.
+    EnergyResponse again = traced;
+    continueDecay(again, uniformContinuation(1.0, 0.020), 60.0);
+    CHECK(again.energy == er.energy);
+}
+
+TEST_CASE("Decay continuation: another rate keeps the window energy and continues with that rate", "[synthesis][rt60]")
+{
+    // Traced at T60 0.5 s, continued with 1.5 s: the exponential carries the traced energy of the
+    // window (bins 100 .. 139) and decays with 1.5 s from bin 140 on.
+    const EnergyResponse traced = truncatedDecay(0.5, 4000, 140, 10);
+    EnergyResponse er = traced;
+    REQUIRE(continueDecay(er, uniformContinuation(1.5, 0.020), 60.0) == kBandCount);
+    const float* h = er.histogram(0, 0, 2);
+    const double step = std::pow(10.0, -6.0 * 0.001 / 1.5);
+    for (int j = 141; j < 600; ++j)
+        if (std::abs(h[j] / h[j - 1] / step - 1.0) > 1e-5)
+        {
+            FAIL_CHECK("bin " << j << " does not decay with 1.5 s");
+            break;
+        }
+    double windowTraced = 0.0, windowFit = 0.0;
+    for (int j = 100; j < 140; ++j)
+    {
+        windowTraced += traced.energyAt(0, 0, 2, j);
+        windowFit += h[140] * std::pow(step, j - 140);
+    }
+    CHECK(std::abs(windowFit / windowTraced - 1.0) < 1e-5);
+    // Level at the window's end: between the traced level there and the level of the window's start.
+    CHECK(h[140] > traced.energyAt(0, 0, 2, 139));
+    CHECK(h[140] < traced.energyAt(0, 0, 2, 100));
+    // Only the window counts: energy before it does not move the continuation.
+    EnergyResponse early = traced;
+    for (int b = 0; b < kBandCount; ++b)
+        early.energyAt(0, 0, b, 50) = 1.0f;
+    REQUIRE(continueDecay(early, uniformContinuation(1.5, 0.020), 60.0) == kBandCount);
+    CHECK(early.energyAt(0, 0, 2, 140) == h[140]);
+}
+
+TEST_CASE("Decay continuation keeps strong taps, shifts the window behind a late first arrival and caps at the last bin",
+          "[synthesis][rt60]")
+{
+    // A strong tap after the window's end stays (max, not replace).
+    EnergyResponse spike = truncatedDecay(1.0, 2000, 140, 10);
+    spike.energyAt(0, 0, 3, 400) = 0.5f;
+    continueDecay(spike, uniformContinuation(1.0, 0.020), 60.0);
+    CHECK(spike.energyAt(0, 0, 3, 400) == 0.5f);
+    CHECK(spike.energyAt(0, 0, 3, 401) > 0.0f);
+
+    // First energy at bin 300 (after the nominal window 100 .. 139): the window shifts to 300 .. 339.
+    EnergyResponse late = truncatedDecay(1.0, 3000, 340, 10);
+    for (int b = 0; b < kBandCount; ++b)
+        std::fill(late.histogram(0, 0, b), late.histogram(0, 0, b) + 300, 0.0f);
+    const EnergyResponse lateTraced = late;
+    REQUIRE(continueDecay(late, uniformContinuation(1.0, 0.020), 60.0) == kBandCount);
+    CHECK(std::equal(late.histogram(0, 0, 0), late.histogram(0, 0, 0) + 340, lateTraced.histogram(0, 0, 0)));
+    CHECK(std::abs(late.energyAt(0, 0, 0, 340) / (1.0e-3 * std::pow(10.0, -6.0 * binTime(340))) - 1.0) < 1e-4);
+
+    // A tiny room (mean free time 2 ms): the window [5, 7] tau = bins 10 .. 13 widens to 8 bins (6 .. 13).
+    EnergyResponse tiny = truncatedDecay(1.0, 2000, 14, 10);
+    for (int b = 0; b < kBandCount; ++b)
+        std::fill(tiny.histogram(0, 0, b), tiny.histogram(0, 0, b) + 6, 0.0f); // nothing before the window
+    REQUIRE(continueDecay(tiny, uniformContinuation(1.0, 0.002), 60.0) == kBandCount);
+    CHECK(std::abs(tiny.energyAt(0, 0, 0, 14) / (1.0e-3 * std::pow(10.0, -6.0 * binTime(14))) - 1.0) < 1e-4);
+
+    // Few bounces (4): window [0, 2] tau = bins 0 .. 39, continued from bin 40.
+    EnergyResponse few = truncatedDecay(1.0, 2000, 40, 4);
+    REQUIRE(continueDecay(few, uniformContinuation(1.0, 0.020), 60.0) == kBandCount);
+    CHECK(std::abs(few.energyAt(0, 0, 1, 40) / (1.0e-3 * std::pow(10.0, -6.0 * binTime(40))) - 1.0) < 1e-4);
+
+    // A very long decay stops at the last bin (no overrun, finite values).
+    EnergyResponse longDecay = truncatedDecay(100.0, 1000, 140, 10);
+    REQUIRE(continueDecay(longDecay, uniformContinuation(100.0, 0.020), 60.0) == kBandCount);
+    CHECK(longDecay.energyAt(0, 0, 5, 999) > 0.0f);
+    CHECK(std::all_of(longDecay.energy.begin(), longDecay.energy.end(), [](float e) { return std::isfinite(e); }));
+}
+
+TEST_CASE("Decay continuation leaves histograms without bounces, room, decay or window energy as they are",
+          "[synthesis][rt60]")
+{
+    const EnergyResponse traced = truncatedDecay(1.0, 2000, 140, 10);
+    const auto unchanged = [&](const DecayContinuation& c, int bounces) {
+        EnergyResponse er = traced;
+        er.bounces = bounces;
+        const int continued = continueDecay(er, c, 60.0);
+        return continued == 0 && er.energy == traced.energy;
+    };
+    CHECK(unchanged(uniformContinuation(1.0, 0.020), 0));                                         // no reflections traced
+    CHECK(unchanged(uniformContinuation(1.0, 0.0), 10));                                          // not a closed room
+    CHECK(unchanged(uniformContinuation(1.0, std::numeric_limits<double>::quiet_NaN()), 10));
+    CHECK(unchanged(uniformContinuation(1.0, std::numeric_limits<double>::infinity()), 10));
+    CHECK(unchanged(uniformContinuation(0.0, 0.020), 10));                                        // no Eyring decay
+    CHECK(unchanged(uniformContinuation(std::numeric_limits<double>::infinity(), 0.020), 10));
+    CHECK(unchanged(uniformContinuation(std::numeric_limits<double>::quiet_NaN(), 0.020), 10));
+
+    // Only the bands with a decay are continued.
+    EnergyResponse partly = traced;
+    DecayContinuation c = uniformContinuation(1.0, 0.020);
+    c.t60Seconds[2] = 0.0;
+    CHECK(continueDecay(partly, c, 60.0) == kBandCount - 1);
+    CHECK(std::equal(partly.histogram(0, 0, 2), partly.histogram(0, 0, 2) + 2000, traced.histogram(0, 0, 2)));
+    CHECK(partly.energyAt(0, 0, 3, 500) > 0.0f);
+
+    // No energy in the window (a silent band) or an empty response: nothing to anchor.
+    EnergyResponse silent = traced;
+    std::fill(silent.histogram(0, 0, 4), silent.histogram(0, 0, 4) + 2000, 0.0f);
+    CHECK(continueDecay(silent, uniformContinuation(1.0, 0.020), 60.0) == kBandCount - 1);
+    CHECK(std::all_of(silent.histogram(0, 0, 4), silent.histogram(0, 0, 4) + 2000, [](float e) { return e == 0.0f; }));
+    EnergyResponse empty;
+    empty.bounces = 10;
+    CHECK(continueDecay(empty, uniformContinuation(1.0, 0.020), 60.0) == 0);
+    EnergyResponse zeros;
+    zeros.resize(1, 1, 100);
+    zeros.bounces = 10;
+    CHECK(continueDecay(zeros, uniformContinuation(1.0, 0.020), 60.0) == 0);
+
+    // The direct sound is not touched.
+    EnergyResponse direct = traced;
+    direct.directAt(0, 0) = { 0.01f, 0.25f, true };
+    continueDecay(direct, uniformContinuation(1.0, 0.020), 60.0);
+    CHECK(direct.directAt(0, 0).energy == 0.25f);
+    CHECK(direct.directAt(0, 0).delaySeconds == 0.01f);
 }

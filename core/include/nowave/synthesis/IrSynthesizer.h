@@ -27,16 +27,20 @@ struct SynthesisSettings
 /**
  * One broadband IR per source/receiver path. Per band a random sequence is weighted so that the
  * energy per bin matches the histogram (sum of squared samples per bin = bin energy), band
- * filtered with a linear-phase, delay-compensated filter bank and summed. The direct sound is
- * added unfiltered as a Dirac of amplitude sqrt(energy) at the nearest sample of its delay.
- * Same input and settings give bit-identical output. Allocates; not for the audio thread.
- * Returns an empty set if settings.cancel is set during the call.
+ * filtered with a linear-phase, delay-compensated filter bank and summed. Per band the receivers
+ * of a source are decorrelated (P5-07c): sum_n h_a[n] h_b[n] = 0 for the band signals of any two
+ * receivers, each keeping its energy histogram, so a power-preserving sum of two receivers keeps
+ * the level. The direct sound is added unfiltered as a Dirac of amplitude sqrt(energy) at the
+ * nearest sample of its delay. Same input and settings give bit-identical output. Allocates; not
+ * for the audio thread. Returns an empty set if settings.cancel is set during the call.
  */
 ImpulseResponseSet synthesizeIr(const EnergyResponse& energy, const SynthesisSettings& settings);
 
 /**
  * Diagnostic: the filtered band signal of one path before summation (no direct sound), with the
- * same seed and processing as synthesizeIr. `lengthSamples` as in the settings.
+ * same seed and processing as synthesizeIr, including the decorrelation from the other receivers
+ * of the source (so it synthesizes all of them). `lengthSamples` as in the settings. Empty for a
+ * source, receiver or band out of range.
  */
 std::vector<float> synthesizeBand(const EnergyResponse& energy, int source, int receiver, int band,
                                   const SynthesisSettings& settings);

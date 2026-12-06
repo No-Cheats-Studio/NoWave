@@ -1,6 +1,7 @@
 #include "engine/SimulationLoop.h"
 
 #include "engine/FaultInjection.h"
+#include "scene/RoomStatistics.h"
 
 #include "sim/CpuRaytracer.h"
 #include "sim/RaytraceBackend.h"
@@ -118,6 +119,18 @@ SimulationSettings clamped(SimulationSettings settings) noexcept
     settings.rays = std::clamp(settings.rays, kMinRayCount, kMaxRayCount);
     settings.bounces = std::clamp(settings.bounces, 0, kMaxRayBounces);
     return settings;
+}
+
+// Late decay (P5-07b, decision P5-Q11 A2): the traced reflection orders end after `bounces`
+// reflections, so the histograms are continued with the Eyring decay of the room (volume,
+// surface and mean absorption of the mesh) before the IR length is chosen. A mesh that is not
+// closed has no statistical decay and keeps the traced histograms.
+void continueLateDecay(const RoomStatistics& room, float speedOfSound, EnergyResponse& response) noexcept
+{
+    DecayContinuation continuation;
+    continuation.t60Seconds = eyringReverbTimes(room, speedOfSound);
+    continuation.meanFreeTimeSeconds = meanFreePath(room) / static_cast<double>(speedOfSound);
+    continueDecay(response, continuation, kIrDynamicRangeDb);
 }
 
 // "<what> (<detail>)." for a caught exception. Building the text can fail as well (the usual
@@ -723,6 +736,15 @@ SimulationLoop::Outcome SimulationLoop::tracePass(const Snapshot& snapshot, bool
         ++engineStatus.traces;
         currentRayPaths = std::make_shared<const std::vector<RaySegment>>(std::move(paths));
     }
+    if (statisticsScene != in.scene)
+    {
+        sceneStatistics = roomStatistics(*in.scene); // once per scene: welding sorts the vertices
+        statisticsScene = in.scene;
+        if (!sceneStatistics.closed)
+            log(LogLevel::Info, "NoWave: The room is not a closed, consistently wound surface; its reverberation ends "
+                                "with the traced reflections (no statistical late decay).");
+    }
+    continueLateDecay(sceneStatistics, request.speedOfSound, response);
     energy = std::make_shared<const EnergyResponse>(std::move(response));
     energySlots = std::move(tracedSlots);
     const Outcome outcome = synthesizeAndPublish(error);
