@@ -472,7 +472,9 @@ TEST_CASE("Texture seam: every colour map of the manifest is embedded and decode
         REQUIRE(embedded.has_value());
         CHECK(nowave::TextureLibrary::isEmbedded(file));
         // The embedded bytes are the file of this checkout.
-        CHECK(static_cast<std::int64_t>(embedded->size) == static_cast<std::int64_t>(entry["bytes"]));
+        // juce::int64 (long long), not std::int64_t: on Linux that is long, and juce::var converts
+        // to int and to juce::int64 equally well (ambiguous).
+        CHECK(static_cast<juce::int64>(embedded->size) == static_cast<juce::int64>(entry["bytes"]));
         std::ifstream onDisk(folder / file, std::ios::binary);
         const std::vector<char> bytes((std::istreambuf_iterator<char>(onDisk)), std::istreambuf_iterator<char>());
         REQUIRE(bytes.size() == embedded->size);
