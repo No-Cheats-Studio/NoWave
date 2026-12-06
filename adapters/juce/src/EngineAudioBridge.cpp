@@ -42,6 +42,26 @@ void scaled(float* destination, const float* source, float gain, int numSamples)
         destination[i] = gain * source[i];
 }
 
+// Gain of a group's routing blend (P5-06c), the law of the convolver's kernel crossfade (P5-06b)
+// on the inputs: the linear mix (1 - w) s + w l of the sum s and of L has the power
+// (1 - w)^2 Ps + w^2 Pl + 2 w (1 - w) C, about -0.7 dB in the middle for uncorrelated L and R;
+// scaled by sqrt(((1 - w) Ps + w Pl) / that) the slot's power follows the line from the sum's to
+// L's. Ps, Pl and C are the sums since the blend started (no constant, independent of block sizes
+// and rate). The line never lies below the mix, so the gain is at least 1 (exactly 1 for L = R,
+// where the sum is L); at most Convolver::kMaxCrossfadeGain (L opposite to the sum, e.g. R = -L,
+// cannot be blended without a hole). Silence: gain 1.
+float blendGain(float w, double sumPower, double leftPower, double crossPower) noexcept
+{
+    constexpr double kMaxRatio = Convolver::kMaxCrossfadeGain * Convolver::kMaxCrossfadeGain;
+    const double b = w;
+    const double a = 1.0 - b;
+    const double line = a * sumPower + b * leftPower;
+    const double mixed = a * a * sumPower + b * b * leftPower + 2.0 * a * b * crossPower;
+    if (!(mixed > 0.0) || !(line > mixed))
+        return 1.0f;
+    return static_cast<float>(std::sqrt(std::min(line / mixed, kMaxRatio)));
+}
+
 // True if any sample of the path is not zero (paths of unused emitters are exactly zero).
 bool carriesSignal(const float* path, int length) noexcept
 {
@@ -399,6 +419,7 @@ bool EngineAudioBridge::prepare(double sampleRate, int maxBlockSize, BusChannels
         downmix.prepare(sampleRate);
     receiverDownmix.prepare(sampleRate);
     fadeLength = std::max(1, static_cast<int>(std::lround(Convolver::kCrossfadeSeconds * sampleRate)));
+    blendLength = std::max(1, static_cast<int>(std::lround(kRoutingBlendSeconds * sampleRate)));
     buses = in;
     outputs = numOutputs;
 
@@ -462,10 +483,13 @@ void EngineAudioBridge::adopt(RoutingLayout layout, bool atOnce) noexcept
         if (atOnce)
             ramp.jump(target);
         else if (target != ramp.target)
-            // After the kernel crossfade: both routings feed the same source with the same power,
-            // but blending them dips the level a little (correlated, not identical signals), and
-            // so does the linear kernel crossfade; one after the other the dips do not add up.
-            ramp.moveTo(target, fadeLength, fadeLength);
+        {
+            // After the kernel crossfade, level-compensated (routeInputs, P5-06c): both routings
+            // feed the slot with the same mean power, but their linear mix would dip (correlated,
+            // not identical signals).
+            ramp.moveTo(target, blendLength, fadeLength);
+            splitPowers[static_cast<std::size_t>(g)] = {};
+        }
     }
 
     const float receivers = layout.twoReceivers ? 1.0f : 0.0f;
@@ -557,15 +581,27 @@ void EngineAudioBridge::routeInputs(const float* const* const* busIn, int pos, i
         }
         else
         {
-            // Blend of the first slot: the power-preserving sum -> L (or back). Mono buses and
-            // the second slot are the same in both modes.
+            // Blend of the first slot: the power-preserving sum -> L (or back), level-compensated
+            // (blendGain, sums since adopt() started the blend, its delay included). Mono buses
+            // and the second slot are the same in both modes.
             routing::toSources(host, channels, slots, routing::GroupRouting::Mono, n, downmix);
             if (channels >= 2)
+            {
+                BlendPowers& powers = splitPowers[static_cast<std::size_t>(g)];
                 for (int i = 0; i < n; ++i)
                 {
                     const float w = mode.next();
-                    slots[0][i] = w >= 1.0f ? host[0][i] : slots[0][i] + w * (host[0][i] - slots[0][i]);
+                    const float sum = slots[0][i];
+                    const float left = host[0][i];
+                    powers.sum += static_cast<double>(sum) * sum;
+                    powers.left += static_cast<double>(left) * left;
+                    powers.cross += static_cast<double>(sum) * left;
+                    if (w >= 1.0f)
+                        slots[0][i] = left;
+                    else if (w > 0.0f)
+                        slots[0][i] = blendGain(w, powers.sum, powers.left, powers.cross) * (sum + w * (left - sum));
                 }
+            }
             else
                 mode.advance(n);
         }

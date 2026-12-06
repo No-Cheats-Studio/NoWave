@@ -380,9 +380,11 @@ public:
     EngineAudioBridge& audioBridge() noexcept { return bridge; }
 
 private:
+    // From the crossfade start until the output is steady: the routing blend of a group follows
+    // the kernel crossfade (P5-06c), then the room response of the new routing rings in.
     int steadySamples() const
     {
-        return static_cast<int>((bridge.engine().tailSeconds() + 0.3) * rate);
+        return static_cast<int>((bridge.engine().tailSeconds() + 0.3 + EngineAudioBridge::kRoutingBlendSeconds) * rate);
     }
 
     void block()
@@ -513,6 +515,11 @@ void runSwitchCases(double rate, const char* tag)
           { { OutputType::Vocal, InputType::Microphone, "Vocal/Microphone" },
             { OutputType::SpeakerBox, InputType::Microphone, "SpeakerBox/Microphone" },
             { OutputType::Vocal, InputType::Microphone, "Vocal/Microphone" } } },
+        // P5-06c: the routing blend with two receivers (-1.17 dB at 48 kHz before the level-compensated blend).
+        { Feed::StereoDifferent, 2,
+          { { OutputType::Vocal, InputType::Ears, "Vocal/Ears" },
+            { OutputType::SpeakerBox, InputType::Ears, "SpeakerBox/Ears" },
+            { OutputType::Vocal, InputType::Ears, "Vocal/Ears" } } },
         { Feed::Mono, 1,
           { { OutputType::Vocal, InputType::Microphone, "Vocal/Microphone" },
             { OutputType::Vocal, InputType::Ears, "Vocal/Ears" },
@@ -566,7 +573,8 @@ TEST_CASE("Switching Vocal <-> SpeakerBox and Microphone <-> Ears: no 5-ms windo
 
 // P5-06 (R4a L3): the same transitions at 44.1 and 96 kHz (window = round(0.005 x rate) samples; 48 kHz is the
 // R2-5a case above). Red at 44.1 kHz before P5-06b (-1.08 dB: the linear kernel crossfade of weakly correlated
-// old and new outputs); since the level-compensated crossfade part of the normal suite.
+// old and new outputs); since the level-compensated crossfade part of the normal suite. The stereo routing
+// blend (downmix <-> L) is level-compensated as well since P5-06c.
 TEST_CASE("Switch jump at other sample rates (R4a L3)", "[l3][plugin][serial]")
 {
     for (const double rate : { 44100.0, 96000.0 })
