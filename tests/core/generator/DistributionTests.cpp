@@ -545,6 +545,15 @@ double triangleArea(const RoomMesh& mesh, const Triangle& t)
     const glm::dvec3 c(mesh.vertices[t.i2].position);
     return 0.5 * glm::length(glm::cross(b - a, c - a));
 }
+
+// Upper bound for the 800 runs of the property test (P2-05 target 10 s, measured 0.7 to 1.2 s in
+// Release). A Debug build takes 9 to 18 s for the same runs, depending on the load of the machine, so
+// it gets ten times the budget, like the other timed tests (SceneDocumentTests, JsonGuardTests).
+#ifdef NDEBUG
+constexpr double kPropertyTestSecondsLimit = 10.0;
+#else
+constexpr double kPropertyTestSecondsLimit = 100.0;
+#endif
 } // namespace
 
 TEST_CASE("Distribution: 200 seeds x 4 rooms keep every share in tolerance or warn, and follow the rules",
@@ -580,7 +589,7 @@ TEST_CASE("Distribution: 200 seeds x 4 rooms keep every share in tolerance or wa
     std::printf("distribution property test: %d runs, %d shares outside the tolerance (warned), %d warnings, %.2f s\n",
                 runs, outside, warnings, seconds);
     CHECK(runs == 800);
-    CHECK(seconds <= 10.0);
+    CHECK(seconds <= kPropertyTestSecondsLimit);
     // With the element tolerance (decision P2-05-9 B) every share of this mix fits its tolerance;
     // before, the door of N = 7 (whole doors of about 2 m^2 for 2.95 m^2) was warned in every seed.
     CHECK(outside == 0);
