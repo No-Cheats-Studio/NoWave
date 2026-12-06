@@ -1,4 +1,4 @@
-// Typography of the No Cheats design system (phase-5 plan 3.1; stub from P5-01, P5-05 implements).
+// Typography of the No Cheats design system (phase-5 plan 3.1; interface from P5-01, implemented in P5-05).
 // Three roles after tokens.css (P5-Q1):
 //   text()    body text in the system font (Windows "Segoe UI Variable Text", else "Segoe UI";
 //             macOS and Linux the JUCE default sans-serif font);
@@ -8,13 +8,16 @@
 // Without bundled data (the font stub, e.g. in nowave-cli and its tests) display() and mono()
 // fall back to the system font, so every caller always gets a usable font.
 //
-// Sizes are in logical pixels (the type scale of tokens.css runs from 11 to 40 px); HiDPI is the
-// host's and JUCE's job. The typefaces are created once and shared (P5-05: a cache through
-// juce::SharedResourcePointer).
+// Sizes are in logical pixels (the type scale of tokens.css runs from 11 to 40 px, token::size* in
+// ui/Palette.h); HiDPI is the host's and JUCE's job. text() and display() apply the tracking of
+// tokens.css for the size (large type tight, small type open); mono() does not (monospaced).
+//
+// The embedded typefaces are created once and shared through a juce::SharedResourcePointer. The
+// NoCheatsLookAndFeel holds one reference while the editor is open; without a holder the typefaces
+// are rebuilt per call (correct, only slower). text() resolves the system family once. Medium maps
+// to the "Semibold" (else "Medium") style of the system family if it has one, else to regular.
 //
 // Threads: message thread (fonts are created for painting). Errors: none, see the fallback above.
-//
-// Stub (P5-01): every role returns the JUCE default font at the requested size and weight.
 #pragma once
 
 #include <juce_graphics/juce_graphics.h>
