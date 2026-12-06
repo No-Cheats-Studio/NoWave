@@ -232,7 +232,10 @@ TEST_CASE("Meta-test: the plugin allocation counters see a vector and a JUCE buf
     {
         const test::ScopedAllocationCounter heap;
         const test::ScopedMallocCounter cHeap;
-        std::vector<float> leak(64);
+        // Through a volatile pointer: clang with libc++ (macOS) may elide the allocation of a vector
+        // that does not escape, and then the counters would see nothing although they work.
+        std::vector<float>* volatile leak = new std::vector<float>(64);
+        delete leak;
         buffer.setSize(2, 4096, false, false, true); // JUCE HeapBlock: malloc, not operator new
         newCalls = heap.allocations();
         mallocCalls = cHeap.allocations();

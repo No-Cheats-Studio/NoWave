@@ -499,7 +499,9 @@ TEST_CASE("Meta-test: the allocation counter sees an allocation beside process()
     {
         ScopedAllocationCounter counter;
         engine.process(buffers.in.data(), buffers.out.data(), 512);
-        auto* leak = new std::vector<float>(16);
+        // Through a volatile pointer: clang (AppleClang) may elide a new/delete pair whose pointer
+        // does not escape, and then the window would see nothing although the counter works.
+        std::vector<float>* volatile leak = new std::vector<float>(16);
         delete leak;
         allocations = counter.allocations();
     }
