@@ -5,8 +5,9 @@
 // A test device type in the host's device manager stands in for the audio hardware (pattern of
 // StandaloneHostTest.cpp): 2 inputs and 2 outputs like the app's default, never a real device.
 //
-// It uses only the interface of 0cbbabf (0.9.4), so the same file makes the "before" set (P5-01)
-// and the "after" set (P5-14). Output: PNGs and index-standalone.md in
+// P5-13: u09 is now the editor with the routing panel open (the tool window is gone); u08 is the same
+// view as before, with the banner. The file made the "before" set (P5-01, interface of 0cbbabf) and
+// makes the "after" set (P5-14). Output: PNGs and index-standalone.md in
 // plugintest::snapshotDirectory() ($NOWAVE_SCREENSHOT_DIR). Run only on purpose (command 8.5):
 //   nowave_tests_standalone "[.ui-screenshot]" --reporter compact
 
@@ -161,17 +162,14 @@ TEST_CASE("UI screenshots of the standalone (muted input after the start, routin
         REQUIRE(u08.existsAsFile());
         addRow(u08, "Standalone after the start: input muted (shown only as a menu tick before phase 5)", main);
 
-        // u09: the routing view (before phase 5 the tool window "Routing...").
-        auto* routing = window.tool(StandaloneWindow::routing);
-        REQUIRE(routing != nullptr);
-        routing->setTopLeftPosition(-10000, -9000);
-        routing->setVisible(true);
+        // u09: the routing view (before phase 5 the tool window "Routing...", since P5-13 the panel in the dock).
+        window.perform(StandaloneWindow::routing);
         nowave::plugintest::pumpMessagesUntil([] { return false; }, 200ms);
-        const auto routingImage = routing->createComponentSnapshot(routing->getLocalBounds(), true, 1.0f);
+        const auto routingImage = window.createComponentSnapshot(window.getLocalBounds(), true, 1.0f);
         const auto u09 = nowave::plugintest::writeSnapshot(routingImage, "u09-standalone-routing");
         REQUIRE(u09.existsAsFile());
-        addRow(u09, "Standalone routing (device inputs to the bus channels, outputs)", routingImage);
-        routing->setVisible(false);
+        addRow(u09, "Standalone routing (device inputs to the bus channels, outputs, levels; panel in the dock)",
+               routingImage);
         window.setVisible(false);
     }
     host.closeAudioDevice();

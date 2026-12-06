@@ -7,6 +7,11 @@
 // meters, file render and batch, state files (phase-3 plan 3.1, P3-Q6). The settings file and its
 // keys stay those of JUCE's standalone, so the device setup and state of NoWave 0.9.x carry over.
 //
+// P5-13: the app sets the StandaloneLookAndFeel (NoCheatsLookAndFeel plus the menu bar) as the default
+// look and feel, only here: in the plugin a global look would stay behind after the editor closes. So the
+// menu bar, the dialogs and the tool windows look like the editor. The main window shows the "input
+// muted" banner and the routing panel.
+//
 // Command line: --smoke creates the host and the window without opening an audio device and
 // without reading or writing the settings file, and quits after 2 s with exit code 0 (1 if the
 // window, the editor or the host is missing or a device is open).
@@ -21,6 +26,7 @@
 
  #include <cstdio>
  #include <memory>
+ #include <optional>
 
 namespace nowave::standalone
 {
@@ -37,6 +43,8 @@ public:
     void initialise(const juce::String&) override
     {
         smoke = getCommandLineParameterArray().contains("--smoke");
+        lookAndFeel.emplace(); // before the first component (the window shares this object)
+        juce::LookAndFeel::setDefaultLookAndFeel(&lookAndFeel->get());
         host = std::make_unique<StandaloneHost>();
 
         if (!smoke)
@@ -74,6 +82,8 @@ public:
         }
         host = nullptr;
         settings = nullptr;
+        juce::LookAndFeel::setDefaultLookAndFeel(nullptr); // before the look and feel goes
+        lookAndFeel.reset();
     }
 
     void systemRequestedQuit() override
@@ -111,6 +121,8 @@ private:
     }
 
     bool smoke = false;
+    // Held first: it outlives the window and every dialog (members go in reverse order, shutdown() resets it last).
+    std::optional<juce::SharedResourcePointer<StandaloneLookAndFeel>> lookAndFeel;
     std::unique_ptr<juce::PropertiesFile> settings;
     std::unique_ptr<StandaloneHost> host;
     std::unique_ptr<StandaloneWindow> window;

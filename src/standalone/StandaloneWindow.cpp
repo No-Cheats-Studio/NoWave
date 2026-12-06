@@ -1,22 +1,48 @@
 #include "standalone/StandaloneWindow.h"
 
+#include "PluginEditor.h"
+#include "standalone/InputMutedBanner.h"
+#include "standalone/RoutingPanel.h"
 #include "standalone/StandaloneHost.h"
+#include "ui/EditorLayout.h"
+#include "ui/Palette.h"
+#include "ui/Typography.h"
 
 #include <juce_audio_utils/juce_audio_utils.h>
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <functional>
 #include <optional>
 
 namespace nowave::standalone
 {
+void StandaloneLookAndFeel::drawMenuBarBackground(juce::Graphics& g, int width, int height, bool, juce::MenuBarComponent&)
+{
+    g.fillAll(juce::Colour(nowave::token::panelDeep));
+    g.setColour(juce::Colour(nowave::token::borderSoft));
+    g.fillRect(0, height - 1, width, 1);
+}
+
+void StandaloneLookAndFeel::drawMenuBarItem(juce::Graphics& g, int width, int height, int itemIndex,
+                                            const juce::String& itemText, bool isMouseOverItem, bool isMenuOpen, bool,
+                                            juce::MenuBarComponent& menuBar)
+{
+    namespace token = nowave::token;
+    if (isMenuOpen || isMouseOverItem)
+        g.fillAll(juce::Colour(token::surface3));
+    g.setColour(juce::Colour(token::textPrimary).withMultipliedAlpha(menuBar.isEnabled() ? 1.0f : 0.45f));
+    g.setFont(getMenuBarFont(menuBar, itemIndex, itemText));
+    g.drawFittedText(itemText, 0, 0, width, height, juce::Justification::centred, 1);
+}
+
+juce::Font StandaloneLookAndFeel::getMenuBarFont(juce::MenuBarComponent&, int, const juce::String&)
+{
+    return nowave::typography::text(nowave::token::sizeBody);
+}
+
 namespace
 {
-constexpr std::array<const char*, kBusChannels> kBusNames { "Main L", "Main R", "SC1 L", "SC1 R",
-                                                            "SC2 L",  "SC2 R",  "SC3 L", "SC3 R" };
-constexpr std::array<const char*, kOutputChannels> kOutputNames { "Out L", "Out R" };
 constexpr const char* kAudioPatterns = "*.wav;*.aif;*.aiff";
 
 /** A window beside the main window for one tool; closing only hides it. */
@@ -34,229 +60,6 @@ public:
     }
 
     void closeButtonPressed() override { setVisible(false); }
-};
-
-juce::Label& addLabel(juce::OwnedArray<juce::Component>& items, juce::Component& parent, const juce::String& text,
-                      juce::Rectangle<int> bounds, juce::Justification justification = juce::Justification::centredLeft)
-{
-    auto* label = new juce::Label(juce::String(), text);
-    items.add(label);
-    label->setJustificationType(justification);
-    label->setBounds(bounds);
-    parent.addAndMakeVisible(label);
-    return *label;
-}
-
-// --- Routing ---------------------------------------------------------------------------------
-
-/** The cross points: device inputs x 8 bus channels, device outputs x 2 processor outputs. */
-class RoutingComponent final : public juce::Component, private juce::ChangeListener
-{
-public:
-    RoutingComponent(StandaloneHost& owner, std::function<void()> onChange)
-        : host(owner), changed(std::move(onChange))
-    {
-        addAndMakeVisible(viewport);
-        viewport.setViewedComponent(&grid, false);
-        host.deviceManager().addChangeListener(this);
-        rebuild();
-        setSize(nameWidth + kBusChannels * cellWidth + 40, 420);
-    }
-
-    ~RoutingComponent() override { host.deviceManager().removeChangeListener(this); }
-
-    void resized() override { viewport.setBounds(getLocalBounds()); }
-
-private:
-    static constexpr int nameWidth = 200;
-    static constexpr int cellWidth = 56;
-    static constexpr int rowHeight = 26;
-
-    void changeListenerCallback(juce::ChangeBroadcaster*) override { rebuild(); }
-
-    void addCrossPoint(int x, int y, bool on, const juce::String& tooltip, std::function<void(bool)> set)
-    {
-        auto* button = new juce::ToggleButton();
-        items.add(button);
-        button->setToggleState(on, juce::dontSendNotification);
-        button->setTooltip(tooltip);
-        button->setBounds(x + (cellWidth - rowHeight) / 2, y, rowHeight, rowHeight);
-        button->onClick = [this, button, set = std::move(set)] {
-            set(button->getToggleState());
-            if (changed)
-                changed();
-        };
-        grid.addAndMakeVisible(button);
-    }
-
-    void rebuild()
-    {
-        items.clear();
-        const auto inputs = host.activeInputChannels();
-        const auto outputs = host.activeOutputChannels();
-        const auto& state = host.routing().state();
-        int y = 8;
-
-        if (inputs.empty() && outputs.empty())
-        {
-            addLabel(items, grid, "No audio device is open. Choose one under Audio > Audio Settings...",
-                     { 8, y, nameWidth + kBusChannels * cellWidth, rowHeight });
-            y += rowHeight;
-        }
-
-        if (!inputs.empty())
-        {
-            addLabel(items, grid, "Device inputs to sources", { 8, y, nameWidth - 8, rowHeight });
-            for (int b = 0; b < kBusChannels; ++b)
-                addLabel(items, grid, kBusNames[static_cast<std::size_t>(b)],
-                         { nameWidth + b * cellWidth, y, cellWidth, rowHeight }, juce::Justification::centred);
-            y += rowHeight;
-            for (const auto& input : inputs)
-            {
-                addLabel(items, grid, input.name, { 8, y, nameWidth - 8, rowHeight });
-                for (int b = 0; b < kBusChannels; ++b)
-                    addCrossPoint(nameWidth + b * cellWidth, y, state.input(input.number, b),
-                                  input.name + " -> " + kBusNames[static_cast<std::size_t>(b)],
-                                  [this, number = input.number, b](bool on) { host.routing().setInput(number, b, on); });
-                y += rowHeight;
-            }
-            y += rowHeight / 2;
-        }
-
-        if (!outputs.empty())
-        {
-            addLabel(items, grid, "Processor outputs to device outputs", { 8, y, nameWidth - 8, rowHeight });
-            for (int o = 0; o < kOutputChannels; ++o)
-                addLabel(items, grid, kOutputNames[static_cast<std::size_t>(o)],
-                         { nameWidth + o * cellWidth, y, cellWidth, rowHeight }, juce::Justification::centred);
-            y += rowHeight;
-            for (const auto& output : outputs)
-            {
-                addLabel(items, grid, output.name, { 8, y, nameWidth - 8, rowHeight });
-                for (int o = 0; o < kOutputChannels; ++o)
-                    addCrossPoint(nameWidth + o * cellWidth, y, state.output(o, output.number),
-                                  juce::String(kOutputNames[static_cast<std::size_t>(o)]) + " -> " + output.name,
-                                  [this, number = output.number, o](bool on) { host.routing().setOutput(o, number, on); });
-                y += rowHeight;
-            }
-        }
-
-        grid.setSize(nameWidth + kBusChannels * cellWidth + 16, y + 8);
-    }
-
-    StandaloneHost& host;
-    std::function<void()> changed;
-    juce::Viewport viewport;
-    juce::Component grid;
-    juce::OwnedArray<juce::Component> items;
-    juce::TooltipWindow tooltips { this };
-};
-
-// --- Meters ----------------------------------------------------------------------------------
-
-/** Peak (line) and RMS (bar) of the device inputs, the 8 source channels and the device outputs. */
-class MeterComponent final : public juce::Component, private juce::Timer, private juce::ChangeListener
-{
-public:
-    explicit MeterComponent(StandaloneHost& owner) : host(owner)
-    {
-        host.deviceManager().addChangeListener(this);
-        refreshNames();
-        lastTick = juce::Time::getMillisecondCounterHiRes();
-        startTimerHz(30);
-        setSize(720, 260);
-    }
-
-    ~MeterComponent() override
-    {
-        stopTimer();
-        host.deviceManager().removeChangeListener(this);
-    }
-
-    void paint(juce::Graphics& g) override
-    {
-        g.fillAll(findColour(juce::ResizableWindow::backgroundColourId).darker(0.2f));
-        constexpr int barWidth = 16;
-        constexpr int gap = 4;
-        constexpr int groupGap = 24;
-        const int top = 24;
-        const int bottom = getHeight() - 22;
-        const int height = std::max(10, bottom - top);
-        int x = 10;
-
-        const std::array<std::pair<const char*, std::pair<LevelMeter*, const juce::StringArray*>>, 3> groups { {
-            { "Device in", { &host.deviceInputMeter(), &inputNames } },
-            { "Sources", { &host.sourceMeter(), &sourceNames } },
-            { "Device out", { &host.deviceOutputMeter(), &outputNames } },
-        } };
-        for (const auto& [title, data] : groups)
-        {
-            const auto& [meter, names] = data;
-            const int count = std::min(names->size(), meter->numChannels());
-            g.setColour(juce::Colours::white);
-            g.drawText(title, x, 2, std::max(80, count * (barWidth + gap)), 20, juce::Justification::centredLeft);
-            for (int c = 0; c < count; ++c)
-            {
-                const auto level = meter->level(c);
-                const juce::Rectangle<int> bar(x, top, barWidth, height);
-                g.setColour(juce::Colours::black);
-                g.fillRect(bar);
-                const int rmsHeight = static_cast<int>(std::round(fraction(level.rms) * height));
-                g.setColour(level.peak >= 1.0f ? juce::Colours::red : juce::Colours::limegreen);
-                g.fillRect(x, bottom - rmsHeight, barWidth, rmsHeight);
-                const int peakY = bottom - static_cast<int>(std::round(fraction(level.peak) * height));
-                g.setColour(juce::Colours::yellow);
-                g.fillRect(x, std::min(peakY, bottom - 1), barWidth, 2);
-                g.setColour(juce::Colours::lightgrey);
-                g.drawText((*names)[c], x - gap, bottom + 2, barWidth + 2 * gap, 18, juce::Justification::centred);
-                x += barWidth + gap;
-            }
-            x += groupGap;
-        }
-    }
-
-private:
-    /** -60..0 dBFS -> 0..1. */
-    static float fraction(float level)
-    {
-        const float db = 20.0f * std::log10(std::max(level, 1.0e-6f));
-        return std::clamp((db + 60.0f) / 60.0f, 0.0f, 1.0f);
-    }
-
-    void refreshNames()
-    {
-        inputNames.clear();
-        outputNames.clear();
-        sourceNames.clear();
-        for (const auto& channel : host.activeInputChannels())
-            inputNames.add(juce::String(channel.number + 1));
-        for (const auto& channel : host.activeOutputChannels())
-            outputNames.add(juce::String(channel.number + 1));
-        for (const auto* name : kBusNames)
-            sourceNames.add(juce::String(name).replace(" ", ""));
-    }
-
-    void changeListenerCallback(juce::ChangeBroadcaster*) override
-    {
-        refreshNames();
-        repaint();
-    }
-
-    void timerCallback() override
-    {
-        const double now = juce::Time::getMillisecondCounterHiRes();
-        const double elapsed = (now - lastTick) * 0.001;
-        lastTick = now;
-        host.deviceInputMeter().update(elapsed);
-        host.sourceMeter().update(elapsed);
-        host.deviceOutputMeter().update(elapsed);
-        if (isShowing())
-            repaint();
-    }
-
-    StandaloneHost& host;
-    juce::StringArray inputNames, sourceNames, outputNames;
-    double lastTick = 0.0;
 };
 
 // --- Render and batch ------------------------------------------------------------------------
@@ -289,6 +92,7 @@ public:
         format.addItem("AIFF 24 bit", 3);
         format.setSelectedId(1, juce::dontSendNotification);
         tailLabel.setText("Tail (s or auto)", juce::dontSendNotification);
+        tail.applyFontToAllText(nowave::typography::text(nowave::token::sizeCallout)); // the look does not set a field's font
         tail.setText("auto", false);
         for (auto* component : std::initializer_list<juce::Component*> { &formatLabel, &format, &tailLabel, &tail,
                                                                          &renderButton, &cancelButton, &progressBar,
@@ -552,6 +356,78 @@ private:
 };
 } // namespace
 
+// --- Window content --------------------------------------------------------------------------
+
+/** What the window shows: the "input muted" banner above the plugin editor. */
+class WindowContent final : public juce::Component, private juce::ComponentListener
+{
+public:
+    WindowContent(StandaloneHost& host, juce::AudioProcessorEditor& editorToHold) : editor(editorToHold), banner(host)
+    {
+        addChildComponent(banner); // its own visibility follows the host
+        addAndMakeVisible(editor); // not owned: the window owns the editor
+        editor.addComponentListener(this);
+        banner.onVisibilityChanged = [this] { bannerChanged(); };
+        setSize(editor.getWidth(), editor.getHeight() + bannerHeight());
+    }
+
+    ~WindowContent() override { editor.removeComponentListener(this); }
+
+    InputMutedBanner& getBanner() noexcept { return banner; }
+    int bannerHeight() const noexcept { return banner.isVisible() ? InputMutedBanner::kHeight : 0; }
+
+    /** After the banner appeared or went away (the window adapts its limits). */
+    std::function<void()> onBannerChanged;
+
+    void resized() override
+    {
+        banner.setBounds(0, 0, getWidth(), InputMutedBanner::kHeight);
+        editor.setBounds(0, bannerHeight(), getWidth(), std::max(0, getHeight() - bannerHeight()));
+    }
+
+private:
+    void componentMovedOrResized(juce::Component&, bool, bool wasResized) override
+    {
+        // The editor changed its own size: the window follows (ResizableWindow resizes to its content).
+        if (wasResized && (editor.getWidth() != getWidth() || editor.getHeight() + bannerHeight() != getHeight()))
+            setSize(editor.getWidth(), editor.getHeight() + bannerHeight());
+    }
+
+    void bannerChanged()
+    {
+        // The editor keeps its size (it is part of the state); the window grows or shrinks by the banner.
+        setSize(getWidth(), editor.getHeight() + bannerHeight());
+        if (onBannerChanged)
+            onBannerChanged();
+    }
+
+    juce::AudioProcessorEditor& editor;
+    InputMutedBanner banner;
+};
+
+namespace
+{
+/** Native frame around the content that the border of the window does not count (title bar, edges). */
+constexpr int kFrameAllowanceX = 16;
+constexpr int kFrameAllowanceY = 48;
+
+/**
+ * The editor size that fits the main display (its usable area minus the window frame and the banner),
+ * kept within the editor limits (880 x 560 to 3840 x 2160). A display smaller than the minimum gives the minimum.
+ */
+juce::Point<int> fitToDisplay(juce::Point<int> wanted, int extraHeight, const juce::BorderSize<int>& border)
+{
+    namespace layout = nowave::layout;
+    if (const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+    {
+        wanted.x = std::min(wanted.x, display->userArea.getWidth() - border.getLeftAndRight() - kFrameAllowanceX);
+        wanted.y = std::min(wanted.y, display->userArea.getHeight() - border.getTopAndBottom() - kFrameAllowanceY - extraHeight);
+    }
+    return { std::clamp(wanted.x, layout::kMinEditorWidth, layout::kMaxEditorWidth),
+             std::clamp(wanted.y, layout::kMinEditorHeight, layout::kMaxEditorHeight) };
+}
+} // namespace
+
 StandaloneWindow::StandaloneWindow(StandaloneHost& owner, juce::PropertiesFile* settingsFile)
     : juce::DocumentWindow("NoWave",
                            juce::LookAndFeel::getDefaultLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId),
@@ -560,13 +436,33 @@ StandaloneWindow::StandaloneWindow(StandaloneHost& owner, juce::PropertiesFile* 
       settings(settingsFile)
 {
     setUsingNativeTitleBar(true);
+    setLookAndFeel(&lookAndFeel.get()); // the menu bar and the banner look like the editor, with or without an app-wide default
     setMenuBar(this);
 
     pluginEditor.reset(host.processor().createEditorIfNeeded());
     if (pluginEditor != nullptr)
     {
-        setContentNonOwned(pluginEditor.get(), true);
-        setResizable(pluginEditor->isResizable(), false);
+        // The window has the frame: no second resize corner inside the editor.
+        pluginEditor->setResizable(true, false);
+        if (auto* nowaveEditor = dynamic_cast<NoWaveAudioProcessorEditor*>(pluginEditor.get()))
+            nowaveEditor->addExternalPanel(RoutingPanel::kPanelId, RoutingPanel::kPanelTitle, RoutingPanel::icon(),
+                                           std::make_unique<RoutingPanel>(
+                                               host, [this] { storeSettings(); }, [this] { perform(audioSettings); }));
+
+        const auto fitted = fitToDisplay({ pluginEditor->getWidth(), pluginEditor->getHeight() },
+                                         host.isInputMuted() ? InputMutedBanner::kHeight : 0, getContentComponentBorder());
+        if (fitted.x != pluginEditor->getWidth() || fitted.y != pluginEditor->getHeight())
+            pluginEditor->setSize(fitted.x, fitted.y);
+
+        content = std::make_unique<WindowContent>(host, *pluginEditor);
+        content->getBanner().onMuteChanged = [this] {
+            storeSettings();
+            menuItemsChanged();
+        };
+        content->onBannerChanged = [this] { updateSizeLimits(); };
+        setContentNonOwned(content.get(), true);
+        setResizable(true, false);
+        updateSizeLimits();
     }
     else
     {
@@ -582,15 +478,43 @@ StandaloneWindow::~StandaloneWindow()
 {
     host.deviceManager().removeChangeListener(this);
     tools.clear(); // a running render is cancelled and waited for
-    setMenuBar(nullptr);
+    // The content goes first: removing the menu bar resizes the window's content area, and the editor
+    // would take the 24 px into its size and so into the state.
     clearContentComponent();
+    content.reset();
+    setMenuBar(nullptr);
     pluginEditor.reset(); // before the processor goes (the host outlives the window)
+    setLookAndFeel(nullptr);
 }
 
 void StandaloneWindow::closeButtonPressed()
 {
     if (auto* app = juce::JUCEApplicationBase::getInstance())
         app->systemRequestedQuit();
+}
+
+InputMutedBanner* StandaloneWindow::banner() const noexcept
+{
+    return content != nullptr ? &content->getBanner() : nullptr;
+}
+
+RoutingPanel* StandaloneWindow::routingPanel() const noexcept
+{
+    if (auto* nowaveEditor = dynamic_cast<NoWaveAudioProcessorEditor*>(pluginEditor.get()))
+        return dynamic_cast<RoutingPanel*>(nowaveEditor->getSidePanels().getPanel(RoutingPanel::kPanelId));
+    return nullptr;
+}
+
+void StandaloneWindow::updateSizeLimits()
+{
+    // The editor limits (P5-Q3) plus what the window adds around the editor: menu bar, banner, frame.
+    namespace layout = nowave::layout;
+    const auto border = getContentComponentBorder();
+    const int extra = content != nullptr ? content->bannerHeight() : 0;
+    setResizeLimits(layout::kMinEditorWidth + border.getLeftAndRight(),
+                    layout::kMinEditorHeight + extra + border.getTopAndBottom(),
+                    layout::kMaxEditorWidth + border.getLeftAndRight(),
+                    layout::kMaxEditorHeight + extra + border.getTopAndBottom());
 }
 
 juce::StringArray StandaloneWindow::getMenuBarNames()
@@ -615,15 +539,14 @@ juce::PopupMenu StandaloneWindow::getMenuForIndex(int topLevelMenuIndex, const j
         menu.addItem(audioSettings, "Audio Settings...");
         menu.addItem(muteInput, "Mute Audio Input", true, host.isInputMuted());
         menu.addSeparator();
-        menu.addItem(routing, "Routing...");
-        menu.addItem(meters, "Meters...");
+        menu.addItem(routing, "Routing and Meters");
     }
     return menu;
 }
 
 void StandaloneWindow::menuItemSelected(int menuItemID, int)
 {
-    if (menuItemID >= renderFile && menuItemID <= meters)
+    if (menuItemID >= renderFile && menuItemID <= routing)
         perform(static_cast<MenuItem>(menuItemID));
 }
 
@@ -643,12 +566,6 @@ juce::DocumentWindow* StandaloneWindow::tool(MenuItem item)
             window = std::make_unique<ToolWindow>("Audio Settings", selector);
             break;
         }
-        case routing:
-            window = std::make_unique<ToolWindow>("Routing", new RoutingComponent(host, [this] { storeSettings(); }));
-            break;
-        case meters:
-            window = std::make_unique<ToolWindow>("Meters", new MeterComponent(host));
-            break;
         case renderFile:
             window = std::make_unique<ToolWindow>("Render File", new RenderComponent(host, false));
             break;
@@ -675,8 +592,15 @@ void StandaloneWindow::perform(MenuItem item)
             return;
         case muteInput:
             host.setInputMuted(!host.isInputMuted());
+            if (content != nullptr)
+                content->getBanner().refresh(); // the banner follows the menu
             storeSettings();
             menuItemsChanged();
+            return;
+        case routing:
+            // Routing and the meters are a panel of the editor's dock, not a window.
+            if (auto* nowaveEditor = dynamic_cast<NoWaveAudioProcessorEditor*>(pluginEditor.get()))
+                nowaveEditor->getSidePanels().openPanel(RoutingPanel::kPanelId);
             return;
         default:
             break;

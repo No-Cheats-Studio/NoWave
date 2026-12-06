@@ -547,6 +547,7 @@ TEST_CASE("Standalone state file: written as the blob, loaded back identical, ho
         StandaloneHost third;
         REQUIRE(third.loadStateFile(file).wasOk());
         CHECK(sameParameters(host.processor(), third.processor()));
+        CHECK(third.getState() == host.getState()); // the same bytes since P5-04
         CHECK(third.nowaveProcessor().getRoomMesh() != nullptr);
         CHECK(third.renderBlocker().isEmpty());
     }
@@ -621,10 +622,10 @@ TEST_CASE("Standalone state file: saved and loaded in a folder with umlauts, wit
     const auto loaded = other.loadStateFile(file);
     INFO(loaded.getErrorMessage());
     REQUIRE(loaded.wasOk());
-    // Parameters, not the bytes: with a room the per-room settings are taken again from the live
-    // parameters (dst/src_eq_mid_freq 999.99994 -> 1000.0), as in the preset-room section above.
+    // The bytes since P5-04 (the state writes every parameter as a fixed point), not only the parameters.
     CHECK(sameParameters(host.processor(), other.processor()));
     const auto reloaded = other.getState();
+    CHECK(reloaded == host.getState());
     const std::string reloadedText(static_cast<const char*>(reloaded.getData()), reloaded.getSize());
     CHECK(reloadedText.find("R&#228;ume_&#252;") != std::string::npos); // the room path, XML-escaped
     CHECK(reloadedText.find("raum_&#252;.obj\"") != std::string::npos);
@@ -830,7 +831,7 @@ TEST_CASE("Standalone render: needs a room, renders the host's state, in the bac
 #endif
 }
 
-TEST_CASE("Standalone window: plugin editor, menus, tool windows, routing cross points and input mute",
+TEST_CASE("Standalone window: plugin editor, menus, tool windows and input mute",
           "[standalone][window]")
 {
     StandaloneHost host;
@@ -839,7 +840,8 @@ TEST_CASE("Standalone window: plugin editor, menus, tool windows, routing cross 
     {
         StandaloneWindow window(host, nullptr); // no settings: nothing is stored
         REQUIRE(window.editor() != nullptr);
-        CHECK(window.getContentComponent() == window.editor());
+        REQUIRE(window.getContentComponent() != nullptr);
+        CHECK(window.getContentComponent()->isParentOf(window.editor())); // the banner above it is P5-13
         CHECK(window.getMenuBarNames() == juce::StringArray { "File", "Audio" });
 
         const auto itemsOf = [&](int index) {
@@ -858,8 +860,7 @@ TEST_CASE("Standalone window: plugin editor, menus, tool windows, routing cross 
                                                 { StandaloneWindow::resetState, "Reset to Default State" } });
         CHECK(itemsOf(1) == std::vector<Item> { { StandaloneWindow::audioSettings, "Audio Settings..." },
                                                 { StandaloneWindow::muteInput, "Mute Audio Input" },
-                                                { StandaloneWindow::routing, "Routing..." },
-                                                { StandaloneWindow::meters, "Meters..." } });
+                                                { StandaloneWindow::routing, "Routing and Meters" } });
 
         const auto muteTicked = [&] {
             const auto menu = window.getMenuForIndex(1, {});
@@ -875,8 +876,9 @@ TEST_CASE("Standalone window: plugin editor, menus, tool windows, routing cross 
         CHECK_FALSE(muteTicked());
 
         CHECK(window.tool(StandaloneWindow::saveState) == nullptr);
-        for (const auto item : { StandaloneWindow::audioSettings, StandaloneWindow::routing, StandaloneWindow::meters,
-                                 StandaloneWindow::renderFile, StandaloneWindow::renderBatch })
+        // Routing and the meters are a panel of the editor's dock since P5-13 (StandaloneUiTest.cpp), no window.
+        CHECK(window.tool(StandaloneWindow::routing) == nullptr);
+        for (const auto item : { StandaloneWindow::audioSettings, StandaloneWindow::renderFile, StandaloneWindow::renderBatch })
         {
             INFO("menu item " << static_cast<int>(item));
             auto* tool = window.tool(item);
@@ -885,34 +887,6 @@ TEST_CASE("Standalone window: plugin editor, menus, tool windows, routing cross 
             CHECK(window.tool(item) == tool);
             CHECK(tool->getContentComponent() != nullptr);
         }
-
-        // The routing view: device inputs x 8 bus channels, device outputs x 2 processor outputs.
-        std::vector<juce::ToggleButton*> crossPoints;
-        const std::function<void(juce::Component&)> collect = [&](juce::Component& component) {
-            if (auto* toggle = dynamic_cast<juce::ToggleButton*>(&component))
-                crossPoints.push_back(toggle);
-            for (auto* child : component.getChildren())
-                collect(*child);
-        };
-        collect(*window.tool(StandaloneWindow::routing)->getContentComponent());
-        CHECK(crossPoints.size() == static_cast<std::size_t>(kDeviceInputs * kBusChannels + kDeviceOutputs * kOutputChannels));
-        const auto crossPoint = [&](const juce::String& tooltip) -> juce::ToggleButton& {
-            const auto found = std::find_if(crossPoints.begin(), crossPoints.end(),
-                                            [&](auto* toggle) { return toggle->getTooltip() == tooltip; });
-            INFO(tooltip);
-            REQUIRE(found != crossPoints.end());
-            return **found;
-        };
-        CHECK(crossPoint("In 1 -> Main L").getToggleState()); // the defaults
-        CHECK(crossPoint("Out R -> Out 2").getToggleState());
-        CHECK_FALSE(crossPoint("In 3 -> SC1 R").getToggleState());
-
-        crossPoint("In 3 -> SC1 R").setToggleState(true, juce::sendNotificationSync);
-        crossPoint("Out L -> Out 2").setToggleState(true, juce::sendNotificationSync);
-        crossPoint("In 1 -> Main L").setToggleState(false, juce::sendNotificationSync);
-        CHECK(host.routing().state().input(2, 3));
-        CHECK(host.routing().state().output(0, 1));
-        CHECK_FALSE(host.routing().state().input(0, 0));
     }
     // The window has gone; the host and its processor outlive it.
     CHECK(host.processor().getActiveEditor() == nullptr);

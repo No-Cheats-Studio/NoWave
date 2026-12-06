@@ -1,28 +1,59 @@
-// Routing side panel of the standalone (phase-5 plan 3.1, Q22/Q31; stub from P5-01, P5-13
-// implements): the routing matrix of StandaloneHost (device inputs to the bus channels, processor
-// outputs to device outputs) together with the level meters, registered in the editor's dock
-// through addExternalPanel (P5-08a). P5-13 moves the internal RoutingComponent of
-// StandaloneWindow.cpp here (reuse) and drops the "Routing..." tool window.
+// Routing side panel of the standalone (phase-5 plan 3.1, Q22/Q31, P5-13): the routing matrix of
+// StandaloneHost (device inputs to the 8 bus channels, the 2 processor outputs to the device outputs)
+// and the level meters (device in, the sources, device out), in the editor's dock (the window registers
+// it through NoWaveAudioProcessorEditor::addExternalPanel under kPanelId). It replaces the "Routing..."
+// and "Meters..." tool windows of P3-13.
 //
-// The host outlives the panel. Threads: message thread only.
+// Matrix: one row per active device channel, one 30 px cross point per column (a tick in a box, so the
+// state is not only a colour); the input columns are grouped Main | SC1 | SC2 | SC3 with L and R below.
+// Without an open device the panel says so and offers "Audio Settings...". The panel scrolls
+// vertically; the meters run only while it is shown.
 //
-// Stub (P5-01): an empty component that draws nothing.
+// The host outlives the panel. onRoutingChanged runs after every cross point the user changes (the window
+// stores the settings); onAudioSettings opens the audio settings. Threads: message thread only.
 #pragma once
 
 #include <juce_gui_basics/juce_gui_basics.h>
+
+#include <functional>
+#include <memory>
 
 namespace nowave::standalone
 {
 class StandaloneHost;
 
-class RoutingPanel : public juce::Component
+class RoutingPanel final : public juce::Component, private juce::ChangeListener
 {
 public:
-    explicit RoutingPanel(StandaloneHost& host);
+    /** Id under which the panel is registered in the dock. */
+    static constexpr const char* kPanelId = "routing";
+    /** Title of the panel (dock rail and header). */
+    static constexpr const char* kPanelTitle = "Routing";
+
+    explicit RoutingPanel(StandaloneHost& host, std::function<void()> onRoutingChanged = {},
+                          std::function<void()> onAudioSettings = {});
     ~RoutingPanel() override;
 
+    /** Icon of the dock rail (24 x 24 grid of ui/IconButton.h): two lines crossing at points. */
+    static juce::Path icon();
+
+    /** The meters component (for tests: it is the only component that paints levels). */
+    juce::Component& getMeters() noexcept;
+
+    void resized() override;
+
 private:
-    [[maybe_unused]] StandaloneHost& host; // used from P5-13 on
+    class Content;
+
+    void changeListenerCallback(juce::ChangeBroadcaster*) override;
+    void rebuild();
+    int columnWidth() const;
+
+    StandaloneHost& host;
+    std::function<void()> routingChanged;
+    std::function<void()> audioSettings;
+    juce::Viewport viewport;
+    std::unique_ptr<Content> content;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(RoutingPanel)
 };
