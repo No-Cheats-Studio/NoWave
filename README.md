@@ -17,9 +17,10 @@ It comes in three forms from one code base:
 - **`NoWave::c` / `NoWave::c_shared`**: a C API (`nw_` prefix) over the engine, as a static and
   a shared library.
 
-> **Status: version 1.0.0.** Built and tested on Windows. Linux and macOS builds are set up in
-> CI and in the presets, but CI has not run on them yet and the Linux and macOS packages have not
-> been tried on real systems; treat those two platforms as unverified. The optional sidechain
+> **Status: version 1.0.0.** Built and tested on Windows. Linux and macOS build and pass the full
+> test suite in CI (Linux under Xvfb with a software Vulkan driver, macOS including `auval`), but
+> the Linux and macOS packages have not been tried on real systems yet; treat those two platforms
+> as untested in practice. The optional sidechain
 > inputs have not been tried in real DAWs either (see *Sidechains and hosts*). The C API makes no
 > ABI or API promise before 2.0. Anything not listed under *Features* is not implemented; see
 > *Known limitations* and [`roadmap.md`](roadmap.md).
@@ -688,14 +689,14 @@ from Homebrew) it runs on the CPU.
 - **Fonts and textures.** The editor embeds Space Grotesk and JetBrains Mono (SIL Open Font
   License 1.1) and 20 colour maps from ambientCG (CC0 1.0), see *License*. `nowave-cli` carries
   neither.
-- **Platforms.** Built and tested on Windows. Linux and macOS builds come from CI, which has not
-  run yet; the OpenGL view (textures, furniture models) and the POSIX code paths are unverified
-  there.
+- **Platforms.** Built and tested on Windows. Linux and macOS builds come from CI, where all tests
+  pass; the OpenGL view (textures, furniture models) and the POSIX code paths have not been tried
+  on real Linux or macOS machines yet.
 
 ## Known limitations
 
-- **Linux and macOS are unverified.** CI and the packages for both have not run on real systems
-  yet, and nobody has tried the plugin in a real DAW. The sidechain inputs and the Standalone's
+- **Linux and macOS are untested in practice.** CI builds and tests both, but the packages have
+  not run on real systems yet, and nobody has tried the plugin in a real DAW. The sidechain inputs and the Standalone's
   live audio I/O are untested on real hardware, as is a window move between monitors with
   different DPI.
 - **A single late echo at high bounce counts.** With a high number of bounces (for example 16 in
@@ -741,8 +742,8 @@ The workflow publishes:
 
 Every package carries `LICENSE.txt`, `THIRD_PARTY.txt` and the licence texts of the bundled
 third-party libraries (`THIRD_PARTY_LICENSES/`). The tests of the CLI and the packaging check run
-before packing. The Linux and macOS packages and the release run itself are not yet verified on
-real systems.
+before packing. The release run for 1.0.0 has not happened yet, and the Linux and macOS
+packages have not been tried on real systems.
 
 ## License
 
